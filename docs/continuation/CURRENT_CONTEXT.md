@@ -2,20 +2,18 @@
 
 **CONTEXT_ID:** `FF-RECURSIVE-01/STATE`  
 **CHECKED:** 2026-11-28 Asia/Ho_Chi_Minh  
-**GOAL:** `CLEAN-003A/UI-first / retire misleading Responses screen`  
-**STATUS:** `BLOCKED` (final CI, genuine review); operational C0 HOLD  
+**GOAL:** CLEAN-003A/API  
+**STATUS:** BLOCKED (fresh CI/review); operational C0 HOLD  
 **MASTER:** [MASTER_PROMPT.md](MASTER_PROMPT.md)
 
 ## Verified checkpoint
-- Main `1045c88564ce2c4ccd70a0e46a4355731320b100` after #228; historical [post-merge CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/45909284606) SUCCESS 7/7. Only main and active #229 branch returned. Exceptions #226–228 never transfer.
-- [#229](https://github.com/roronoazoroshao/FolderForge/pull/229) remains draft. Historical API RED `d6773759ffeb11008b311bbdffd8029c7e34ceb3`, source GREEN `e1f3f44ceb6aa0dae9c3a17c05d32c222af791b0` preserved as ancestors; rejected obsolete UI screenshot in CI 45921080321. API retirement intentionally deferred; Dashboard source equals main.
-- UI RED exact head `6f27b449224534ffb3c43f565454eb9f816f2cb4`: [Chromium log](https://github.com/roronoazoroshao/FolderForge/actions/runs/46131388604/job/140937152352) sole expected failure `GET /responses/status` vs empty, 25 passed/1 failed. Six platform jobs and separate owner consent visual PASS. Zero submitted reviews or threads.
-- Functional UI GREEN on diagnostic HEAD `c0602b0a64ac6e9a000e9d351437f1cb54f9d9b2`: [CI 46132018395](https://github.com/roronoazoroshao/FolderForge/actions/runs/46132018395), 6 platform jobs PASS; Chromium 25 PASS, sole old Responses baseline failure, retirement regression PASS. Separate [Fleet consent CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46132018457) PASS. Recovered all 66 indexed anonymous fixture PNG chunks, validated 1280×900 dimensions and all PNG chunk CRCs, visually inspected actual retirement notice/Fleet link; replace only Responses baseline and restore RED test blob `65bde1cb1ad905d4f56707791be79e1782188367` without diagnostic logging. New commit requires fresh CI; no final green claim.
-- #118/#202 OPEN; #218 historical evidence retained. FolderForge MCP 429; live host/capsule/recovery UNKNOWN. No host mutation, no C0/UA promotion or ARB/EBRA expansion.
+- #226–228 merged. [#229](https://github.com/roronoazoroshao/FolderForge/pull/229) UI retirement merged at `a7c0096f0c555fb2b010f1bd59208c1a957b8d64`; exact HEAD `f807a71aebc44eca5bf3b045f1d99ca0283e2635` [CI 7/7](https://github.com/roronoazoroshao/FolderForge/actions/runs/46133155842), Chromium 26/26, [consent 1/1](https://github.com/roronoazoroshao/FolderForge/actions/runs/46133155768). [Owner exception](https://github.com/roronoazoroshao/FolderForge/pull/229#issuecomment-7240995906); direct parent, main confirmed, ref 404. [Post-merge CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46156847166) pending. Exceptions never transfer.
+- API RED `d6773759ffeb11008b311bbdffd8029c7e34ceb3` [failure log](https://github.com/roronoazoroshao/FolderForge/actions/runs/45909375682/job/140213757957): 1 intended failure, 1578 passed/47 skipped. Main Dashboard blob matches RED exactly. Reuse test blob `d0e2937f8e44202619ea52d4d96072a03cd963cc` and candidate Dashboard blob `ee214be0468ff284c2f5ea8d19bc16c1bae323a3` from `e1f3f44ceb6aa0dae9c3a17c05d32c222af791b0`. No new RED execution or fresh GREEN claimed.
+- Four paths: remove two Dashboard endpoints and unused option; preserve auth, Mission Control, MCP tunnel and historical bytes regression; two continuation docs. Main/control entrypoints inspected, code search inconclusive; full runtime closure pending. No host inspection/mutation per owner. #118/#202 OPEN, #218 preserved, no C0/UA promotion or ARB/EBRA expansion.
 
 ## Next actions
-1. Fetch final #229 HEAD and exact-head CI; verify strict visual comparator and regression, genuine non-author review or eligible explicit scoped owner exception, branch policy, merge/ancestry/ref absence only when gated. Navigation labels remain until CLEAN-004.
-2. CLEAN-003A/API reuse preserved RED/GREEN evidence with fresh verification, retain MCP tunnel/auth/history; CLEAN-003B orphan modules, CLEAN-004 retired routes/nav/UI, CLEAN-005 docs/ledger. One branch, ≤5 final paths unless authorized.
-3. SEC-VITE-001 read-only registry/advisory/integrity/native-binding preflight, then authorized remediation; #216 DX-001 closed unmerged, reconcile before reuse. #118 C0 evidence; UA-002 conditional.
+1. Finish API PR with fresh exact-head CI, genuine review or separate eligible scoped exception; merge/ancestry/ref absence.
+2. CLEAN-003B orphan HTTP/store/compat/config and subsystem-only tests; retain historical exclusions. CLEAN-004 routes/nav/UI with strict Chromium; CLEAN-005 docs/ledger, preserve history. One implementation branch, ≤5 paths unless authorized.
+3. SEC-VITE-001 registry/advisory/integrity/native-binding preflight, then authorized remediation. Reconcile #216 closed unmerged and Dependabot #230–232 separately. UA-002 conditional on C0.
 
 **Precedence:** [AGENTS.md](../../AGENTS.md), [Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md), [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [Task Ledger](../../tasks/universal-agent-todo.md), [UA-002 Handoff](../handoffs/NEXT_SESSION.md).
