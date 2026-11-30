@@ -172,15 +172,6 @@ async function shoot(context: BrowserContext, url: string): Promise<Buffer> {
 }
 
 function compare(name: string, viewportLabel: string, actual: Buffer): void {
-  // TEMPORARY CLEAN-004C diagnostic: export anonymous fixture PNG bytes from pinned CI.
-  // Strict comparator below remains active; remove this block before final verification.
-  if (process.env.FF_VISUAL_SNAPSHOTS === '1' && !UPDATE) {
-    const encoded = actual.toString('base64');
-    const count = Math.ceil(encoded.length / 3072);
-    for (let index = 0; index < count; index++) {
-      console.log(`FF_CLEAN004_PNG ${name}.${viewportLabel} ${index + 1}/${count} ${encoded.slice(index * 3072, (index + 1) * 3072)}`);
-    }
-  }
   const baselinePath = join(BASELINES, `${name}.${viewportLabel}.png`);
   if (UPDATE) {
     mkdirSync(BASELINES, { recursive: true });
