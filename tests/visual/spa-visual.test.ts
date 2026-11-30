@@ -46,7 +46,6 @@ const MOBILE = { width: 390, height: 844 } as const;
 
 const ROUTES: ReadonlyArray<{ name: string; path: string }> = [
   { name: 'overview', path: '/' },
-  { name: 'responses', path: '/responses' },
   { name: 'fleet', path: '/fleet' },
   { name: 'tools', path: '/tools' },
   { name: 'tunnels', path: '/tunnels' },
@@ -274,6 +273,46 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   });
 
+  it('redirects the retired Responses route to Fleet without invoking gateway APIs', { timeout: 30_000 }, async () => {
+    const page = await desktop.newPage();
+    const legacyRequests: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path === '/responses/status' || path === '/responses/config') {
+        legacyRequests.push(request.method() + ' ' + path);
+      }
+    });
+    page.on('pageerror', error => pageErrors.push(error.message));
+    try {
+      await page.goto(`${harness.baseUrl}/app/responses`, { waitUntil: 'networkidle' });
+      expect(new URL(page.url()).pathname).toBe('/app/fleet');
+      await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
+      expect(legacyRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('removes retired Agent Loops and Responses navigation on desktop and mobile', { timeout: 30_000 }, async () => {
+    for (const context of [desktop, mobile]) {
+      const page = await context.newPage();
+      try {
+        await page.goto(`${harness.baseUrl}/app/`, { waitUntil: 'networkidle' });
+        const nav = page.getByRole('navigation');
+        await nav.getByRole('link', { name: 'Fleet', exact: true }).waitFor({ state: 'visible' });
+        expect(await nav.locator('a[href="/app/agent-loops"], a[href="/app/responses"]').count()).toBe(0);
+        expect(await nav.getByRole('link', { name: 'Agent loops', exact: true }).count()).toBe(0);
+        expect(await nav.getByRole('link', { name: 'OpenAI API', exact: true }).count()).toBe(0);
+        await nav.getByRole('link', { name: 'Fleet', exact: true }).click();
+        await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
   it('retires the legacy Responses UI without invoking gateway APIs or exposing obsolete controls', { timeout: 30_000 }, async () => {
     const page = await desktop.newPage();
     const legacyRequests: string[] = [];
@@ -288,11 +327,12 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     try {
       await page.goto(`${harness.baseUrl}/app/responses`, { waitUntil: 'networkidle' });
       expect(legacyRequests).toEqual([]);
-      expect(await page.getByRole('heading', { name: 'Responses gateway retired', exact: true }).isVisible()).toBe(true);
+      expect(await page.getByRole('heading', { name: 'Responses gateway retired', exact: true }).count()).toBe(0);
       expect(await page.getByText(/folderforge-agent|Governed default for \/v1|Codex connection/).count()).toBe(0);
       expect(await page.getByRole('button', { name: /Save workflow|Start HTTPS tunnel|Stop tunnel|Refresh tunnel/ }).count()).toBe(0);
-      expect(await page.getByRole('combobox').count()).toBe(0);
-      await page.getByRole('link', { name: 'Go to Fleet', exact: true }).click();
+      expect(await page.getByRole('combobox', { name: /workflow/i }).count()).toBe(0);
+      expect(await page.getByRole('link', { name: 'Go to Fleet', exact: true }).count()).toBe(0);
+      expect(new URL(page.url()).pathname).toBe('/app/fleet');
       await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
       expect(legacyRequests).toEqual([]);
       expect(pageErrors).toEqual([]);
