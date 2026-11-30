@@ -274,6 +274,46 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   });
 
+  it('redirects the retired Responses route to Fleet without invoking gateway APIs', { timeout: 30_000 }, async () => {
+    const page = await desktop.newPage();
+    const legacyRequests: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path === '/responses/status' || path === '/responses/config') {
+        legacyRequests.push(request.method() + ' ' + path);
+      }
+    });
+    page.on('pageerror', error => pageErrors.push(error.message));
+    try {
+      await page.goto(`${harness.baseUrl}/app/responses`, { waitUntil: 'networkidle' });
+      expect(new URL(page.url()).pathname).toBe('/app/fleet');
+      await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
+      expect(legacyRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('removes retired Agent Loops and Responses navigation on desktop and mobile', { timeout: 30_000 }, async () => {
+    for (const context of [desktop, mobile]) {
+      const page = await context.newPage();
+      try {
+        await page.goto(`${harness.baseUrl}/app/`, { waitUntil: 'networkidle' });
+        const nav = page.getByRole('navigation');
+        await nav.getByRole('link', { name: 'Fleet', exact: true }).waitFor({ state: 'visible' });
+        expect(await nav.locator('a[href="/app/agent-loops"], a[href="/app/responses"]').count()).toBe(0);
+        expect(await nav.getByRole('link', { name: 'Agent loops', exact: true }).count()).toBe(0);
+        expect(await nav.getByRole('link', { name: 'OpenAI API', exact: true }).count()).toBe(0);
+        await nav.getByRole('link', { name: 'Fleet', exact: true }).click();
+        await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
   it('retires the legacy Responses UI without invoking gateway APIs or exposing obsolete controls', { timeout: 30_000 }, async () => {
     const page = await desktop.newPage();
     const legacyRequests: string[] = [];
