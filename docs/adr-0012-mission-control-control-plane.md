@@ -4,6 +4,8 @@
 - Date: 2026-08-25
 - Updated: 2026-08-25
 
+> **Partial supersession (2026-11-30):** This original proposal remains historical evidence. Its council-specific context, Council runs screen proposal and section 4 (Agent council loop), including council-specific consequences, are retired under PRODUCT-CLEANUP-001; they are not a roadmap target, executable contract or independent approval mechanism. The other provisioner, Mission Control and tunnel decisions are not retired by this notice. Follow the [Universal Agent roadmap](strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) and [current governance](continuation/MASTER_PROMPT.md); no operational C0 certification is implied.
+
 ## Context
 
 FolderForge 2.8.2 already provides a governed MCP control surface for one active

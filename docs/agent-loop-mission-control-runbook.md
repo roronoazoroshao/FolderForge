@@ -1,5 +1,7 @@
 # Agent Loop and Mission Control runbook
 
+> **RETIRED — historical evidence only (2026-11-30).** Do not follow the archived connection, credential, gateway or workflow instructions below. PRODUCT-CLEANUP-001 removed the Agent Loop and Responses orchestration; `/responses/status`, `/responses/config` and legacy Agent Loop HTTP routes are covered by retirement regression tests. The old SPA deep links redirect to Fleet. The former `/v1` gateway is not a current supported client contract. For current MCP connection guidance see [ChatGPT connection](chatgpt-connect.md), [OpenAI Secure MCP Tunnel](openai-secure-mcp-tunnel.md) and [Mission Control](mission-control.md). Source integration is not a live deployment claim. The original record is preserved below.
+
 ## Public OpenAI-compatible endpoint
 
 Use the public HTTPS base URL with `/v1`, not `/mcp`. The gateway exposes `/v1/models` and `/v1/responses` for Codex-compatible clients. The current model id is `folderforge-agent`.
