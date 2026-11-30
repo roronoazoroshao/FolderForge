@@ -1,5 +1,7 @@
 # Agent Council — autonomous improvement loop
 
+> **Historical / retired product direction (2026-11-30).** The original text below is preserved as evidence, not an active feature, execution instruction or approval mechanism. Wearing multiple hats is not independent review. Agent Loops and Responses orchestration were retired through PRODUCT-CLEANUP-001; [#239](https://github.com/roronoazoroshao/FolderForge/pull/239) integrated the final legacy screen/navigation removal. [#202](https://github.com/roronoazoroshao/FolderForge/issues/202) and [#218](https://github.com/roronoazoroshao/FolderForge/pull/218) remain historical/security evidence; this note does not close either or certify operational C0. Follow [AGENTS.md](../AGENTS.md) and [FF-RECURSIVE-01](continuation/MASTER_PROMPT.md) for current governance.
+
 Formalization of the multi-expert council that evolves this repo (ADR-0012,
 Phase 4). The council is a *discipline*, not a daemon: each session runs the
 loop below and records outcomes in the Notion track log.
