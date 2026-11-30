@@ -207,8 +207,7 @@ reaped automatically on the next start, while a port held by a foreign
 process yields an actionable error instead of a bare EADDRINUSE.
 
 See [docs/adr-0012-mission-control-control-plane.md](docs/adr-0012-mission-control-control-plane.md)
-for the design and [docs/agent-council.md](docs/agent-council.md) for the review
-process.
+for the design. The former [Agent Council](docs/agent-council.md) is historical, not an active runtime or independent review authority. Agent Loops and Responses orchestration are retired; legacy dashboard links redirect to Fleet. See the [current continuation](docs/continuation/CURRENT_CONTEXT.md) for source integration evidence and remaining gates.
 
 ### ChatGPT through OpenAI Secure MCP Tunnel
 
