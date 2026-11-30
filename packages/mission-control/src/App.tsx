@@ -23,7 +23,6 @@ import { PluginsScreen } from './screens/Plugins';
 import { ApprovalsScreen } from './screens/Approvals';
 import { AuditScreen } from './screens/Audit';
 import { SettingsScreen } from './screens/Settings';
-import { AgentLoopsScreen } from './screens/AgentLoops';
 import { ResponsesScreen } from './screens/Responses';
 
 const NAV = [
@@ -101,7 +100,7 @@ function Shell() {
           <Routes>
             <Route path="/" element={<OverviewScreen />} />
             <Route path="/fleet" element={<FleetScreen />} />
-            <Route path="/agent-loops" element={<AgentLoopsScreen />} />
+            <Route path="/agent-loops" element={<Navigate to="/fleet" replace />} />
             <Route path="/responses" element={<ResponsesScreen />} />
             <Route path="/tools" element={<ToolsScreen />} />
             <Route path="/tunnels" element={<TunnelsScreen />} />

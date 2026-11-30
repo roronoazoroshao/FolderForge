@@ -250,6 +250,30 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   }
 
+  it('redirects the retired Agent Loops route to Fleet without invoking legacy APIs', { timeout: 30_000 }, async () => {
+    const page = await desktop.newPage();
+    const legacyRequests: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path === '/agent-loops' || path.startsWith('/agent-loops/')) {
+        legacyRequests.push(request.method() + ' ' + path);
+      }
+    });
+    page.on('pageerror', error => pageErrors.push(error.message));
+    try {
+      await page.goto(`${harness.baseUrl}/app/agent-loops`, { waitUntil: 'networkidle' });
+      expect(legacyRequests).toEqual([]);
+      expect(new URL(page.url()).pathname).toBe('/app/fleet');
+      await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
+      expect(await page.getByRole('button', { name: /Create loop|Run autonomous loop|Decide council/ }).count()).toBe(0);
+      expect(legacyRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('retires the legacy Responses UI without invoking gateway APIs or exposing obsolete controls', { timeout: 30_000 }, async () => {
     const page = await desktop.newPage();
     const legacyRequests: string[] = [];
