@@ -57,7 +57,9 @@ plus `failed` with `lastError`. Every transition is an audit event.
 | `POST /tunnels` | Start a tunnel for an instance: `{ instanceId, kind }` (requires `auth.mode != "none"` on the target; approval-gated). |
 | `POST /tunnels/:id/stop` | Stop and detach; writes a tunnel receipt to the audit log. |
 
-## New: council visibility (Phase 4)
+## Historical proposal: council visibility (retired Phase 4)
+
+> **Retired / not an active API contract (2026-11-30).** The following table and explanation are preserved as proposal history, not supported endpoints or client implementation instructions. PRODUCT-CLEANUP-001 retired council orchestration; generic governed MCP workflows remain supported as described in [Workflows](workflows.md). The versioning section does not promise continued support for these retired proposal paths.
 
 | Endpoint | Purpose |
 | --- | --- |
