@@ -46,7 +46,6 @@ const MOBILE = { width: 390, height: 844 } as const;
 
 const ROUTES: ReadonlyArray<{ name: string; path: string }> = [
   { name: 'overview', path: '/' },
-  { name: 'responses', path: '/responses' },
   { name: 'fleet', path: '/fleet' },
   { name: 'tools', path: '/tools' },
   { name: 'tunnels', path: '/tunnels' },
@@ -173,6 +172,15 @@ async function shoot(context: BrowserContext, url: string): Promise<Buffer> {
 }
 
 function compare(name: string, viewportLabel: string, actual: Buffer): void {
+  // TEMPORARY CLEAN-004C diagnostic: export anonymous fixture PNG bytes from pinned CI.
+  // Strict comparator below remains active; remove this block before final verification.
+  if (process.env.FF_VISUAL_SNAPSHOTS === '1' && !UPDATE) {
+    const encoded = actual.toString('base64');
+    const count = Math.ceil(encoded.length / 3072);
+    for (let index = 0; index < count; index++) {
+      console.log(`FF_CLEAN004_PNG ${name}.${viewportLabel} ${index + 1}/${count} ${encoded.slice(index * 3072, (index + 1) * 3072)}`);
+    }
+  }
   const baselinePath = join(BASELINES, `${name}.${viewportLabel}.png`);
   if (UPDATE) {
     mkdirSync(BASELINES, { recursive: true });
@@ -328,11 +336,12 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     try {
       await page.goto(`${harness.baseUrl}/app/responses`, { waitUntil: 'networkidle' });
       expect(legacyRequests).toEqual([]);
-      expect(await page.getByRole('heading', { name: 'Responses gateway retired', exact: true }).isVisible()).toBe(true);
+      expect(await page.getByRole('heading', { name: 'Responses gateway retired', exact: true }).count()).toBe(0);
       expect(await page.getByText(/folderforge-agent|Governed default for \/v1|Codex connection/).count()).toBe(0);
       expect(await page.getByRole('button', { name: /Save workflow|Start HTTPS tunnel|Stop tunnel|Refresh tunnel/ }).count()).toBe(0);
-      expect(await page.getByRole('combobox').count()).toBe(0);
-      await page.getByRole('link', { name: 'Go to Fleet', exact: true }).click();
+      expect(await page.getByRole('combobox', { name: /workflow/i }).count()).toBe(0);
+      expect(await page.getByRole('link', { name: 'Go to Fleet', exact: true }).count()).toBe(0);
+      expect(new URL(page.url()).pathname).toBe('/app/fleet');
       await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
       expect(legacyRequests).toEqual([]);
       expect(pageErrors).toEqual([]);
