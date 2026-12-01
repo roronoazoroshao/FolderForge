@@ -167,6 +167,7 @@
     "qs": "6.17.1",
     "body-parser": "2.4.0",
     "ip-address": "10.7.5",
-    "minimatch": "11.0.3"
+    "minimatch": "11.0.3",
+    "cross-spawn": "7.1.0"
   }
 }
