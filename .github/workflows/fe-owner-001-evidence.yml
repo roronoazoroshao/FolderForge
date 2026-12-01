@@ -1,0 +1,98 @@
+name: FE-OWNER-001 isolated evidence (never merge)
+on:
+  push:
+    branches: [diagnostic/fe-owner-001-evidence]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /tmp/folderforge-ci-chromium
+      FF_VISUAL_REQUIRE_BROWSER: '1'
+      FF_VISUAL_SNAPSHOTS: '1'
+      npm_config_registry: https://registry.npmjs.org
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 28544822225b399a38cee461990d45597cd05e62
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = "28544822225b399a38cee461990d45597cd05e62"
+          node -v
+          npm -v
+      - name: Read-only lockfile audit in disposable copies
+        run: |
+          node --input-type=module <<'JS'
+          import {mkdtempSync, readFileSync, writeFileSync, copyFileSync, rmSync} from 'node:fs';
+          import {tmpdir} from 'node:os';
+          import {join} from 'node:path';
+          import {spawnSync} from 'node:child_process';
+          const read = p => JSON.parse(readFileSync(p, 'utf8'));
+          const fixture = read('compatibility/child-mcp-third-party.json');
+          const fLock = 'compatibility/child-mcp-third-party.package-lock.json';
+          const lock = read(fLock);
+          const cases = [
+            ['fixture', fLock, {name: lock.name, version: lock.version, private: true, dependencies: lock.packages[''].dependencies, overrides: Object.fromEntries(fixture.npmOverrides.map(x=>[x.package,x.version]))}],
+            ['root', 'package-lock.json', read('package.json')],
+            ['frontend', 'packages/mission-control/package-lock.json', read('packages/mission-control/package.json')]
+          ];
+          for (const [name, path, manifest] of cases) {
+            const dir = mkdtempSync(join(tmpdir(),'ff-owner-audit-'));
+            try {
+              copyFileSync(path, join(dir,'package-lock.json'));
+              writeFileSync(join(dir,'package.json'), JSON.stringify(manifest));
+              const p = spawnSync('npm',['audit','--package-lock-only','--json','--registry=https://registry.npmjs.org'],{cwd:dir,encoding:'utf8',timeout:120000,maxBuffer:4*1024*1024});
+              let a;
+              try {a=JSON.parse(p.stdout)} catch {throw Error(name+' audit did not return JSON, status='+p.status)}
+              if(!a.metadata?.vulnerabilities || a.error) throw Error(name+' audit metadata unavailable');
+              console.log('FF_AUDIT '+JSON.stringify({name,status:p.status,summary:a.metadata.vulnerabilities,vulnerabilities:a.vulnerabilities}));
+              for(const [pkg,v] of Object.entries(a.vulnerabilities??{})){
+                const meta=spawnSync('npm',['view',pkg,'version','dist.integrity','engines','--json','--registry=https://registry.npmjs.org'],{cwd:dir,encoding:'utf8',timeout:30000,maxBuffer:1024*1024});
+                if(meta.status===0)console.log('FF_REGISTRY '+JSON.stringify({pkg,metadata:JSON.parse(meta.stdout)}));
+              }
+            }finally{rmSync(dir,{recursive:true,force:true})}
+          }
+          JS
+      - name: Install pinned build dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --prefix packages/mission-control --ignore-scripts
+      - name: Build actual SPA
+        run: |
+          npm run build:adapter-godot
+          npm run build:mission-control
+          test -s packages/mission-control/dist/index.html
+      - name: Install pinned Chromium
+        run: node node_modules/playwright-core/cli.js install --with-deps chromium
+      - name: Capture existing strict Fleet regression evidence
+        run: |
+          set +e
+          npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose -t 'matches the baseline for fleet'
+          rc=$?
+          set -e
+          echo "STRICT_VISUAL_EXIT=$rc"
+          test -s /tmp/ff-visual-fleet.desktop.actual.png
+          test -s /tmp/ff-visual-fleet.mobile.actual.png
+          node --input-type=module <<'JS'
+          import {readFileSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          for(const v of ['desktop','mobile']){
+            const b=readFileSync('/tmp/ff-visual-fleet.'+v+'.actual.png');
+            const s=b.toString('base64');
+            console.log('FF_PNG_META '+JSON.stringify({view:v,sha256:createHash('sha256').update(b).digest('hex'),bytes:b.length,width:b.readUInt32BE(16),height:b.readUInt32BE(20),chunks:Math.ceil(s.length/4096)}));
+            for(let i=0;i<s.length;i+=4096)console.log('FF_PNG '+v+' '+(i/4096)+' '+s.slice(i,i+4096));
+          }
+          JS
+      - name: Preserve actual Fleet PNGs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fe-owner-001-actual-pngs
+          path: /tmp/ff-visual-fleet.*.actual.png
+          if-no-files-found: error
+          retention-days: 14
