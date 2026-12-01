@@ -249,6 +249,35 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   }
 
+  it('distinguishes unavailable approval data from a verified zero count', { timeout: 30_000 }, async () => {
+    const page = await desktop.newPage();
+    let unavailable = true;
+    await page.route(url => url.pathname === '/approvals', async route => {
+      if (unavailable) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Approval service unavailable' }),
+        });
+      } else {
+        await route.continue();
+      }
+    });
+    try {
+      const failedResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === '/approvals' && response.status() === 503);
+      await page.goto(`${harness.baseUrl}/app/`, { waitUntil: 'networkidle' });
+      await failedResponse;
+      const approvalStat = page.getByText('pending approvals', { exact: true }).locator('..');
+      expect(await approvalStat.innerText()).not.toMatch(/^0\s+pending approvals$/);
+      expect(await approvalStat.innerText()).toMatch(/Unavailable/i);
+      unavailable = false;
+      await expect.poll(() => approvalStat.innerText(), { timeout: 12_000 }).toMatch(/^0\s+pending approvals$/);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('redirects the retired Agent Loops route to Fleet without invoking legacy APIs', { timeout: 30_000 }, async () => {
     const page = await desktop.newPage();
     const legacyRequests: string[] = [];
