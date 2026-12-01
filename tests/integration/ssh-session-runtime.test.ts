@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -202,6 +203,36 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
         await closed;
       }
     }, 20_000);
+
+    it.skipIf(process.platform !== 'linux')('never reclaims an active legacy listener or an unsafe socket entry', async () => {
+      const h = harness();
+      const path = join(h.root, 'ssh-operator.sock');
+      const legacy = createServer(socket => socket.end());
+      await new Promise<void>((resolve, reject) => {
+        legacy.once('error', reject);
+        legacy.listen(path, resolve);
+      });
+      chmodSync(path, 0o600);
+      try {
+        const inode = lstatSync(path).ino;
+        await expect(startSshOperatorRuntime(h.options)).rejects.toThrow('SSH_OPERATOR_IPC_ALREADY_BOUND');
+        expect(lstatSync(path).ino).toBe(inode);
+        expect(legacy.listening).toBe(true);
+      } finally {
+        await new Promise<void>(resolve => legacy.close(() => resolve()));
+      }
+      writeFileSync(path, 'not a socket', { mode: 0o600 });
+      await expect(startSshOperatorRuntime(h.options)).rejects.toThrow('UNSAFE_SSH_OPERATOR_IPC_SOCKET');
+      expect(readFileSync(path, 'utf8')).toBe('not a socket');
+      rmSync(path);
+      symlinkSync(join(h.root, 'missing-target'), path);
+      await expect(startSshOperatorRuntime(h.options)).rejects.toThrow('UNSAFE_SSH_OPERATOR_IPC_SOCKET');
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      rmSync(path);
+      // Failed startup releases its lock; a valid new listener can now bind.
+      const runtime = await startSshOperatorRuntime(h.options);
+      await runtime.close();
+    });
 
     it('fails closed on a second competing Dashboard broker, without taking over its socket', async () => {
       const h = harness();

@@ -1,12 +1,90 @@
 import {
-  chmodSync, existsSync, lstatSync, unlinkSync,
+  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, unlinkSync,
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import type { SshHelperBootstrap, SshHelperBroker } from './ssh-session-helper.js';
 import type { SshSessionBroker, OperatorProofSource } from './ssh-session-broker.js';
 
 const PROTOCOL = 'folderforge-ssh-operator-bootstrap-v1';
+
+/**
+ * Linux advisory lock is held by the parent open-file description for the
+ * lifetime of the listener. The lock file is never removed: replacing its inode
+ * would permit competing locks. Kernel releases the lock after process death.
+ * On other supported platforms keep the previous fail-closed socket behavior.
+ */
+function acquireSocketBindLock(path: string, uid: number): () => void {
+  if (process.platform !== 'linux') return () => {};
+  const fd = openSync(path + '.bind-lock',
+    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o077) !== 0 || stat.nlink !== 1) {
+      throw new Error('UNSAFE_SSH_OPERATOR_IPC_LOCK');
+    }
+    // No shell, untrusted arguments or inherited secret output. The inherited
+    // FD shares the parent's open-file description, so the lock survives the
+    // flock utility exiting and disappears automatically if the parent dies.
+    const executable = existsSync('/usr/bin/flock') ? '/usr/bin/flock' : '/bin/flock';
+    const result = spawnSync(executable, ['-n', '-E', '73', '3'], {
+      stdio: ['ignore', 'ignore', 'ignore', fd], timeout: 2_000,
+    });
+    if (result.status === 73) throw new Error('SSH_OPERATOR_IPC_ALREADY_BOUND');
+    if (result.error || result.status !== 0) throw new Error('SSH_OPERATOR_IPC_LOCK_UNAVAILABLE');
+    return () => closeSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function socketConnectionRefused(path: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const socket = createConnection(path);
+    let connected = false;
+    socket.once('connect', () => {
+      connected = true;
+      // A live legacy listener need not implement the new locking protocol.
+      // Drain its response without inspecting or retaining any proof.
+      socket.resume();
+      socket.end();
+      resolve(false);
+    });
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      resolve(!connected && error.code === 'ECONNREFUSED');
+      socket.destroy();
+    });
+    const timer = setTimeout(() => {
+      resolve(false);
+      socket.destroy();
+    }, 1_000);
+    timer.unref();
+    socket.once('close', () => { clearTimeout(timer); resolve(false); });
+  });
+}
+
+async function recoverStaleSocket(path: string, uid: number): Promise<void> {
+  const before = lstatSync(path, { throwIfNoEntry: false });
+  if (!before) return;
+  if (process.platform !== 'linux') throw new Error('SSH_OPERATOR_IPC_ALREADY_BOUND');
+  if (!before.isSocket() || before.isSymbolicLink() ||
+      before.uid !== uid || (before.mode & 0o077) !== 0) {
+    throw new Error('UNSAFE_SSH_OPERATOR_IPC_SOCKET');
+  }
+  if (!await socketConnectionRefused(path)) throw new Error('SSH_OPERATOR_IPC_ALREADY_BOUND');
+  // The Linux lifetime lock serializes all upgraded listeners. Never remove
+  // an entry whose identity changed during the probe, and never remove a live
+  // listener or a file of a different type.
+  const after = lstatSync(path, { throwIfNoEntry: false });
+  if (!after || after.dev !== before.dev || after.ino !== before.ino ||
+      !after.isSocket() || after.uid !== uid || (after.mode & 0o077) !== 0) {
+    throw new Error('SSH_OPERATOR_IPC_SOCKET_CHANGED');
+  }
+  unlinkSync(path);
+}
+
 
 /**
  * Unix socket is protected by a 0700 service-UID directory and a 0600 socket.
@@ -30,7 +108,13 @@ export async function startSshOperatorIpcServer(
       directory.uid !== broker.serviceUid || (directory.mode & 0o077) !== 0) {
     throw new Error('UNSAFE_SSH_OPERATOR_IPC_DIRECTORY');
   }
-  if (existsSync(path)) throw new Error('SSH_OPERATOR_IPC_ALREADY_BOUND');
+  const releaseBindLock = acquireSocketBindLock(path, broker.serviceUid);
+  try {
+    await recoverStaleSocket(path, broker.serviceUid);
+  } catch (error) {
+    releaseBindLock();
+    throw error;
+  }
 
   const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
@@ -74,9 +158,13 @@ export async function startSshOperatorIpcServer(
     // to that other listener. NEVER remove it from this failed startup.
     // Only a listener that successfully bound this path may clean it up.
     const boundHere = server.listening;
-    if (boundHere) {
-      server.close();
-      if (existsSync(path)) unlinkSync(path);
+    try {
+      if (boundHere) {
+        await new Promise<void>(done => server.close(() => done()));
+        // Node removes its bound Unix socket on close; do not unlink a successor.
+      }
+    } finally {
+      releaseBindLock();
     }
     throw e;
   }
@@ -88,8 +176,12 @@ export async function startSshOperatorIpcServer(
       if (closed) return;
       closed = true;
       for (const socket of sockets) socket.destroy();
-      await new Promise<void>((done, fail) => server.close(error => error ? fail(error) : done()));
-      if (existsSync(path)) unlinkSync(path);
+      try {
+        await new Promise<void>((done, fail) => server.close(error => error ? fail(error) : done()));
+        // Node removes its bound Unix socket on close; do not unlink a successor.
+      } finally {
+        releaseBindLock();
+      }
     },
   };
 }
