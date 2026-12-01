@@ -338,6 +338,45 @@ describe('SSH-verified one-click Fleet enrollment', () => {
     expect(JSON.stringify(h.container.fleet.list())).not.toContain(data.data.token);
   });
 
+  it('quickstarts the selected tool preset with the same verified owner and host execution profile', async () => {
+    const h = await setup();
+    const project = join(h.root, 'selected-tools');
+    mkdirSync(project);
+    const start = vi.spyOn(h.container.fleet, 'start').mockImplementation(id => h.container.fleet.get(id));
+    const headers = {
+      origin: h.base, 'sec-fetch-site': 'same-origin',
+      'content-type': 'application/json',
+      cookie: h.cookie, 'x-folderforge-operator-csrf': h.view!.csrfToken,
+      [SSH_BROWSER_CHANNEL_HEADER]: h.browserChannel,
+    };
+    const call = (body: unknown, authorized = true) => fetch(h.base + '/fleet/quickstart', {
+      method: 'POST',
+      headers: authorized ? headers : { origin: h.base, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    expect((await call({ projectPath: project, toolsPreset: 'vibe-lite' }, false)).status).toBe(403);
+    expect((await call({ projectPath: project, toolsPreset: 'not-a-preset' })).status).toBe(400);
+    expect((await call({ projectPath: project, toolsPreset: 'vibe-lite', authMode: 'none' })).status).toBe(400);
+    expect((await call({ projectPath: project, toolsPreset: 'vibe-lite', policyMode: 'readonly' })).status).toBe(400);
+    expect(h.container.fleet.list()).toHaveLength(1);
+    expect(start).not.toHaveBeenCalled();
+
+    const response = await call({ projectPath: project, toolsPreset: 'vibe-lite' });
+    expect(response.status).toBe(201);
+    const result = await response.json() as { ok: boolean; data: { id: string; activation: { status: string } } };
+    expect(result.ok).toBe(true);
+    expect(result.data.activation.status).toBe('start_requested');
+    expect(h.container.fleet.get(result.data.id)).toMatchObject({
+      projectPath: project, toolsPreset: 'vibe-lite', policyMode: 'danger',
+      terminalExecution: 'trusted-host', authMode: 'token',
+    });
+    expect(() => h.service.assertAuthorized(result.data.id, {
+      toolsPreset: 'vibe-lite', policyMode: 'danger', terminalExecution: 'trusted-host',
+    })).not.toThrow();
+    expect(start).toHaveBeenCalledExactlyOnceWith(result.data.id);
+  });
+
   it('quickstart refuses unauthenticated, out-of-root or stale owner access before provisioning', async () => {
     const h = await setup();
     const project = join(h.root, 'next-project');
