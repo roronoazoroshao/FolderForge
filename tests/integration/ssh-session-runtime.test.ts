@@ -154,6 +154,55 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
       expect(existsSync(join(h.root, 'ssh-sessions'))).toBe(false);
     });
 
+    it.skipIf(process.platform !== 'linux')('recovers both owner sockets after the previous Dashboard process is killed', async () => {
+      const h = harness();
+      const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+      const script = [
+        "import { startSshOperatorRuntime } from './src/operator/ssh-session-runtime.ts';",
+        "await startSshOperatorRuntime({ ...JSON.parse(process.argv[1]), now: Date.now });",
+        "process.stdout.write('READY\\n');",
+        "setInterval(() => {}, 1000);",
+      ].join('\n');
+      const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script,
+        JSON.stringify({ ...h.options, now: undefined, projectRoots: h.options.projectRoots })],
+      { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      // Only the disposable fixture process is killed; never a production listener.
+      const closed = once(child, 'close');
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let output = '';
+          const timer = setTimeout(() => reject(new Error('FIXTURE_READY_TIMEOUT')), 10_000);
+          child.once('error', error => { clearTimeout(timer); reject(error); });
+          child.once('exit', code => { clearTimeout(timer); reject(new Error('FIXTURE_EXIT:' + code)); });
+          child.stdout.on('data', chunk => {
+            output += chunk.toString('utf8');
+            if (output.includes('READY\n')) { clearTimeout(timer); resolve(); }
+          });
+        });
+        child.kill('SIGKILL');
+        await closed;
+        expect(existsSync(join(h.root, 'ssh-operator.sock'))).toBe(true);
+        expect(existsSync(join(h.root, 'local-owner.sock'))).toBe(true);
+        const runtime = await startSshOperatorRuntime(h.options);
+        try {
+          for (const socketPath of [runtime.socketPath, runtime.localSocketPath]) {
+            const client = await openSshOperatorIpcClient(socketPath, h.options.serviceUid);
+            const proof = client.openFromHost(h.options.serviceUid);
+            const session = runtime.broker.exchangeBootstrap(proof.bootstrapSecret);
+            expect(runtime.broker.assertLiveSession(session.sessionId).installationId)
+              .toBe(h.options.installationId);
+            client.revokeLease(proof.leaseId);
+          }
+          await expect(startSshOperatorRuntime(h.options)).rejects.toThrow('SSH_OPERATOR_IPC_ALREADY_BOUND');
+        } finally {
+          await runtime.close();
+        }
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        await closed;
+      }
+    }, 20_000);
+
     it('fails closed on a second competing Dashboard broker, without taking over its socket', async () => {
       const h = harness();
       const first = await startSshOperatorRuntime(h.options);
