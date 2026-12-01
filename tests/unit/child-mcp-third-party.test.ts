@@ -60,15 +60,21 @@ describe('third-party child MCP compatibility manifest', () => {
     expect(report.npmOverrides).toEqual([
       expect.objectContaining({
         package: 'glob',
-        version: '14.0.3',
+        version: '14.0.7',
         integrity: expect.stringMatching(/^sha512-/),
-        reason: expect.stringMatching(/GHSA-3g3m-2fjr-6pw4/),
+        reason: expect.stringMatching(/GHSA-qxr8-q827-836c/),
       }),
       expect.objectContaining({
         package: 'minimatch',
-        version: '11.0.3',
+        version: '11.0.5',
         integrity: expect.stringMatching(/^sha512-/),
         reason: expect.stringMatching(/GHSA-g3hv-75wg-m249/),
+      }),
+      expect.objectContaining({
+        package: 'cross-spawn',
+        version: '7.1.0',
+        integrity: expect.stringMatching(/^sha512-/),
+        reason: expect.stringContaining('GHSA-ghv9-86vm-4v8m'),
       }),
       expect.objectContaining({
         package: '@hono/node-server',
@@ -92,8 +98,9 @@ describe('third-party child MCP compatibility manifest', () => {
     };
     expect(pinnedInstallSpecs(manifest)).toEqual([
       ...manifest.profiles.map((profile) => `${profile.package}@${profile.version}`),
-      'glob@14.0.3',
-      'minimatch@11.0.3',
+      'glob@14.0.7',
+      'minimatch@11.0.5',
+      'cross-spawn@7.1.0',
       '@hono/node-server@2.1.6',
       'hono@4.13.16',
     ]);
@@ -130,13 +137,18 @@ describe('third-party child MCP compatibility manifest', () => {
     const pins = new Map(manifest.npmOverrides.map((entry) => [entry.package, entry]));
 
     expect(pins.get('glob')).toMatchObject({
-      version: '14.0.3',
-      integrity: 'sha512-A1vjIwC3qpdCso45Iw127gnp7sPhqgY8lUQhDrArIs+GbmfaaVPFuoyy7WyLT9EPZCRZ7j7aLdwUhQmHWesEow==',
-      reason: expect.stringContaining('GHSA-3g3m-2fjr-6pw4'),
+      version: '14.0.7',
+      integrity: 'sha512-ob8P0VbyEjcLG2ycNYmzYhZj65kkcN5b7tt5moGhTq3rkXtuU8MB+i0GIzPtLnSHVF2DkK4M+nQRojDvsOGVJw==',
+      reason: expect.stringContaining('GHSA-qxr8-q827-836c'),
+    });
+    expect(pins.get('cross-spawn')).toMatchObject({
+      version: '7.1.0',
+      integrity: 'sha512-/PHUIV1x/hZLpJN8KmyV2aYkT8pll4RjQ59TmhwkL/9B4HdOtlBQ2pos6iB2cfVRzpGHk3HXlRa8sdVYrPjIYw==',
+      reason: expect.stringContaining('GHSA-ghv9-86vm-4v8m'),
     });
     expect(pins.get('minimatch')).toMatchObject({
-      version: '11.0.3',
-      integrity: 'sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==',
+      version: '11.0.5',
+      integrity: 'sha512-snPlVppFcYWfLLFQGhDxUyBcHNtMlWmn3jtj7pEaO+DP8pqL0IvAzXhMYmn1z9ASNtgmwLBdFxSf4tMUB0OTKA==',
       reason: expect.stringContaining('GHSA-g3hv-75wg-m249'),
     });
   });
@@ -231,7 +243,7 @@ describe('third-party dependency resolution safety on every OS', () => {
     expect(result.dependencies['@modelcontextprotocol/server-filesystem']).toBe('2026.7.10');
     expect(result.dependencies['@playwright/mcp']).toBe('0.0.78');
     expect(Object.keys(result.dependencies)).toHaveLength(5);
-    expect(result.overrides).toMatchObject({ glob: '14.0.3', minimatch: '11.0.3' });
+    expect(result.overrides).toMatchObject({ glob: '14.0.7', minimatch: '11.0.5', 'cross-spawn': '7.1.0' });
   });
 
   it('rejects any nested vulnerable override resolution instead of silently accepting it', async () => {
@@ -255,7 +267,7 @@ describe('third-party dependency resolution safety on every OS', () => {
         version: '10.5.0', integrity: 'sha512-old',
       },
     } };
-    expect(() => check(macosRegression, manifest.npmOverrides)).toThrow(/glob.*10\.5\.0.*14\.0\.3/);
+    expect(() => check(macosRegression, manifest.npmOverrides)).toThrow(/glob.*10\.5\.0.*14\.0\.7/);
   });
 });
 
