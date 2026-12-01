@@ -43,7 +43,9 @@ export function OverviewScreen() {
   const instances = fleet.data?.instances ?? [];
   const running = instances.filter((i) => i.state === 'running').length;
   const liveTunnels = (tunnels.data?.tunnels ?? []).filter((t) => t.state === 'running').length;
-  const pending = approvals.data?.pending?.length ?? 0;
+  const pending = !approvals.error && Array.isArray(approvals.data?.pending)
+    ? approvals.data.pending.length
+    : null;
   const firstLoad = fleet.loading && tunnels.loading && approvals.loading && status.loading;
 
   return (
@@ -74,10 +76,19 @@ export function OverviewScreen() {
         <Stat label="instances running" value={running} icon={<Boxes size={17} />} tone={running > 0 ? 'good' : 'default'} />
         <Stat label="folders provisioned" value={instances.length} icon={<FolderGit2 size={17} />} />
         <Stat label="public tunnels" value={liveTunnels} icon={<Share2 size={17} />} tone={liveTunnels > 0 ? 'warn' : 'default'} />
-        <Stat label="pending approvals" value={pending} icon={<ListChecks size={17} />} tone={pending > 0 ? 'warn' : 'default'} />
+        <Stat label="pending approvals"
+          value={pending ?? <span className="text-sm" role="status">{approvals.loading ? 'Loading…' : 'Unavailable'}</span>}
+          icon={<ListChecks size={17} />}
+          tone={pending === null ? (approvals.loading ? 'default' : 'warn') : pending > 0 ? 'warn' : 'default'} />
       </div>
 
-      {pending > 0 ? (
+      {pending === null && !approvals.loading ? (
+        <div role="status" className="rounded-lg border border-[#6b571d] bg-[#30270d]/40 px-4 py-3 text-sm text-warn">
+          Approval data unavailable. Retrying automatically; the pending count is not verified.
+        </div>
+      ) : null}
+
+      {pending !== null && pending > 0 ? (
         <Card className="border-[#6b571d] bg-[#30270d]/40">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-[13px] text-warn">
