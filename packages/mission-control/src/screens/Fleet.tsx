@@ -100,7 +100,7 @@ export function FleetScreen() {
   const cf = useApi<CloudflareStatus>('/cloudflare/status');
 
   const [path, setPath] = useState('');
-  const [preset, setPreset] = useState('vibe');
+  const [preset, setPreset] = useState('full');
   const [policy, setPolicy] = useState('dev');
   const [executionProfile, setExecutionProfile] = useState('inherit');
   const [authMode, setAuthMode] = useState<FleetAuthMode>('token');
@@ -206,7 +206,7 @@ export function FleetScreen() {
         method: 'POST',
         sensitive: true,
         headers,
-        body: { projectPath },
+        body: { projectPath, toolsPreset: preset },
       });
       if (!created.ok || !created.data?.id) {
         throw new Error(created.error ?? 'Fleet quickstart failed');
@@ -432,7 +432,7 @@ export function FleetScreen() {
           <div className="mb-3">
             <h2 className="m-0 text-sm font-semibold">Vibe coding — quick start</h2>
             <p className="mt-1 text-xs text-muted">
-              One action creates a token-secured MCP with full tools, autonomous danger policy
+              One action creates a token-secured MCP with your selected tools, autonomous danger policy
               and trusted-host execution, then requests startup. No Docker installation or per-tool approval.
               OS permissions, allowed folders, hard command denies and audit still apply.
             </p>
@@ -484,16 +484,18 @@ export function FleetScreen() {
           ) : null}
         </div>
 
+        <div className="mt-3 max-w-sm">
+          <Field label="Tool preset (applies to quick start and manual setup)">
+            <Select value={preset} onChange={(event) => setPreset(event.target.value)} aria-label="Tool preset">
+              {PRESETS.map((value) => <option key={value} value={value}>{value === 'full' ? 'Full — all available tools' : value}</option>)}
+            </Select>
+          </Field>
+        </div>
         <details className="mt-3 rounded-xl border border-border-soft px-3 py-3">
           <summary className="cursor-pointer text-sm font-medium">
-            Advanced: manual Fleet setup (sandbox/Docker, preset, policy, authentication)
+            Advanced: manual Fleet setup (sandbox/Docker, policy, authentication)
           </summary>
-          <div className="mt-3 grid gap-3 md:grid-cols-3 md:items-end">
-            <Field label="Tool preset">
-              <Select value={preset} onChange={(event) => setPreset(event.target.value)} aria-label="Tool preset">
-                {PRESETS.map((value) => <option key={value} value={value}>{value}</option>)}
-              </Select>
-            </Field>
+          <div className="mt-3 grid gap-3 md:grid-cols-2 md:items-end">
             <Field label="Policy mode">
               <Select value={policy} onChange={(event) => setPolicy(event.target.value)} aria-label="Policy mode">
                 {POLICIES.map((value) => <option key={value} value={value}>{value}</option>)}

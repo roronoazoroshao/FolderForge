@@ -57,7 +57,7 @@ import {
   upsertOpenAiTunnelConfig,
 } from "../control/openai-tunnel-store.js";
 import { verifyOpenAiKey } from "../control/openai-verify.js";
-import { publicFleetInstance } from "../provisioner/fleet-manager.js";
+import { FLEET_TOOLS_PRESETS, publicFleetInstance } from "../provisioner/fleet-manager.js";
 import { logger } from "../core/logger.js";
 import { MISSION_CONTROL_OPERATOR_ROLE } from "../operator/mission-control.js";
 import { describeConfig } from "../operator/config-descriptors.js";
@@ -1024,13 +1024,19 @@ async function handle(
           return sendJson(res, 415, { error: 'INVALID_CONTENT_TYPE' });
         }
         const body = await readJsonBody(req);
-        if (!body || Object.keys(body).length !== 1 ||
+        if (!body || typeof body !== 'object' || Array.isArray(body) ||
+            Object.keys(body).some(key => key !== 'projectPath' && key !== 'toolsPreset') ||
             typeof body.projectPath !== 'string' || !body.projectPath.trim()) {
+          return sendJson(res, 400, { error: 'INVALID_QUICKSTART_REQUEST' });
+        }
+        const toolsPreset = body.toolsPreset === undefined ? 'full' : body.toolsPreset;
+        if (typeof toolsPreset !== 'string' ||
+            !(FLEET_TOOLS_PRESETS as readonly string[]).includes(toolsPreset)) {
           return sendJson(res, 400, { error: 'INVALID_QUICKSTART_REQUEST' });
         }
         const created = await runOperatorTool(registry, container, principal, 'provision_create', {
           projectPath: body.projectPath.trim(),
-          toolsPreset: 'full',
+          toolsPreset,
           policyMode: 'danger',
           terminalExecution: 'sandbox-required',
           authMode: 'token',
@@ -1042,7 +1048,7 @@ async function handle(
         }
         const newId = provisioned.id;
         const tuple = {
-          toolsPreset: 'full', policyMode: 'danger', terminalExecution: 'trusted-host' as const,
+          toolsPreset, policyMode: 'danger', terminalExecution: 'trusted-host' as const,
         };
         try {
           applyOwnerProfile(
