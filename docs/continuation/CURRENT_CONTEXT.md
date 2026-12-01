@@ -1,19 +1,20 @@
 # FolderForge — Rolling Session Context
 
 **CONTEXT_ID:** `FF-RECURSIVE-01/STATE`  
-**CHECKED:** 2026-11-30 Asia/Ho_Chi_Minh  
-**GOAL:** Residual documentation reconciliation; SEC-VITE-001 preflight  
-**STATUS:** BLOCKED (residual docs candidate requires exact-head CI/review; registry metadata unavailable); operational C0 HOLD  
+**CHECKED:** 2026-12-01 Asia/Ho_Chi_Minh  
+**GOAL:** SEC-CROSS-SPAWN-001A third-party compatibility fixture remediation  
+**STATUS:** BLOCKED pending exact-head CI and independent security review; C0 HOLD  
 **MASTER:** [MASTER_PROMPT.md](MASTER_PROMPT.md)
 
 ## Verified checkpoint
-- CLEAN-001–005 bounded source/docs increments integrated (#226–229, #233–240). [#239](https://github.com/roronoazoroshao/FolderForge/pull/239) merge `0cea9ee79c585cd81ca21e669481c9778172e53d`; 15/18 paths, Chromium 28/28, [strict CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46403042328) 7/7 plus [consent UI CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46403042302) 1/1; [post-merge CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46408245827) 7/7 SUCCESS. Historical RED/diagnostic/baseline evidence remains in #239.
-- [#240](https://github.com/roronoazoroshao/FolderForge/pull/240) exact HEAD `1bfa98f57395d3ef7ff83efb5de39c876b91abee`; 5 documentation files, [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46408605063) 7/7 SUCCESS, Chromium 28/28, 144 Markdown checks on six matrix jobs; author COMMENTED, [separate explicit exception](https://github.com/roronoazoroshao/FolderForge/pull/240#issuecomment-7282028628), not independent approval. Merge `becee5b329a552036a0c460f1bf74d8493177891`; both parents verified, compare behind=0, branch HTTP 404. [Post-merge CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46443569329) queued when checked; refresh.
-- #118/#202 OPEN; #218 closed unmerged, preserved. No host mutation, C0/UA promotion or ARB/EBRA expansion. Exceptions never transfer.
+- Main `ac305e89e744edec57767405c40cd5775a1e5483` (#241); CLEAN-001–005 integrated. #118/#202 OPEN, #218 closed unmerged; preserve evidence. No transferred exceptions or production mutations.
+- [#245](https://github.com/roronoazoroshao/FolderForge/pull/245) `28544822225b399a38cee461990d45597cd05e62`: selected preset independent of verified danger/trusted-host grant; 15/15 integration; [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46591665096) blocked by fixture audit and Fleet PNG differences. [Diagnostic evidence](https://github.com/roronoazoroshao/FolderForge/actions/runs/46593792600), artifact 15461265211. Never merge diagnostic workflows.
+- [#246](https://github.com/roronoazoroshao/FolderForge/pull/246) `29797afb5994d85b3922d6c5df1ac50600728ee9`: stale Linux owner IPC recovery, local 29/29, lint/typecheck; [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46598721412) visual PASS, Node24 three OS PASS; Node22 failure/in-progress. No independent approval. Live owner IPC unavailable; production listeners 17332/7411/7412 preserved.
+- SEC-CROSS-SPAWN-001A RED `ba748a9cf58444d76f1896e4d2b479186b7e1610`: isolated fixture expectations 5 fail/9 pass before fix. GREEN 14/14, isolated lock regeneration and npm ci (140 packages), lock-only audit 0. Registry SRI verified for cross-spawn 7.1.0 (GHSA-ghv9-86vm-4v8m), glob 14.0.7 (GHSA-qxr8-q827-836c), minimatch 11.0.5. Fixture lock SHA256 `812d0f69d8b5ec4aa955bbb3abab8d7c04fe3d9138ba7420e266d06b1121e5ab`. Preserve exact Playwright pin. No runtime compatibility claim beyond verified tests.
 
 ## Next actions
-1. Residual docs: mark obsolete Agent Loop runbook, ADR-0012 council subset and draft API contract council section historical while preserving original records. Five paths including continuation docs. Verify links, exact-head CI, genuine review or separately eligible scoped exception; merge/ancestry/branch absence. Other dated proof/audit documents retained; no exhaustive residual certification.
-2. SEC-VITE-001: frontend Vite 6.4.4/PostCSS 8.5.26; root Vite 8.3.5/Rolldown 1.2.16/PostCSS override 8.5.23. Override origin [35894d62](https://github.com/roronoazoroshao/FolderForge/commit/35894d62f8c96ba74719e6298f0461ad3ce3c32e); root Vite requires ^8.5.30. Vite 6.4.6/8.3.8, Rolldown 1.2.18/PostCSS 8.5.32 candidates, reconcile current advisories. Direct registry metadata failed again; sandbox DNS failure. Need target integrity and native bindings before lockfile regeneration. #216 closed unmerged; refresh #230–232.
-3. UA-002 conditional on C0; retain #118/#202/#218.
+1. Final CI and genuine independent security review for fixture candidate; then integrate and verify ancestry/branch absence. Root cross-spawn 7.1.0 isolated lock probe audit 0, not committed; inspect metadata-only native binding changes and scope separate 001B. Frontend React Router/Vite audit remains; recover #242/#243 closed unmerged exact commits, reconcile applicable patches. SEC-VITE-001B requires isolated registry/integrity/native binding validation and Node compatibility.
+2. Reconcile #246 and #245 on actual main, actual pinned Chromium baseline review; preserve selected preset for existing Fleet, improve owner guidance, verify real owner pairing and runtime tools. No ambient trust or root elevation. Keep MCP/tunnels untouched pending safe deployment; do not manipulate production sockets.
+3. UA-002 conditional on C0; no ARB/EBRA expansion.
 
 **Precedence:** [AGENTS.md](../../AGENTS.md), [Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md), [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [Task Ledger](../../tasks/universal-agent-todo.md), [UA-002 Handoff](../handoffs/NEXT_SESSION.md).
