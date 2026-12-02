@@ -477,7 +477,7 @@ export function FleetScreen() {
             <h2 className="m-0 text-sm font-semibold">Vibe coding — quick start</h2>
             <p className="mt-1 text-xs text-muted">
               One action creates a token-secured MCP with full tools, autonomous danger policy
-              and trusted-host execution, then requests startup. No Docker installation, per-tool approval, or shell call quota.
+              and trusted-host execution, then requests startup. No Docker installation or per-tool approval.
               OS permissions, allowed folders, hard command denies and audit still apply.
             </p>
           </div>
