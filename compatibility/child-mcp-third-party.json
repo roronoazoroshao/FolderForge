@@ -9,9 +9,9 @@
     },
     {
       "package": "minimatch",
-      "version": "11.0.5",
-      "integrity": "sha512-snPlVppFcYWfLLFQGhDxUyBcHNtMlWmn3jtj7pEaO+DP8pqL0IvAzXhMYmn1z9ASNtgmwLBdFxSf4tMUB0OTKA==",
-      "reason": "Pin patched minimatch against GHSA-g3hv-75wg-m249 and match glob 14.0.7 dependency constraints."
+      "version": "11.0.10",
+      "integrity": "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==",
+      "reason": "Pin patched minimatch against GHSA-g3hv-75wg-m249, GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4 and GHSA-hqmv-qgp3-jx75; retain glob compatibility."
     },
     {
       "package": "cross-spawn",

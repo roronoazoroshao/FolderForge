@@ -66,9 +66,9 @@ describe('third-party child MCP compatibility manifest', () => {
       }),
       expect.objectContaining({
         package: 'minimatch',
-        version: '11.0.5',
+        version: '11.0.10',
         integrity: expect.stringMatching(/^sha512-/),
-        reason: expect.stringMatching(/GHSA-g3hv-75wg-m249/),
+        reason: expect.stringMatching(/GHSA-cf2h-pxjq-68xw/),
       }),
       expect.objectContaining({
         package: 'cross-spawn',
@@ -99,7 +99,7 @@ describe('third-party child MCP compatibility manifest', () => {
     expect(pinnedInstallSpecs(manifest)).toEqual([
       ...manifest.profiles.map((profile) => `${profile.package}@${profile.version}`),
       'glob@14.0.7',
-      'minimatch@11.0.5',
+      'minimatch@11.0.10',
       'cross-spawn@7.1.0',
       '@hono/node-server@2.1.6',
       'hono@4.13.16',
@@ -147,9 +147,9 @@ describe('third-party child MCP compatibility manifest', () => {
       reason: expect.stringContaining('GHSA-ghv9-86vm-4v8m'),
     });
     expect(pins.get('minimatch')).toMatchObject({
-      version: '11.0.5',
-      integrity: 'sha512-snPlVppFcYWfLLFQGhDxUyBcHNtMlWmn3jtj7pEaO+DP8pqL0IvAzXhMYmn1z9ASNtgmwLBdFxSf4tMUB0OTKA==',
-      reason: expect.stringContaining('GHSA-g3hv-75wg-m249'),
+      version: '11.0.10',
+      integrity: 'sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==',
+      reason: expect.stringContaining('GHSA-cf2h-pxjq-68xw'),
     });
   });
 
@@ -243,7 +243,7 @@ describe('third-party dependency resolution safety on every OS', () => {
     expect(result.dependencies['@modelcontextprotocol/server-filesystem']).toBe('2026.7.10');
     expect(result.dependencies['@playwright/mcp']).toBe('0.0.78');
     expect(Object.keys(result.dependencies)).toHaveLength(5);
-    expect(result.overrides).toMatchObject({ glob: '14.0.7', minimatch: '11.0.5', 'cross-spawn': '7.1.0' });
+    expect(result.overrides).toMatchObject({ glob: '14.0.7', minimatch: '11.0.10', 'cross-spawn': '7.1.0' });
   });
 
   it('rejects any nested vulnerable override resolution instead of silently accepting it', async () => {
