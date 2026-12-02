@@ -41,6 +41,9 @@ import type { TrustedHostConsentService } from '../operator/trusted-host-consent
 import type { FleetProfileTuple } from '../operator/trusted-host-scope.js';
 import { fileURLToPath } from 'node:url';
 import { processCommandLine, terminatePidTree } from '../core/process-tree.js';
+import { logger } from '../core/logger.js';
+
+const RESTART_STOP_UNVERIFIED = 'FLEET_PROFILE_STOP_UNVERIFIED_AFTER_RESTART';
 
 export type FleetInstanceState = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed';
 export type FleetAuthMode = 'none' | 'token' | 'api-key' | 'oauth';
@@ -419,6 +422,10 @@ export class FleetManager {
   private readonly lastAutoRestart = new Map<string, number>();
   private readonly now: () => number;
   private instances: FleetInstance[] = [];
+  // The last inventory actually read from or written to disk. Runtime
+  // reconciliation on load can change state, PIDs, sessions and legacy defaults
+  // in memory without a competing writer ever touching the persisted inventory.
+  private persistedInventorySnapshot = '[]';
   private readonly allowTrustedHostExecution: boolean;
   private readonly profileTransaction: FleetProfileTransaction;
   private activeProfileAuthorization: ((id: string, tuple: FleetProfileTuple, digest: string) => void) | undefined;
@@ -600,6 +607,7 @@ export class FleetManager {
     try {
       const updated = this.profileTransaction.commit(id, tuple, identity);
       Object.assign(record, updated);
+      this.recordProfileCommit(updated);
       return cloneInstance(record);
     } finally {
       this.activeProfileAuthorization = undefined;
@@ -637,6 +645,7 @@ export class FleetManager {
         renderYaml: instanceConfigYaml,
       });
       Object.assign(record, updated);
+      this.recordProfileCommit(updated);
       return { instance: cloneInstance(record), token };
     } finally {
       this.activeProfileAuthorization = undefined;
@@ -755,6 +764,9 @@ export class FleetManager {
     if (record.state === 'running' || record.state === 'starting') {
       throw new Error(`Instance ${id} is already ${record.state}.`);
     }
+    if (record.lastError?.startsWith(RESTART_STOP_UNVERIFIED) && record.pid === undefined) {
+      throw new Error(RESTART_STOP_UNVERIFIED);
+    }
     if (record.state === 'stopping' && record.terminalExecution !== 'trusted-host') {
       throw new Error('FLEET_INSTANCE_STOPPING');
     }
@@ -816,6 +828,12 @@ export class FleetManager {
     if (record.sessionId === undefined && record.state !== 'stopped') {
       this.reapRecordedOrphans(record);
     }
+    // A restart can lose the actionable session or ability to identify a
+    // live PID. Ordinary Stop must not erase that evidence.
+    if (record.lastError?.startsWith(RESTART_STOP_UNVERIFIED)) {
+      if (record.pid === undefined || this.isAliveFn(record.pid)) return cloneInstance(record);
+      delete record.lastError; // a previously recorded PID is now absent
+    }
     if (record.state === 'stopped') return cloneInstance(record);
     if (record.sessionId && this.stopFn) {
       record.state = 'stopping';
@@ -871,7 +889,7 @@ export class FleetManager {
     // profile writer lock at *each* write phase, including after awaiting
     // termination. Do not hold a synchronous filesystem lock across await.
     const mutate = <T>(write: () => T): T => opts.verifyInventory
-      ? this.withFleetProfileLock(id, () => { this.assertDeletionInventoryCurrent(); return write(); })
+      ? this.withDeletionInventoryLock(write)
       : write();
     const pending = mutate(() => {
       const record = this.mutable(id);
@@ -1179,20 +1197,38 @@ export class FleetManager {
    * Best-effort per record so one bad stop never blocks the rest.
    */
   shutdownAll(): void {
-    for (const record of this.instances) {
-      this.reapRecordedOrphans(record);
-      try {
-        this.stop(record.id);
-      } catch {
-        // Converge: remaining instances still get their stop.
+    // A Fleet runtime can use the control root itself. Its separate manager
+    // must not write a stale inventory over the parent's STOPPING fence when
+    // the parent signals it. An empty manager never has state to flush.
+    if (this.instances.length === 0) return;
+    try {
+      this.withDeletionInventoryLock(() => {
+        for (const record of this.instances) {
+          this.reapRecordedOrphans(record);
+          try {
+            this.stop(record.id);
+          } catch {
+            // Converge: remaining instances still get their stop.
+          }
+          try {
+            this.stopOpenAiTunnel(record.id);
+          } catch {
+            // Converge: remaining instances still get their stop.
+          }
+        }
+        this.persist();
+      });
+    } catch (error) {
+      // The runtime's ProcessManager shutdown backstop still stops its own
+      // sessions. Never signal or persist a stale Fleet inventory.
+      const reason = error instanceof Error ? error.message : '';
+      if (reason === 'FLEET_INVENTORY_STALE_WRITER' || reason === 'FLEET_PROFILE_BUSY') {
+        logger.warn({ reason: reason === 'FLEET_PROFILE_BUSY' ? reason : 'FLEET_INVENTORY_STALE_WRITER' },
+          'Fleet inventory shutdown skipped; another writer owns the current state');
+        return;
       }
-      try {
-        this.stopOpenAiTunnel(record.id);
-      } catch {
-        // Converge: remaining instances still get their stop.
-      }
+      throw error;
     }
-    this.persist();
   }
 
   openAiTunnelLogs(id: string): string {
@@ -1223,16 +1259,31 @@ export class FleetManager {
 
   /** Refuse deletion if another manager has changed any persisted record. */
   assertDeletionInventoryCurrent(): void {
-    const saved = JSON.parse(readFileSync(this.statePath, 'utf8')) as PersistedFleetState;
-    // Compare JSON representations, excluding undefined legacy fields.
-    if (JSON.stringify(saved.instances) !== JSON.stringify(this.instances)) {
+    let raw: string;
+    try { raw = readFileSync(this.statePath, 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('FLEET_INVENTORY_STALE_WRITER');
+      throw error;
+    }
+    const saved = JSON.parse(raw) as PersistedFleetState;
+    if (saved.schemaVersion !== 1 || !Array.isArray(saved.instances) ||
+        JSON.stringify(saved.instances) !== this.persistedInventorySnapshot) {
       throw new Error('FLEET_INVENTORY_STALE_WRITER');
     }
   }
 
-  destroy(id: string, beforeDelete?: () => void): { destroyed: string } {
-    return this.withFleetProfileLock(id, () => {
+  // The full persisted inventory CAS is stronger than the profile-only
+  // comparison against a normalized in-memory record. Use the SAME writer
+  // lock at every deletion phase without the redundant cache comparison.
+  private withDeletionInventoryLock<T>(action: () => T): T {
+    return this.profileTransaction.runGuardedMutation(() => {
       this.assertDeletionInventoryCurrent();
+      return action();
+    });
+  }
+
+  destroy(id: string, beforeDelete?: () => void): { destroyed: string } {
+    return this.withDeletionInventoryLock(() => {
       this.assertDestroyable(id);
       beforeDelete?.();
       // Only unlink exact managed files; never traverse the Fleet project path.
@@ -1739,15 +1790,17 @@ export class FleetManager {
     if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.instances)) {
       throw new Error(`Unsupported fleet state schema in ${this.statePath}.`);
     }
+    this.persistedInventorySnapshot = JSON.stringify(parsed.instances);
     this.instances = parsed.instances.map((instance) => {
       const wasActive = instance.state === 'running' || instance.state === 'starting';
       const revokedUncertain = instance.terminalExecution === 'trusted-host' &&
         instance.state === 'stopping' &&
         (instance.lastError === 'REVOKED_EXECUTION_UNCERTAIN' ||
           instance.lastError === 'TRUSTED_HOST_STOP_UNCERTAIN');
-      const transitionUncertain = instance.state === 'stopping' &&
+      const transitionUncertain = (instance.state === 'stopping' &&
         (instance.lastError === 'FLEET_PROFILE_STOP_UNVERIFIED' ||
-          instance.lastError === 'FLEET_PROFILE_STOP_PENDING');
+          instance.lastError === 'FLEET_PROFILE_STOP_PENDING')) ||
+        instance.lastError?.startsWith(RESTART_STOP_UNVERIFIED) === true;
       const normalized: FleetInstance = {
         ...instance,
         authMode: instance.authMode ?? 'token',
@@ -1774,7 +1827,8 @@ export class FleetManager {
         } else {
           // A missing PID is not proof of process exit. Keep the explicit
           // unsafe state and deny profile changes/start until resolved.
-          normalized.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED_AFTER_RESTART';
+          normalized.lastError = instance.lastError?.startsWith(RESTART_STOP_UNVERIFIED)
+            ? instance.lastError : RESTART_STOP_UNVERIFIED;
         }
       } else if (revokedUncertain) {
         const pid = normalized.pid;
@@ -1790,6 +1844,13 @@ export class FleetManager {
             ? 'TRUSTED_HOST_STOP_UNCERTAIN_AFTER_RESTART'
             : 'REVOKED_EXECUTION_UNCERTAIN_AFTER_RESTART';
         }
+      } else if ((wasActive || instance.state === 'stopping' || instance.sessionId !== undefined) &&
+          instance.pid === undefined) {
+        // Starting is persisted before the child is spawned; a crash could
+        // have lost the PID before the next durable write. No PID is not
+        // evidence that the old child terminated.
+        normalized.state = 'failed';
+        normalized.lastError = RESTART_STOP_UNVERIFIED + ': prior session has no observed PID.';
       } else {
         this.reconcileInstancePid(normalized, wasActive);
       }
@@ -1840,12 +1901,18 @@ export class FleetManager {
         `port ${record.port}; starting the instance again will reap it automatically.`;
       return;
     }
+    if (cmdline === undefined) {
+      // A live, unidentified process is not evidence of Fleet shutdown.
+      // Retain its PID and refusal marker; never signal it without a matching
+      // fingerprint. Persisting another Fleet must not erase this evidence.
+      record.state = 'failed';
+      record.lastError = RESTART_STOP_UNVERIFIED + `: recorded pid ${pid} is unverifiable on this platform.`;
+      return;
+    }
     delete record.pid;
     delete record.leaseId;
     if (wasActive || record.state === 'failed') {
-      const status =
-        cmdline === undefined ? 'unverifiable on this platform' : 'an unrelated process';
-      record.lastError = `Recorded pid ${pid} is now ${status}; the previous run is gone. If port ${record.port} is busy, free it before starting.`;
+      record.lastError = `Recorded pid ${pid} is now an unrelated process; the previous run is gone. If port ${record.port} is busy, free it before starting.`;
     }
   }
 
@@ -1885,11 +1952,22 @@ export class FleetManager {
     }
   }
 
+  private recordProfileCommit(updated: FleetInstance): void {
+    // A journaled profile commit updates exactly one persisted record. Advance
+    // only that record in the observed snapshot; never adopt unrelated writes
+    // from a fresh disk read, since our cached inventory may predate them.
+    const observed = JSON.parse(this.persistedInventorySnapshot) as FleetInstance[];
+    this.persistedInventorySnapshot = JSON.stringify(
+      observed.map(record => record.id === updated.id ? updated : record),
+    );
+  }
+
   private persist(): void {
     mkdirSync(dirname(this.statePath), { recursive: true });
     const tmp = `${this.statePath}.${randomUUID().slice(0, 8)}.tmp`;
     const state: PersistedFleetState = { schemaVersion: 1, instances: this.instances };
     writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
     renameSync(tmp, this.statePath);
+    this.persistedInventorySnapshot = JSON.stringify(state.instances);
   }
 }

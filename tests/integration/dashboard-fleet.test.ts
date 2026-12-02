@@ -9,6 +9,7 @@ import { defaultConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { startDashboard } from '../../src/dashboard/server.js';
 import { buildRegistry } from '../../src/tools/index.js';
+import { FleetManager } from '../../src/provisioner/fleet-manager.js';
 
 interface FleetHarness {
   root: string;
@@ -34,8 +35,9 @@ interface FleetToolResult {
   error?: string;
 }
 
-async function startHarness(trustedHost = false, token?: string): Promise<FleetHarness> {
+async function startHarness(trustedHost = false, token?: string, prepare?: (root: string) => void): Promise<FleetHarness> {
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-fleet-'));
+  prepare?.(root);
   const config = defaultConfig(root);
   config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
@@ -117,6 +119,35 @@ describe('dashboard fleet endpoints', () => {
 
     const missing = await postJson(`${harness.baseUrl}/fleet/flt_missing/stop`);
     expect(missing.status).toBe(409);
+  });
+
+  it('deletes a reloaded legacy Fleet through the signed Dashboard without a false stale writer', async () => {
+    const token = 'dashboard-reloaded-delete-token';
+    let id = '';
+    let otherId = '';
+    const harness = await startHarness(false, token, root => {
+      const project = join(root, 'reloaded-project');
+      mkdirSync(project);
+      writeFileSync(join(project, 'keep.txt'), 'source');
+      const boot = new FleetManager(root);
+      id = boot.create({ projectPath: project }).instance.id;
+      otherId = boot.create({ projectPath: root }).instance.id;
+      const path = join(root, '.folderforge', 'fleet.json');
+      const raw = JSON.parse(readFileSync(path, 'utf8'));
+      delete raw.instances[0].authMode;
+      raw.instances[0].allowCriticalInDanger = true;
+      writeFileSync(path, JSON.stringify(raw, null, 2));
+    });
+    harnesses.push(harness);
+    const response = await fetch(`${harness.baseUrl}/fleet/${id}/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, origin: harness.baseUrl },
+      body: JSON.stringify({ id, confirmation: 'DELETE FLEET' }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, deleted: [id], failed: [], remaining: [otherId] });
+    expect(readFileSync(join(harness.root, 'reloaded-project', 'keep.txt'), 'utf8')).toBe('source');
+    expect(new FleetManager(harness.root).list().map(instance => instance.id)).toEqual([otherId]);
   });
 
   it('deletes only the individually confirmed Fleet and preserves its project', async () => {

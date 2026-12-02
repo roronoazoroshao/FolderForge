@@ -61,6 +61,15 @@ describe('stopManagedProcessTrees', () => {
     expect(calls).toEqual(['verifications:1500', 'fleet', 'tunnels']);
   });
 
+  it('reaches the process backstop even if Fleet inventory recovery or tunnel cleanup fails', async () => {
+    const { surface: target, calls } = surface({
+      fleet: { shutdownAll: () => { calls.push('fleet:fail'); throw new Error('RECOVERY_REQUIRED'); } },
+      tunnels: { stopAll: () => { calls.push('tunnels:fail'); throw new Error('tunnel cleanup failed'); } },
+    });
+    await stopManagedProcessTrees(target, 1_700);
+    expect(calls).toEqual(['verifications:1700', 'fleet:fail', 'tunnels:fail', 'processes:1700']);
+  });
+
   it('continues the sweep when the verification leg fails (fail-safe)', async () => {
     const { surface: target, calls } = surface({
       verifications: {

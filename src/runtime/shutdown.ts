@@ -39,8 +39,25 @@ export async function stopManagedProcessTrees(
       'Verification executor sweep failed during shutdown; continuing',
     );
   }
-  container.fleet.shutdownAll();
-  container.tunnels.stopAll();
+  // A refused/stale Fleet journal must not prevent cleanup of the processes
+  // actually owned by this runtime. Do not report an inventory sweep success
+  // when it failed; log the refusal and always reach the process backstop.
+  try {
+    container.fleet.shutdownAll();
+  } catch (error) {
+    logger.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      'Fleet inventory sweep failed during shutdown; continuing',
+    );
+  }
+  try {
+    container.tunnels.stopAll();
+  } catch (error) {
+    logger.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      'Tunnel sweep failed during shutdown; continuing',
+    );
+  }
   await container.processes.stopAllAndWait(graceMs);
   logger.info({ graceMs }, 'Managed process trees stopped');
 }

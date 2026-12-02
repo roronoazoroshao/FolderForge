@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -209,6 +209,137 @@ describe('FleetManager', () => {
     await fleet.stopForTrustedHostTransition(instance.id);
     expect(fleet.destroy(instance.id)).toEqual({ destroyed: instance.id });
     expect(existsSync(project)).toBe(true);
+  });
+
+  it('deletes a dead Fleet after restart reconciliation without a false stale writer', async () => {
+    const { root, project } = fixture();
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const first = boot.create({ projectPath: project }).instance;
+    const other = boot.create({ projectPath: root }).instance;
+    boot.start(first.id);
+    const before = readFileSync(join(root, '.folderforge', 'fleet.json'), 'utf8');
+
+    const restarted = new FleetManager(root, { isAlive: () => false });
+    expect(restarted.get(first.id).state).toBe('failed');
+    expect(restarted.get(first.id).pid).toBeUndefined();
+    expect(restarted.get(first.id).sessionId).toBeUndefined();
+    // Reading the state must not mutate disk or invalidate persisted CAS.
+    expect(readFileSync(join(root, '.folderforge', 'fleet.json'), 'utf8')).toBe(before);
+    expect(() => restarted.assertDeletionInventoryCurrent()).not.toThrow();
+    await restarted.stopForTrustedHostTransition(first.id, { verifyInventory: true });
+    expect(restarted.destroy(first.id)).toEqual({ destroyed: first.id });
+    expect(new FleetManager(root).list().map(record => record.id)).toEqual([other.id]);
+    expect(existsSync(project)).toBe(true);
+  });
+
+  it('deletes legacy persisted defaults without mistaking normalization for another writer', async () => {
+    const { root, project } = fixture();
+    const boot = new FleetManager(root);
+    const { instance } = boot.create({ projectPath: project });
+    const path = join(root, '.folderforge', 'fleet.json');
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    delete raw.instances[0].authMode;
+    raw.instances[0].allowCriticalInDanger = true;
+    writeFileSync(path, JSON.stringify(raw, null, 2));
+    const manager = new FleetManager(root);
+    expect(manager.get(instance.id).authMode).toBe('token');
+    await manager.stopForTrustedHostTransition(instance.id, { verifyInventory: true });
+    expect(manager.destroy(instance.id)).toEqual({ destroyed: instance.id });
+    expect(existsSync(project)).toBe(true);
+  });
+
+  it('still rejects an actual competing write after restart reconciliation', async () => {
+    const { root, project } = fixture();
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const { instance } = boot.create({ projectPath: project });
+    boot.start(instance.id);
+    const restarted = new FleetManager(root, { isAlive: () => false });
+    const competitor = new FleetManager(root, { isAlive: () => false });
+    const newer = competitor.create({ projectPath: root }).instance;
+    await expect(restarted.stopForTrustedHostTransition(instance.id, { verifyInventory: true })).rejects.toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(() => restarted.destroy(instance.id)).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(new FleetManager(root).list().map(record => record.id)).toEqual([instance.id, newer.id]);
+  });
+
+  it('retains a live orphan rather than treating restart reconciliation as termination proof', async () => {
+    const { root, project } = fixture();
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const { instance } = boot.create({ projectPath: project });
+    boot.start(instance.id);
+    const path = join(root, '.folderforge', 'fleet', instance.id + '.yaml');
+    const restarted = new FleetManager(root, {
+      isAlive: () => true,
+      cmdlineOf: () => `node /fake/main.js --project ${project} --config ${path}`,
+    });
+    expect(restarted.get(instance.id).pid).toBe(4001);
+    await expect(restarted.stopForTrustedHostTransition(instance.id, { verifyInventory: true })).rejects.toThrow('FLEET_PROFILE_STOP_UNVERIFIED');
+    expect(() => restarted.destroy(instance.id)).toThrow(/termination|stop/i);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('retains an unverifiable live PID across unrelated deletion and restart', async () => {
+    const { root, project } = fixture();
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const unknown = boot.create({ projectPath: project }).instance;
+    const other = boot.create({ projectPath: root }).instance;
+    boot.start(unknown.id);
+    let alive = true;
+    const killed: number[] = [];
+    const options = { isAlive: () => alive, cmdlineOf: () => undefined, killPidTree: (pid: number) => killed.push(pid) };
+    const restarted = new FleetManager(root, options);
+    await expect(restarted.stopForTrustedHostTransition(unknown.id, { verifyInventory: true })).rejects.toThrow('FLEET_PROFILE_STOP_UNVERIFIED');
+    expect(() => restarted.destroy(unknown.id)).toThrow(/termination/);
+    expect(restarted.destroy(other.id)).toEqual({ destroyed: other.id });
+    const again = new FleetManager(root, options);
+    expect(again.get(unknown.id).pid).toBe(4001);
+    expect(again.stop(unknown.id).pid).toBe(4001);
+    expect(() => again.destroy(unknown.id)).toThrow(/termination/);
+    expect(killed).toEqual([]);
+    alive = false;
+    const verified = new FleetManager(root, options);
+    await verified.stopForTrustedHostTransition(unknown.id, { verifyInventory: true });
+    expect(verified.destroy(unknown.id)).toEqual({ destroyed: unknown.id });
+  });
+
+  it('retains an active persisted Fleet with no observed PID after restart', async () => {
+    const { root, project } = fixture();
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: () => ({ sessionId: 'unknown-session' }) });
+    const { instance } = boot.create({ projectPath: project });
+    boot.start(instance.id);
+    const restarted = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]), isAlive: () => false });
+    await expect(restarted.stopForTrustedHostTransition(instance.id, { verifyInventory: true })).rejects.toThrow('FLEET_PROFILE_STOP_UNVERIFIED');
+    expect(restarted.stop(instance.id).lastError).toContain('FLEET_PROFILE_STOP_UNVERIFIED');
+    expect(() => restarted.start(instance.id)).toThrow(/FLEET_PROFILE_STOP_UNVERIFIED/);
+    expect(() => restarted.destroy(instance.id)).toThrow(/termination/);
+  });
+
+  it('does not let an empty stale manager erase a newer Fleet on shutdown', () => {
+    const { root, project } = fixture();
+    const stale = new FleetManager(root);
+    const owner = new FleetManager(root);
+    const { instance } = owner.create({ projectPath: project });
+    stale.shutdownAll();
+    expect(new FleetManager(root).list().map(record => record.id)).toEqual([instance.id]);
+  });
+
+  it('does not let a same-root child shutdown overwrite the parent deletion fence', async () => {
+    const { root } = fixture();
+    let alive = true;
+    const parent = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => alive,
+      stopSession: () => {
+        alive = false;
+        child.shutdownAll();
+      },
+    });
+    const { instance } = parent.create({ projectPath: root });
+    parent.start(instance.id);
+    // Child runtime on the exact same project has its own cached FleetManager.
+    // Parent STOPPING is written after that child booted and before signaling it.
+    const child = new FleetManager(root, { isAlive: () => alive, cmdlineOf: () => undefined });
+    await parent.stopForTrustedHostTransition(instance.id, { verifyInventory: true });
+    expect(parent.destroy(instance.id)).toEqual({ destroyed: instance.id });
+    expect(new FleetManager(root).list()).toEqual([]);
   });
 
   it('retains concurrent persisted Fleet additions during a verified bulk stop', async () => {
@@ -753,15 +884,15 @@ describe('FleetManager', () => {
     expect(foreignRecord.pid).toBeUndefined();
     expect(foreignRecord.lastError).toContain('unrelated process');
 
-    // pid alive but unverifiable (e.g. win32) -> conservative: cleared, never killed.
+    // pid alive but unverifiable (e.g. win32) -> retain evidence, never kill.
     const unverifiable = new FleetManager(root, {
       isAlive: () => true,
       cmdlineOf: () => undefined,
     });
     const unknownRecord = unverifiable.get(instance.id);
     expect(unknownRecord.state).toBe('failed');
-    expect(unknownRecord.pid).toBeUndefined();
-    expect(unknownRecord.lastError).toContain('unverifiable');
+    expect(unknownRecord.pid).toBe(4001);
+    expect(unknownRecord.lastError).toContain('FLEET_PROFILE_STOP_UNVERIFIED');
   });
 
   it('start after a plane restart reaps a verified orphan instead of dying with EADDRINUSE', () => {
