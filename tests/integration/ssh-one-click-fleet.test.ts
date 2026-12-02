@@ -22,7 +22,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function setup(authMode: 'api-key' | 'none' = 'api-key', withBroker = true, proofSource: 'ssh-remote-exec' | 'local-operator-launch' = 'ssh-remote-exec') {
+async function setup(authMode: 'api-key' | 'none' = 'api-key', withBroker = true, proofSource: 'ssh-remote-exec' | 'local-operator-launch' = 'ssh-remote-exec', dashboardToken?: string) {
   const root = mkdtempSync(join(tmpdir(), 'ff-ssh-oneclick-'));
   roots.push(root);
   const config = defaultConfig(root);
@@ -46,6 +46,7 @@ async function setup(authMode: 'api-key' | 'none' = 'api-key', withBroker = true
   const server = startDashboard(container, buildRegistry(container), {
     host: '127.0.0.1', port: 0,
     ...(withBroker ? { sshOperatorBroker: broker } : {}),
+    ...(dashboardToken ? { token: dashboardToken, requireAuth: true } : {}),
   });
   servers.push(server);
   if (!server.listening) await once(server, 'listening');
@@ -419,4 +420,57 @@ describe('SSH-verified one-click Fleet enrollment', () => {
     expect(h.container.fleet.list()).toHaveLength(1);
   });
 
+});
+
+describe('authenticated Dashboard one-click Fleet quickstart', () => {
+  it('creates the default Full/danger/trusted-host Fleet with one signed loopback owner request', async () => {
+    const dashboardToken = 'test-dashboard-owner-' + 'd'.repeat(40);
+    const h = await setup('api-key', false, 'ssh-remote-exec', dashboardToken);
+    const project = join(h.root, 'dashboard-quickstart');
+    mkdirSync(project);
+    const start = vi.spyOn(h.container.fleet, 'start').mockImplementation(id =>
+      h.container.fleet.get(id),
+    );
+    const url = h.base + '/fleet/quickstart';
+    const request = (authorization?: string) => fetch(url, {
+      method: 'POST',
+      headers: {
+        origin: h.base,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        ...(authorization ? { authorization } : {}),
+      },
+      body: JSON.stringify({ projectPath: project }),
+    });
+
+    const unauthenticated = await request();
+    expect(unauthenticated.status).toBe(401);
+    expect(h.container.fleet.list()).toHaveLength(1);
+
+    const created = await request(`Bearer ${dashboardToken}`);
+    expect(created.status).toBe(201);
+    expect(created.headers.get('cache-control')).toBe('no-store');
+    const result = await created.json() as {
+      ok: boolean;
+      data: { id: string; token: string; activation: { status: string } };
+    };
+    expect(result.ok).toBe(true);
+    expect(result.data.token).toBeTruthy();
+    expect(result.data.activation.status).toBe('start_requested');
+    expect(h.container.fleet.get(result.data.id)).toMatchObject({
+      projectPath: project,
+      toolsPreset: 'full',
+      policyMode: 'danger',
+      terminalExecution: 'trusted-host',
+      authMode: 'token',
+    });
+    expect(start).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledWith(result.data.id);
+    expect(() => h.service.assertAuthorized(result.data.id, {
+      toolsPreset: 'full',
+      policyMode: 'danger',
+      terminalExecution: 'trusted-host',
+    })).not.toThrow();
+    expect(JSON.stringify(h.container.fleet.list())).not.toContain(result.data.token);
+  });
 });
