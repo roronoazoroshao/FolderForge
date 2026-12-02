@@ -721,9 +721,15 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     const page = await context.newPage();
     const project = join(local.root, 'default-full-access-project');
     mkdirSync(project);
-    const start = vi.spyOn(local.container.fleet, 'start').mockImplementation(id =>
-      local.container.fleet.get(id),
-    );
+    vi.spyOn(local.container.processes, 'start').mockImplementation((command, cwd) => ({
+      sessionId: 'proc_default_owner',
+      pid: undefined,
+      command,
+      cwd,
+      status: 'running',
+      exitCode: null,
+      startedAt: Date.now(),
+    }));
     try {
       await page.goto(`${local.baseUrl}/app/?token=${encodeURIComponent(token)}`, { waitUntil: 'networkidle' });
       await page.getByRole('link', { name: 'Fleet', exact: true }).click();
@@ -750,6 +756,10 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
       const response = await created;
       expect(new URL(response.url()).pathname).toBe('/fleet/quickstart');
       expect(response.status()).toBe(201);
+      const payload = await response.json() as {
+        data?: { activation?: { status?: string } };
+      };
+      expect(payload.data?.activation?.status).toBe('start_requested');
       await page.getByText('Full AI Fleet created and startup requested. Check health before use.').waitFor();
 
       const instance = local.container.fleet.list().find(item => item.projectPath === project);
@@ -759,9 +769,10 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
         policyMode: 'danger',
         terminalExecution: 'trusted-host',
         authMode: 'token',
+        state: 'running',
+        sessionId: 'proc_default_owner',
       });
-      expect(start).toHaveBeenCalledOnce();
-      expect(start).toHaveBeenCalledWith(instance!.id);
+      expect(local.container.trustedHostConsentService()?.status(instance!.id).status).toBe('approved');
     } finally {
       await context.close();
       local.server.closeAllConnections();
