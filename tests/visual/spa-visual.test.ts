@@ -13,7 +13,7 @@
  * locally installed Chromium/fonts to Linux CI golden images.
  * FF_VISUAL_REQUIRE_BROWSER=1 fails closed when the pinned browser is missing.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
@@ -714,4 +714,66 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
       rmSync(gitHarness.root, { recursive: true, force: true });
     }
   });
+  it('creates the default Full/danger Fleet from the manual Create action with Dashboard owner access', { timeout: 30_000 }, async () => {
+    const token = 'test-default-owner-' + 'f'.repeat(40);
+    const local = await startHarness(false, { token, requireAuth: true });
+    const context = await browser.newContext({ viewport: DESKTOP, deviceScaleFactor: 1 });
+    const page = await context.newPage();
+    const project = join(local.root, 'default-full-access-project');
+    mkdirSync(project);
+    // The visual job builds the SPA but intentionally does not build dist/main.js.
+    // Stub only the process-start boundary; the owner grant and Fleet profile stay real.
+    vi.spyOn(local.container.fleet, 'start').mockImplementation(id =>
+      local.container.fleet.get(id),
+    );
+    try {
+      await page.goto(`${local.baseUrl}/app/?token=${encodeURIComponent(token)}`, { waitUntil: 'networkidle' });
+      await page.getByRole('link', { name: 'Fleet', exact: true }).click();
+      await page.getByText('AI workspace', { exact: true }).waitFor({ state: 'visible' });
+      const quickStart = page.getByRole('button', { name: 'Create & Start AI Fleet', exact: true });
+      await quickStart.waitFor({ state: 'visible' });
+      expect(await quickStart.isEnabled()).toBe(true);
+      await page.getByRole('button', { name: 'Change folder' }).click();
+      await page.getByRole('textbox', { name: 'Folder path to provision' }).fill(project);
+      await page.getByRole('button', { name: 'Use selected folder' }).click();
+
+      const advanced = page.locator('details').filter({ hasText: 'Advanced: manual Fleet setup' });
+      await advanced.locator('summary').click();
+      expect(await page.getByRole('combobox', { name: 'Tool preset' }).inputValue()).toBe('full');
+      expect(await page.getByRole('combobox', { name: 'Policy mode' }).inputValue()).toBe('danger');
+
+      const provision = page.getByRole('button', { name: 'Provision manually', exact: true });
+      const created = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return response.request().method() === 'POST' &&
+          (url.pathname === '/fleet' || url.pathname === '/fleet/quickstart');
+      });
+      await provision.click();
+      const response = await created;
+      expect(new URL(response.url()).pathname).toBe('/fleet/quickstart');
+      expect(response.status()).toBe(201);
+      const payload = await response.json() as {
+        data?: { activation?: { status?: string } };
+      };
+      expect(payload.data?.activation?.status, JSON.stringify(payload)).toBe('start_requested');
+      await page.getByText('Full AI Fleet created and startup requested. Check health before use.').waitFor();
+
+      const instance = local.container.fleet.list().find(item => item.projectPath === project);
+      expect(instance).toMatchObject({
+        projectPath: project,
+        toolsPreset: 'full',
+        policyMode: 'danger',
+        terminalExecution: 'trusted-host',
+        authMode: 'token',
+        state: 'stopped',
+      });
+      expect(local.container.trustedHostConsentService()?.status(instance!.id).status).toBe('approved');
+    } finally {
+      await context.close();
+      local.server.closeAllConnections();
+      await new Promise<void>(resolve => local.server.close(() => resolve()));
+      rmSync(local.root, { recursive: true, force: true });
+    }
+  });
+
 });
