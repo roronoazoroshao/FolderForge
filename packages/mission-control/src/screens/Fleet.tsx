@@ -121,8 +121,6 @@ export function FleetScreen() {
   // Live browser authority is independent from saved per-instance host grants.
   // The old forwarded tab may read a saved grant but can never use it as owner proof.
   const [ownerSessionVerified, setOwnerSessionVerified] = useState<boolean | null>(null);
-  const [verificationHelpOpen, setVerificationHelpOpen] = useState(false);
-  const openOwnerSetup = () => setVerificationHelpOpen(true);
   const [grantsByInstance, setGrantsByInstance] = useState<Record<string, 'approved' | 'not_requested' | 'unavailable'>>({});
   const [configFor, setConfigFor] = useState<FleetInstance | null>(null);
   const [authFor, setAuthFor] = useState<FleetInstance | null>(null);
@@ -198,7 +196,7 @@ export function FleetScreen() {
 
   const quickStart = async () => {
     if (ownerSessionVerified !== true) {
-      openOwnerSetup();
+      setFormError('Open the signed Dashboard link printed by control start. If the running Dashboard has no token, use control auth token from its project after saving work.');
       return;
     }
     const projectPath = path.trim();
@@ -700,9 +698,8 @@ export function FleetScreen() {
                   {needsOwnerVerification ? (
                     <div className="grid gap-2 text-xs text-muted">
                       <p>
-                        This tab does not have Dashboard owner access. Open the signed
-                        admin link once, then use Enable AI access directly. No extension
-                        is required.
+                        Open the signed Dashboard owner link to manage this Fleet.
+                        For a tokenless Dashboard, use control auth token from its project.
                       </p>
                     </div>
                   ) : grantsByInstance[instance.id] === 'unavailable' ? (
@@ -716,12 +713,6 @@ export function FleetScreen() {
                         Enabling AI access permits file changes and command execution
                         as this computer's FolderForge user, within configured workspaces.
                       </p>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span>Need owner access?</span>
-                        <Button size="sm" variant="ghost" onClick={openOwnerSetup}>
-                          Open access setup
-                        </Button>
-                      </div>
                     </div>
                   ) : null}
                   {optionalConnectionKey?.id === instance.id ? (
@@ -751,8 +742,8 @@ export function FleetScreen() {
                         size="sm"
                         variant="primary"
                         busy={quickAccessBusy === instance.id}
-                        disabled={quickAccessBusy !== null || ownerSessionVerified === null}
-                        onClick={() => needsOwnerVerification ? openOwnerSetup() : void enableFullAiAccess(instance)}
+                        disabled={quickAccessBusy !== null || ownerSessionVerified !== true}
+                        onClick={() => void enableFullAiAccess(instance)}
                       >
                         <ShieldCheck size={13} aria-hidden /> {needsOwnerVerification
                           ? grantsByInstance[instance.id] === 'approved'
@@ -815,10 +806,6 @@ export function FleetScreen() {
         <ConfigModal
           instance={configFor}
           ownerSessionVerified={ownerSessionVerified}
-          onVerifyOwner={() => {
-            setConfigFor(null);
-            setVerificationHelpOpen(true);
-          }}
           onClose={() => setConfigFor(null)}
           onSaved={() => { setConfigFor(null); fleet.reload(); }}
           onCredential={(value) => setOptionalConnectionKey({
@@ -826,10 +813,6 @@ export function FleetScreen() {
           })}
         />
       ) : null}
-      <OwnerVerificationGuide
-        open={verificationHelpOpen}
-        onClose={() => setVerificationHelpOpen(false)}
-      />
       {authFor ? (
         <AuthModal
           instance={authFor}
@@ -897,11 +880,9 @@ function CredentialModal(props: { credential: OneTimeCredential; onClose: () => 
 
 function ConfigModal(props: {
   instance: FleetInstance; ownerSessionVerified: boolean | null;
-  onVerifyOwner: () => void;
   onClose: () => void; onSaved: () => void;
   onCredential: (value: string) => void;
 }) {
-  const openOwnerSetup = props.onVerifyOwner;
   const toast = useToast();
   const action = useAction();
   const [preset, setPreset] = useState(props.instance.toolsPreset);
@@ -924,7 +905,7 @@ function ConfigModal(props: {
     tuple: { toolsPreset: string; policyMode: string; terminalExecution: 'trusted-host' },
   ) => {
     if (ownerProofRequired) {
-      openOwnerSetup();
+      setHostError('Open the signed Dashboard owner link and retry.');
       return;
     }
     setHostError(null);
@@ -976,7 +957,7 @@ function ConfigModal(props: {
     const id = encodeURIComponent(props.instance.id);
     if (advancedHostChange) {
       if (ownerProofRequired) {
-        openOwnerSetup();
+        setHostError('Open the signed Dashboard owner link and retry.');
         return;
       }
       await applyFromVerifiedOwnerSession({
@@ -1026,8 +1007,8 @@ function ConfigModal(props: {
             <Button
               variant="primary"
               busy={hostBusy}
-              disabled={hostBusy || (props.ownerSessionVerified === null && !needsReverification)}
-              onClick={() => ownerProofRequired ? openOwnerSetup() : void applyFromVerifiedOwnerSession({
+              disabled={hostBusy || ownerProofRequired}
+              onClick={() => void applyFromVerifiedOwnerSession({
                 toolsPreset: 'full', policyMode: 'danger', terminalExecution: 'trusted-host',
               })}
             >
@@ -1074,7 +1055,7 @@ function ConfigModal(props: {
             <Button
               variant="primary"
               busy={action.busy || hostBusy}
-              disabled={advancedHostChange && props.ownerSessionVerified === null && !needsReverification}
+              disabled={advancedHostChange && ownerProofRequired}
               onClick={() => void saveAdvanced()}
             >
               {advancedHostChange && ownerProofRequired
@@ -1089,35 +1070,6 @@ function ConfigModal(props: {
         <div className="flex justify-end">
           <Button variant="ghost" onClick={props.onClose}>Close</Button>
         </div>
-      </div>
-    </Modal>
-  );
-}
-
-function OwnerVerificationGuide(props: { open: boolean; onClose: () => void }) {
-  return (
-    <Modal open={props.open} title="Enable Dashboard owner access" onClose={props.onClose}>
-      <div className="grid gap-3 text-sm">
-        <p className="m-0 text-muted">
-          No VS Code extension is needed. FolderForge can enable trusted-host
-          AI directly when the Dashboard uses an administrator token created
-          on your VPS. The token stays in a private 0600 file.
-        </p>
-        <div className="rounded-xl border border-border-soft p-3">
-          <h3 className="m-0 font-semibold">One-time setup on your VPS</h3>
-          <p className="mt-2 text-xs text-muted">
-            If Dashboard authentication is not active, run this once in the
-            VPS terminal and open the signed Dashboard link it prints:
-          </p>
-          <Code className="mt-2 block whitespace-pre-wrap break-all rounded-lg border border-border-soft p-2 text-xs">
-            folderforge control auth token --project /home/devops
-          </Code>
-          <p className="mt-2 text-xs text-muted">
-            Then click Enable AI access in that authenticated browser tab.
-            The grant persists per Fleet/workspace and remains revocable.
-          </p>
-        </div>
-        <Button variant="ghost" onClick={props.onClose}>Close</Button>
       </div>
     </Modal>
   );

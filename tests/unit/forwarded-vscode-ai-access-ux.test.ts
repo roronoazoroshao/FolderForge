@@ -14,6 +14,12 @@ describe('extension-free one-click AI access', () => {
     expect(fleet).toContain('Enable AI access');
   });
 
+  it('removes the obsolete owner setup popup and hardcoded VPS path', () => {
+    expect(fleet).not.toContain('OwnerVerificationGuide');
+    expect(fleet).not.toContain('Enable Dashboard owner access');
+    expect(fleet).not.toContain('folderforge control auth token --project /home/devops');
+  });
+
   it('never requests owner elevation without authenticating the Control Dashboard', () => {
     expect(server).toContain('authenticatedLoopbackDashboardOwner(req, opts)');
     expect(server).toContain('opts.requireAuth !== true');
@@ -30,7 +36,7 @@ describe('extension-free one-click AI access', () => {
   });
 
   it('shows an understandable admin Dashboard recovery rather than a Marketplace install prompt', () => {
-    expect(fleet).toContain('folderforge control auth token --project');
+    expect(fleet).toContain('signed Dashboard link printed by control start');
     expect(fleet).toContain('signed Dashboard link');
     expect(fleet).not.toContain('Install from VSIX');
   });

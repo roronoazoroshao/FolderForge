@@ -13,8 +13,8 @@
  * boots config + container + registry exactly like the MCP server but serves ONLY
  * the dashboard, so no stdio transport is left waiting on a detached stdin.
  *
- * State lives in <projectRoot>/.folderforge/control.json (no secrets). Optional
- * dashboard auth (`--auth token|api-key`, changeable via `control auth`) keeps
+ * State lives in <projectRoot>/.folderforge/control.json (no secrets). Default
+ * token dashboard auth (`--auth token|api-key`, changeable via `control auth`) keeps
  * its credential separately in control-auth.json (0600); the printed/opened SPA
  * link then carries `?token=` so the browser session is signed in immediately.
  * `--openai-tunnel` additionally supervises the OpenAI Secure MCP Tunnel for
@@ -56,12 +56,11 @@ import {
 import { buildRegistry } from '../tools/index.js';
 import {
   CONTROL_AUTH_MODES,
-  clearControlAuth,
+  configureControlAuth,
   controlAuthPath,
-  generateControlCredential,
   loadControlAuth,
+  loadControlAuthPreference,
   maskedControlAuth,
-  saveControlAuth,
   type ControlAuthMode,
 } from './auth-store.js';
 import {
@@ -295,13 +294,13 @@ function removeControlState(projectRoot: string): void {
 
 /**
  * Fields `control serve` owns in control.json (pid/port/startedAt/version);
- * watchdogPid/openaiTunnel/auth/allow from a previous writer are preserved.
+ * watchdogPid/openaiTunnel and omitted auth/allow fields are preserved.
  * Runs even when systemd (not `control start`) spawned the plane, so
  * `control status`/`control stop` can see it (proposal 007).
  */
 export function recordServeState(
   projectRoot: string,
-  state: { pid: number; port: number; version: string; allow?: string[] },
+  state: { pid: number; port: number; version: string; allow?: string[]; authMode?: ControlAuthMode },
 ): void {
   const existing = readControlState(projectRoot);
   const next: ControlState = {
@@ -314,6 +313,7 @@ export function recordServeState(
     version: state.version,
   };
   if (state.allow !== undefined) next.allow = state.allow;
+  if (state.authMode !== undefined) next.auth = { mode: state.authMode };
   writeControlState(projectRoot, next);
 }
 
@@ -498,7 +498,7 @@ export function controlHelp(): string {
     '      --port <n>       Dashboard port (default 7332)',
     '      --allow <dir>    Extra directory the plane may govern (repeatable)',
     '      --watchdog       Auto-restart the plane if it stops answering',
-    '      --auth <mode>    Dashboard auth: none|token|api-key (default none; persisted).',
+    '      --auth <mode>    Dashboard auth: none|token|api-key (default token; persisted).',
     '                       token/api-key mint a credential (0600 file) and print a',
     '                       signed dynamic link (…/app?token=…)',
     '      --openai-tunnel  Also supervise the OpenAI Secure MCP Tunnel for ChatGPT',
@@ -542,6 +542,9 @@ async function controlStart(
         output:
           `Mission Control is already running (pid ${existing.pid}).\n` +
           `${dynamicAppUrl(existing.port, auth?.credential)}\n` +
+          (!auth
+            ? 'Dashboard is running without owner authentication. From the same project root, run `folderforge control auth token` to explicitly restart with token auth. Do this only when managed work is saved.\n'
+            : '') +
           (options.auth !== undefined || options.openaiTunnel
             ? 'To change auth use `folderforge control auth <mode>`; to reconfigure the tunnel run `control stop` then `control start` with the new flags.\n'
             : ''),
@@ -567,24 +570,12 @@ async function controlStart(
     };
   }
 
-  // Auth config: apply --auth, otherwise keep the stored credential (default
-  // none). The credential never enters argv or control.json — the serve child
+  // Auth config: apply --auth, otherwise keep the stored preference (default
+  // token). The credential never enters argv or control.json — the serve child
   // reads the 0600 file itself at boot.
-  const storedAuth = loadControlAuth(projectRoot);
-  const authMode: ControlAuthMode = options.auth ?? storedAuth?.mode ?? 'none';
-  let credential: string | undefined;
-  if (authMode === 'none') {
-    clearControlAuth(projectRoot);
-  } else if (storedAuth && storedAuth.mode === authMode) {
-    credential = storedAuth.credential; // stable across restarts
-  } else {
-    credential = generateControlCredential();
-    saveControlAuth(projectRoot, {
-      mode: authMode,
-      credential,
-      createdAt: new Date(deps.now()).toISOString(),
-    });
-  }
+  const dashboardAuth = configureControlAuth(projectRoot, options.auth, deps.now());
+  const authMode: ControlAuthMode = dashboardAuth?.mode ?? 'none';
+  const credential = dashboardAuth?.credential;
 
   // ChatGPT tunnel config: validate before spawning anything so a bad config
   // fails fast and leaves nothing running. Falls back to the config saved in
@@ -1016,13 +1007,11 @@ async function controlAuthMode(
   const { projectRoot } = options;
   const modeArg = options.commandArg;
   const state = readControlState(projectRoot);
-  const stored = loadControlAuth(projectRoot);
-
   if (modeArg === null) {
     const masked = maskedControlAuth(projectRoot);
     return {
       output:
-        `Dashboard auth: ${stored?.mode ?? state?.auth?.mode ?? 'none'}\n` +
+        `Dashboard auth: ${loadControlAuthPreference(projectRoot) ?? (state ? state.auth?.mode ?? 'none' : 'token')}\n` +
         (masked.configured && masked.credentialPreview
           ? `Credential: ${masked.credentialPreview} (created ${masked.createdAt})\n`
           : '') +
@@ -1038,19 +1027,7 @@ async function controlAuthMode(
   }
   const mode = modeArg as ControlAuthMode;
 
-  let credential: string | undefined;
-  if (mode === 'none') {
-    clearControlAuth(projectRoot);
-  } else if (stored && stored.mode === mode) {
-    credential = stored.credential;
-  } else {
-    credential = generateControlCredential();
-    saveControlAuth(projectRoot, {
-      mode,
-      credential,
-      createdAt: new Date(deps.now()).toISOString(),
-    });
-  }
+  const credential = configureControlAuth(projectRoot, mode, deps.now())?.credential;
 
   if (!state || !deps.pidAlive(state.pid)) {
     return {
@@ -1180,10 +1157,9 @@ async function controlServe(
   applyHttpAuthDefaults(config);
   validateConfig(config);
 
-  // Optional dashboard auth: a credential file means the operator configured
-  // token/api-key auth (`--auth` or `control auth`). It is read here, inside
-  // the child, so the secret never appears in process argv.
-  const dashboardAuth = loadControlAuth(options.projectRoot);
+  // Direct service/foreground boot shares the same secure default as control start.
+  // An explicit persisted none remains loopback-only without owner authority.
+  const dashboardAuth = configureControlAuth(options.projectRoot, undefined, deps.now());
 
   const container = new Container(config);
   const registry = buildRegistry(container);
@@ -1253,6 +1229,7 @@ async function controlServe(
     pid: process.pid,
     port: boundPort,
     version: deps.version,
+    authMode: dashboardAuth?.mode ?? 'none',
     ...(options.allow !== undefined ? { allow: options.allow } : {}),
   });
 

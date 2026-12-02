@@ -5,9 +5,11 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { configureControlAuth, loadControlAuth, loadControlAuthPreference } from "../../src/control/auth-store.js";
 import { join } from "node:path";
 
 import {
@@ -87,7 +89,7 @@ afterEach(() => {
 });
 
 describe("folderforge control", () => {
-  it("start spawns a detached serve child, persists state, and prints the SPA URL", async () => {
+  it("start defaults to token auth, persists state, and prints a signed SPA URL", async () => {
     const root = trackedRoot();
     const { deps, spawned } = makeDeps();
     const result = await executeControlCli(
@@ -107,7 +109,11 @@ describe("folderforge control", () => {
     expect(state.schemaVersion).toBe(1);
     expect(state.port).toBe(7332);
     expect(state.pid).toBeGreaterThan(0);
-    expect(result.output).toContain("http://127.0.0.1:7332/app");
+    const auth = JSON.parse(readFileSync(authPath(root), "utf8")) as { mode: string; credential: string };
+    expect(auth.mode).toBe("token");
+    if (process.platform !== "win32") expect(statSync(authPath(root)).mode & 0o777).toBe(0o600);
+    expect(result.output).toContain(`http://127.0.0.1:7332/app?token=${auth.credential}`);
+    expect(spawned[0]?.join(" ")).not.toContain(auth.credential);
   });
 
   it("start honours --port and --open opens the browser", async () => {
@@ -119,7 +125,7 @@ describe("folderforge control", () => {
     );
     expect(result.exitCode).toBe(0);
     expect(spawned[0]).toContain("7400");
-    expect(opened).toEqual(["http://127.0.0.1:7400/app"]);
+    expect(opened).toEqual([expect.stringMatching(/^http:\/\/127\.0\.0\.1:7400\/app\?token=/)]);
     const state = JSON.parse(readFileSync(statePath(root), "utf8")) as {
       port: number;
     };
@@ -155,6 +161,20 @@ describe("folderforge control", () => {
     expect(second.exitCode).toBe(0);
     expect(second.output).toContain("already running");
     expect(spawned).toHaveLength(1);
+  });
+
+  it("guides an existing tokenless Dashboard to explicit migration without restarting it", async () => {
+    const root = trackedRoot();
+    const harness = makeDeps();
+    await executeControlCli(["start", "--project", root, "--auth", "none", "--no-open"], harness.deps);
+    const before = readFileSync(authPath(root), "utf8");
+    const result = await executeControlCli(["start", "--project", root, "--no-open"], harness.deps);
+    expect(result.output).toContain("control auth token");
+    expect(result.output).toContain("restart");
+    expect(result.output).not.toContain("?token=");
+    expect(harness.spawned).toHaveLength(1);
+    expect(harness.terminated).toEqual([]);
+    expect(readFileSync(authPath(root), "utf8")).toBe(before);
   });
 
   it("start refuses a busy port owned by another process", async () => {
@@ -256,7 +276,7 @@ describe("folderforge control", () => {
       deps,
     );
     expect(openedResult.exitCode).toBe(0);
-    expect(opened).toEqual(["http://127.0.0.1:7332/app"]);
+    expect(opened).toEqual([expect.stringMatching(/^http:\/\/127\.0\.0\.1:7332\/app\?token=/)]);
   });
 
   it("rejects unknown commands and invalid ports with usage errors", async () => {
@@ -373,6 +393,32 @@ describe("folderforge control", () => {
     expect(state.auth?.mode).toBe("token");
   });
 
+  it("foreground/service auth configuration defaults securely and preserves explicit preferences", () => {
+    const root = trackedRoot();
+    const first = configureControlAuth(root, undefined, 0);
+    expect(first?.mode).toBe("token");
+    expect(first?.credential).toBeTruthy();
+    expect(configureControlAuth(root, undefined, 1)).toEqual(first);
+    expect(loadControlAuthPreference(root)).toBe("token");
+    expect(configureControlAuth(root, "none", 2)).toBeNull();
+    expect(configureControlAuth(root, undefined, 3)).toBeNull();
+    expect(loadControlAuth(root)).toBeNull();
+    expect(loadControlAuthPreference(root)).toBe("none");
+    writeFileSync(authPath(root), "{broken");
+    const rebuilt = configureControlAuth(root, undefined, 4);
+    expect(rebuilt?.mode).toBe("token");
+    expect(rebuilt?.credential).not.toBe(first?.credential);
+  });
+
+  it("explicit --auth none persists the opt-out without a credential", async () => {
+    const root = trackedRoot();
+    const harness = makeDeps();
+    const result = await executeControlCli(["start", "--project", root, "--auth", "none", "--no-open"], harness.deps);
+    expect(result.exitCode).toBe(0);
+    expect(result.output).not.toContain("?token=");
+    expect(JSON.parse(readFileSync(authPath(root), "utf8"))).toEqual({ mode: "none" });
+  });
+
   it("auth api-key on a running plane mints a fresh credential and restarts the plane", async () => {
     const root = trackedRoot();
     const harness = makeDeps();
@@ -417,8 +463,12 @@ describe("folderforge control", () => {
     const result = await executeControlCli(["auth", "none", "--project", root], harness.deps);
     expect(result.exitCode).toBe(0);
     expect(result.output).toContain("next `control start`");
-    expect(existsSync(authPath(root))).toBe(false);
+    expect(JSON.parse(readFileSync(authPath(root), "utf8"))).toEqual({ mode: "none" });
     expect(harness.spawned).toHaveLength(1); // no restart spawn
+    const next = await executeControlCli(["start", "--project", root, "--no-open"], makeDeps().deps);
+    expect(next.exitCode).toBe(0);
+    expect(next.output).not.toContain("?token=");
+    expect(JSON.parse(readFileSync(authPath(root), "utf8"))).toEqual({ mode: "none" });
   });
 
   it("start --openai-tunnel supervises the ChatGPT tunnel and stop kills it", async () => {
@@ -698,6 +748,8 @@ describe("folderforge control", () => {
     const updated = JSON.parse(readFileSync(statePath(root), "utf8")) as Record<string, unknown>;
     expect(updated.pid).toBe(223);
     expect(updated.allow).toEqual(["/new"]);
+    recordServeState(root, { pid: 224, port: 7400, version: "0.0.0-test", authMode: "none" });
+    expect(JSON.parse(readFileSync(statePath(root), "utf8")).auth).toEqual({ mode: "none" });
   });
 
   it("clearServeStateIfOurs removes the state only for its own pid", () => {

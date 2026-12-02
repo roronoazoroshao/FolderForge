@@ -27,10 +27,10 @@ checks or trusting port forwarding as proof of host ownership.
 Run once on the **VPS** (not on the Mac), with a project root you control:
 
 ```bash
-folderforge control start --auth token --no-open --project /home/devops
+folderforge control start --no-open --project /home/devops
 ```
 
-FolderForge prints a signed Dashboard URL with an owner credential. The plane
+Token authentication is the default for a new Dashboard. FolderForge prints a signed Dashboard URL with an owner credential. The plane
 listens on VPS loopback `127.0.0.1:7332`. Forward port `7332` with VS Code
 Remote-SSH → PORTS, then open the signed URL through that forwarded port in
 your local browser. Treat this signed link as a secret; the SPA retains its
@@ -45,8 +45,9 @@ running service's mode:
 folderforge control auth token --project /home/devops
 ```
 
-From the **authenticated owner** Dashboard, choose **Fleet → Create an AI
-Fleet**, select an allowed folder, and use **Enable AI access**. The owner can
+From the **authenticated owner** Dashboard, choose **Fleet**, select an allowed
+folder, and click **Create & Start AI Fleet**. No separate Enable AI access
+step is required for the default creation flow. The owner can
 create/start/restart/revoke Fleet privileges without a VS Code extension.
 The grant is scoped to the selected Fleet/workspace, subject to OS permissions,
 hard command denials, audit, and the selected execution policy. A requested
@@ -140,7 +141,7 @@ folderforge control status           # health + URL
 folderforge control open             # start (if needed) and open the browser
 folderforge control stop
 
-# Optional dashboard auth (loopback no-auth stays the default). token/api-key
+# Dashboard token authentication is the default. Explicit none is opt-in. token/api-key
 # mint a credential stored 0600 in .folderforge/control-auth.json (never in
 # argv or control.json) and print a signed dynamic link (…/app?token=…):
 folderforge control start --auth token        # or: api-key

@@ -384,7 +384,8 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
       const action = page.getByRole('button', { name: 'Secure Dashboard access required' });
       expect(await action.isEnabled()).toBe(true);
       await action.click();
-      expect(await page.getByRole('dialog').count()).toBe(1);
+      await page.getByText(/If the running Dashboard has no token, use control auth token/).waitFor();
+      expect(await page.getByRole('dialog').count()).toBe(0);
       expect(harness.container.fleet.list()).toHaveLength(0);
     } finally {
       await page.close();
@@ -635,7 +636,7 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
         name: 'Set up owner access to enable AI', exact: true,
       });
       await verifyCta.waitFor({ state: 'visible', timeout: 6_000 });
-      expect(await verifyCta.isEnabled()).toBe(true);
+      expect(await verifyCta.isEnabled()).toBe(false);
       await page.getByRole('button', { name: 'Configure', exact: true }).first().click();
       const modal = page.getByRole('dialog');
       await modal.getByText('Allow AI to work on this computer').waitFor({ timeout: 6_000 });
@@ -647,7 +648,7 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
         name: 'Set up Dashboard owner access', exact: true,
       });
       await verifyInModal.waitFor({ state: 'visible', timeout: 6_000 });
-      expect(await verifyInModal.isEnabled()).toBe(true);
+      expect(await verifyInModal.isEnabled()).toBe(false);
 
       // Advanced trusted-host changes also require an authenticated owner.
       await modal.getByRole('button', { name: 'Advanced settings', exact: true }).click();
@@ -656,7 +657,7 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
         name: 'Set up Dashboard owner access to save', exact: true,
       });
       await verifyAdvanced.waitFor({ state: 'visible', timeout: 6_000 });
-      expect(await verifyAdvanced.isEnabled()).toBe(true);
+      expect(await verifyAdvanced.isEnabled()).toBe(false);
 
       // Polling may repeat owner status reads, but no privileged/legacy mutation occurs.
       expect(statusReads).toBeGreaterThanOrEqual(1);

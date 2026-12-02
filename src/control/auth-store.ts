@@ -13,9 +13,9 @@
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -47,29 +47,38 @@ export function generateControlCredential(): string {
   return randomBytes(24).toString('base64url');
 }
 
-export function saveControlAuth(
-  projectRoot: string,
-  config: ControlAuthConfig,
-): void {
+type ControlAuthSetting = ControlAuthConfig | { mode: 'none' };
+
+function writeControlAuthSetting(projectRoot: string, config: ControlAuthSetting): void {
   const dir = join(projectRoot, '.folderforge');
   mkdirSync(dir, { recursive: true });
   const file = controlAuthPath(projectRoot);
-  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-  chmodSync(file, 0o600);
+  const temporary = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: 'utf8', mode: 0o600, flag: 'wx',
+    });
+    chmodSync(temporary, 0o600);
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
-export function loadControlAuth(projectRoot: string): ControlAuthConfig | null {
-  const file = controlAuthPath(projectRoot);
-  if (!existsSync(file)) return null;
+export function saveControlAuth(projectRoot: string, config: ControlAuthConfig): void {
+  writeControlAuthSetting(projectRoot, config);
+}
+
+function loadControlAuthSetting(projectRoot: string): ControlAuthSetting | null {
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ControlAuthConfig>;
+    const raw = JSON.parse(readFileSync(controlAuthPath(projectRoot), 'utf8')) as {
+      mode?: unknown; credential?: unknown; createdAt?: unknown;
+    };
+    if (raw.mode === 'none' && raw.credential === undefined) return { mode: 'none' };
     if (
       (raw.mode !== 'token' && raw.mode !== 'api-key') ||
-      typeof raw.credential !== 'string' ||
-      raw.credential.length === 0
-    ) {
-      return null;
-    }
+      typeof raw.credential !== 'string' || raw.credential.length === 0
+    ) return null;
     return {
       mode: raw.mode,
       credential: raw.credential,
@@ -80,8 +89,32 @@ export function loadControlAuth(projectRoot: string): ControlAuthConfig | null {
   }
 }
 
-export function clearControlAuth(projectRoot: string): void {
-  rmSync(controlAuthPath(projectRoot), { force: true });
+export function loadControlAuth(projectRoot: string): ControlAuthConfig | null {
+  const setting = loadControlAuthSetting(projectRoot);
+  return setting && setting.mode !== 'none' ? setting : null;
+}
+
+/** Missing/invalid config is unconfigured, not an explicit no-auth choice. */
+export function loadControlAuthPreference(projectRoot: string): ControlAuthMode | null {
+  return loadControlAuthSetting(projectRoot)?.mode ?? null;
+}
+
+/** Secure default for both CLI start and direct service/foreground boot. */
+export function configureControlAuth(
+  projectRoot: string, requested: ControlAuthMode | undefined, now: number,
+): ControlAuthConfig | null {
+  const existing = loadControlAuthSetting(projectRoot);
+  const mode = requested ?? existing?.mode ?? 'token';
+  if (mode === 'none') {
+    if (existing?.mode !== 'none') writeControlAuthSetting(projectRoot, { mode: 'none' });
+    return null;
+  }
+  if (existing?.mode === mode) return existing;
+  const config: ControlAuthConfig = {
+    mode, credential: generateControlCredential(), createdAt: new Date(now).toISOString(),
+  };
+  saveControlAuth(projectRoot, config);
+  return config;
 }
 
 /** Status-safe view: never returns the credential itself. */
