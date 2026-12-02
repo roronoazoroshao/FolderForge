@@ -10,6 +10,7 @@ import {
   Settings2,
   Share2,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAction, useApi } from '../hooks';
@@ -120,6 +121,11 @@ export function FleetScreen() {
   const [quickStartBusy, setQuickStartBusy] = useState(false);
   // Live browser authority is independent from saved per-instance host grants.
   // The old forwarded tab may read a saved grant but can never use it as owner proof.
+  const [signedDashboardOwner, setSignedDashboardOwner] = useState(false);
+  const [deleteAllTarget, setDeleteAllTarget] = useState<string[] | null>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState('');
+  const [deleteAllBusy, setDeleteAllBusy] = useState(false);
+  const [deleteAllNotice, setDeleteAllNotice] = useState<string | null>(null);
   const [ownerSessionVerified, setOwnerSessionVerified] = useState<boolean | null>(null);
   const [grantsByInstance, setGrantsByInstance] = useState<Record<string, 'approved' | 'not_requested' | 'unavailable'>>({});
   const [configFor, setConfigFor] = useState<FleetInstance | null>(null);
@@ -191,6 +197,33 @@ export function FleetScreen() {
       toast('success', `Provisioned ${result.data.id}`);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const deleteAll = async () => {
+    if (!deleteAllTarget || deleteConfirmation !== 'DELETE ALL FLEETS' || !signedDashboardOwner || deleteAllBusy) return;
+    setDeleteAllBusy(true);
+    setDeleteAllNotice(null);
+    try {
+      const result = await api<{
+        ok: boolean; deleted: string[]; failed: Array<{ id: string; error: string }>; remaining: string[];
+      }>('/fleet/delete-all', {
+        method: 'POST', sensitive: true,
+        body: { ids: deleteAllTarget, confirmation: deleteConfirmation },
+      });
+      setCredential(value => value && result.deleted.includes(value.id) ? null : value);
+      setOptionalConnectionKey(value => value && result.deleted.includes(value.id) ? null : value);
+      if (result.ok) toast('success', `Deleted ${result.deleted.length} Fleets`);
+      else setDeleteAllNotice(`Deleted ${result.deleted.length}; ${result.remaining.length} remaining. ` +
+        result.failed.map(failure => `${failure.id}: ${failure.error}`).join(' '));
+    } catch (error) {
+      setDeleteAllNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeleteAllBusy(false);
+      setDeleteAllTarget(null);
+      setDeleteConfirmation('');
+      fleet.reload();
+      tunnels.reload();
     }
   };
 
@@ -390,6 +423,7 @@ export function FleetScreen() {
       // not a tokenless forwarded port. Keep older verified SSH sessions working.
       void api<{ ready: boolean }>('/fleet/owner-capability', { sensitive: true })
         .then(async status => {
+          if (active) setSignedDashboardOwner(status.ready);
           if (status.ready) return true;
           const ssh = await api<{ verified: boolean }>(
             '/operator/ssh-session/status', { sensitive: true },
@@ -397,7 +431,7 @@ export function FleetScreen() {
           return ssh.verified === true;
         })
         .then(ready => { if (active) setOwnerSessionVerified(ready); })
-        .catch(() => { if (active) setOwnerSessionVerified(false); });
+        .catch(() => { if (active) { setOwnerSessionVerified(false); setSignedDashboardOwner(false); } });
     };
     refreshOwnerSession();
     const interval = setInterval(refreshOwnerSession, 15_000);
@@ -585,7 +619,20 @@ export function FleetScreen() {
       <div>
         <div className="mb-3 flex items-center justify-between gap-4">
           <h2 className="m-0 text-[11px] font-semibold uppercase tracking-[1px] text-muted">Instances</h2>
-          <span className="text-xs text-muted">{instances.length} provisioned</span>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <span className="text-xs text-muted">{instances.length} provisioned</span>
+            {instances.length > 0 ? (
+              <Button variant="danger" size="sm" disabled={!signedDashboardOwner || fleet.loading || deleteAllBusy}
+                title={signedDashboardOwner ? 'Delete all Fleet instances' : 'Open the signed Dashboard link to delete Fleets'}
+                onClick={() => {
+                  setDeleteAllTarget(instances.map(instance => instance.id));
+                  setDeleteConfirmation('');
+                  setDeleteAllNotice(null);
+                }}>
+                <Trash2 size={14} /> Delete all Fleets
+              </Button>
+            ) : null}
+          </div>
         </div>
         {fleet.loading ? (
           <SkeletonRows rows={2} />
@@ -797,10 +844,32 @@ export function FleetScreen() {
             })}
           </div>
         )}
-        <ErrorNote message={action.error} />
+        <ErrorNote message={deleteAllNotice ?? action.error} />
       </div>
 
       <FolderPicker open={pickerOpen} onClose={() => setPickerOpen(false)} onSelect={(selected) => setPath(selected)} />
+
+      {deleteAllTarget ? (
+        <Modal open title="Delete all Fleets" onClose={() => { if (!deleteAllBusy) setDeleteAllTarget(null); }}>
+          <div className="grid gap-3">
+            <p className="text-sm text-muted">
+              Delete {deleteAllTarget.length} Fleet instances and their managed credentials.
+              Running Fleet services will be stopped only if termination can be verified.
+              Fleets with unverified tunnel teardown are retained. Project folders and files will not be deleted.
+            </p>
+            <Field label="Type DELETE ALL FLEETS to confirm">
+              <Input aria-label="Fleet deletion confirmation" value={deleteConfirmation}
+                onChange={event => setDeleteConfirmation(event.target.value)} disabled={deleteAllBusy} autoComplete="off" />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Button disabled={deleteAllBusy} onClick={() => setDeleteAllTarget(null)}>Cancel</Button>
+              <Button variant="danger" busy={deleteAllBusy}
+                disabled={deleteConfirmation !== 'DELETE ALL FLEETS' || !signedDashboardOwner}
+                onClick={() => void deleteAll()}>Confirm delete all</Button>
+            </div>
+          </div>
+        </Modal>
+      ) : null}
 
       {configFor ? (
         <ConfigModal

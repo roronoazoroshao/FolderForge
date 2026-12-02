@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { defaultConfig } from '../../src/runtime/config.js';
@@ -34,7 +34,7 @@ interface FleetToolResult {
   error?: string;
 }
 
-async function startHarness(trustedHost = false): Promise<FleetHarness> {
+async function startHarness(trustedHost = false, token?: string): Promise<FleetHarness> {
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-fleet-'));
   const config = defaultConfig(root);
   config.rateLimit.enabled = false;
@@ -42,7 +42,7 @@ async function startHarness(trustedHost = false): Promise<FleetHarness> {
   if (trustedHost) config.terminal.sandbox = { mode: 'process', requireInDanger: false };
   const container = new Container(config);
   const registry = buildRegistry(container);
-  const server = startDashboard(container, registry, { host: '127.0.0.1', port: 0 });
+  const server = startDashboard(container, registry, { host: '127.0.0.1', port: 0, ...(token ? { token, requireAuth: true } : {}) });
   if (!server.listening) await once(server, 'listening');
   const address = server.address() as AddressInfo;
   return { root, container, server, baseUrl: `http://127.0.0.1:${address.port}` };
@@ -117,6 +117,110 @@ describe('dashboard fleet endpoints', () => {
 
     const missing = await postJson(`${harness.baseUrl}/fleet/flt_missing/stop`);
     expect(missing.status).toBe(409);
+  });
+
+  it('bulk deletes only a confirmed signed-owner inventory and preserves project files', async () => {
+    const token = 'dashboard-bulk-delete-test-token';
+    const harness = await startHarness(false, token);
+    harnesses.push(harness);
+    const project = join(harness.root, 'project');
+    mkdirSync(project);
+    const marker = join(project, 'keep.txt');
+    writeFileSync(marker, 'keep project source');
+    const first = harness.container.fleet.create({ projectPath: project }).instance;
+    const second = harness.container.fleet.create({ projectPath: harness.root }).instance;
+    const ids = [first.id, second.id];
+    const credentialFile = join(harness.root, '.folderforge', 'fleet', `${first.id}.openai-key`);
+    writeFileSync(credentialFile, 'fixture-key', { mode: 0o600 });
+    const request = (body: unknown, origin = harness.baseUrl, authorization = `Bearer ${token}`) =>
+      fetch(`${harness.baseUrl}/fleet/delete-all`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization, origin },
+        body: JSON.stringify(body),
+      });
+    expect((await request({ ids, confirmation: 'delete' })).status).toBe(400);
+    expect((await request({ ids, confirmation: 'DELETE ALL FLEETS' }, 'https://untrusted.example')).status).toBe(403);
+    expect((await request({ ids, confirmation: 'DELETE ALL FLEETS' }, harness.baseUrl, 'Bearer invalid')).status).toBe(401);
+    expect((await request({ ids: [first.id], confirmation: 'DELETE ALL FLEETS' })).status).toBe(409);
+    expect(harness.container.fleet.list()).toHaveLength(2);
+    const deleted = await request({ ids, confirmation: 'DELETE ALL FLEETS' });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ ok: true, deleted: ids, failed: [], remaining: [] });
+    expect(harness.container.fleet.list()).toEqual([]);
+    expect(readFileSync(marker, 'utf8')).toBe('keep project source');
+    expect(existsSync(credentialFile)).toBe(false);
+    expect(existsSync(join(harness.root, '.folderforge', 'fleet', `${first.id}.yaml`))).toBe(false);
+  });
+
+  it('reports partial deletion and retains the unverified Fleet; write freeze refuses the batch', async () => {
+    const token = 'dashboard-bulk-delete-test-token';
+    const harness = await startHarness(false, token);
+    harnesses.push(harness);
+    const project = join(harness.root, 'project');
+    mkdirSync(project);
+    const first = harness.container.fleet.create({ projectPath: project }).instance;
+    const second = harness.container.fleet.create({ projectPath: harness.root }).instance;
+    const request = () => fetch(`${harness.baseUrl}/fleet/delete-all`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, origin: harness.baseUrl },
+      body: JSON.stringify({ ids: [first.id, second.id], confirmation: 'DELETE ALL FLEETS' }),
+    });
+    harness.container.missionControl.setWriteFreeze(true, 'test-owner');
+    expect((await request()).status).toBe(409);
+    expect(harness.container.fleet.list()).toHaveLength(2);
+    harness.container.missionControl.setWriteFreeze(false, 'test-owner');
+    const originalStop = harness.container.fleet.stopForTrustedHostTransition.bind(harness.container.fleet);
+    vi.spyOn(harness.container.fleet, 'stopForTrustedHostTransition').mockImplementation(async id => {
+      if (id === second.id) throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
+      return originalStop(id);
+    });
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: false, deleted: [first.id], failed: [{ id: second.id, error: 'FLEET_PROFILE_STOP_UNVERIFIED' }],
+      remaining: [second.id],
+    });
+    expect(harness.container.fleet.get(second.id).id).toBe(second.id);
+    expect(existsSync(join(harness.root, '.folderforge', 'fleet', `${second.id}.yaml`))).toBe(true);
+  });
+
+  it('does not accept agent stop-first requests or delete a Fleet with unverified exposure', async () => {
+    const token = 'dashboard-bulk-delete-test-token';
+    const harness = await startHarness(false, token);
+    harnesses.push(harness);
+    const { instance } = harness.container.fleet.create({ projectPath: harness.root });
+    harness.container.policy.setMode('danger');
+    const toolResult = await buildRegistry(harness.container).call('provision_destroy', {
+      id: instance.id, stopFirst: true,
+    }, { principal: { id: 'agent:bulk-test', role: 'agent' } });
+    expect(toolResult.ok).toBe(false);
+    expect(toolResult.error).toBe('SIGNED_DASHBOARD_OPERATOR_REQUIRED');
+    vi.spyOn(harness.container.tunnels, 'list').mockReturnValue([{
+      id: 'tun_unverified', kind: 'quick', targetPort: instance.port,
+      targetUrl: `http://127.0.0.1:${instance.port}`, state: 'stopped',
+      createdBy: 'test', createdAt: instance.createdAt, updatedAt: instance.updatedAt,
+    }]);
+    const response = await fetch(`${harness.baseUrl}/fleet/delete-all`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, origin: harness.baseUrl },
+      body: JSON.stringify({ ids: [instance.id], confirmation: 'DELETE ALL FLEETS' }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: false, deleted: [], failed: [{ id: instance.id, error: expect.stringContaining('teardown is not verified') }],
+      remaining: [instance.id],
+    });
+  });
+
+  it('denies bulk deletion in a tokenless dashboard even with explicit confirmation', async () => {
+    const harness = await startHarness();
+    harnesses.push(harness);
+    const { instance } = harness.container.fleet.create({ projectPath: harness.root });
+    const response = await postJson(`${harness.baseUrl}/fleet/delete-all`, {
+      ids: [instance.id], confirmation: 'DELETE ALL FLEETS',
+    });
+    expect(response.status).toBe(403);
+    expect(harness.container.fleet.get(instance.id).id).toBe(instance.id);
   });
 
   it('toggles auto-restart through the governed route', async () => {

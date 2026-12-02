@@ -546,6 +546,37 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   });
 
+  it('requires confirmation before deleting all Fleet instances from the signed Dashboard', { timeout: 30_000 }, async () => {
+    const local = await startHarness(false, { token: 'bulk-deletion-visual-token', requireAuth: true });
+    const project = join(local.root, 'bulk-delete-project');
+    mkdirSync(project);
+    const marker = join(project, 'keep.txt');
+    writeFileSync(marker, 'keep');
+    local.container.fleet.create({ projectPath: project });
+    local.container.fleet.create({ projectPath: local.root });
+    const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${local.baseUrl}/app/fleet?token=bulk-deletion-visual-token`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'Delete all Fleets', exact: true }).click();
+      const modal = page.getByRole('dialog', { name: 'Delete all Fleets' });
+      expect(await modal.getByRole('button', { name: 'Confirm delete all' }).isDisabled()).toBe(true);
+      expect(local.container.fleet.list()).toHaveLength(2);
+      await modal.getByRole('textbox', { name: 'Fleet deletion confirmation' }).fill('DELETE ALL FLEETS');
+      const response = page.waitForResponse(r => new URL(r.url()).pathname === '/fleet/delete-all');
+      await modal.getByRole('button', { name: 'Confirm delete all' }).click();
+      expect((await response).status()).toBe(200);
+      await page.getByText('Nothing provisioned yet').waitFor();
+      expect(local.container.fleet.list()).toEqual([]);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      await context.close();
+      local.server.closeAllConnections();
+      await new Promise<void>(resolve => local.server.close(() => resolve()));
+      rmSync(local.root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the advanced AI access modal inside a short mobile viewport with scrollable actions', { timeout: 30_000 }, async () => {
     const local = await startHarness();
     const project = join(local.root, 'modal-project');

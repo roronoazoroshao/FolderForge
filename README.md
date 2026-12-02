@@ -199,6 +199,13 @@ governed dashboard routes (`POST /fleet/:id/policy`, `POST /fleet/:id/rotate-tok
 `POST /fleet/:id/tunnel`, `POST /fs/browse`, `POST /fs/mkdir`), all
 policy-enforced and audit-logged.
 
+To clean the Fleet inventory, use **Fleet → Delete all Fleets** in the signed
+Dashboard and type `DELETE ALL FLEETS`. The operation confirms the exact list,
+attempts verified normal-service stops, removes managed credentials and revokes
+scoped trusted-host grants. It never deletes project folders or source files.
+Fleets with uncertain process state, tunnel teardown, or stale inventory remain
+visible with their refusal reason; a failed batch is not reported as success.
+
 **Reconnect recovery (lease fencing + orphan reaping):** every fleet/tunnel
 start mints a fresh lease id, plane shutdown (SIGTERM/SIGINT or `control stop`)
 stops the whole managed process tree (fleet instances, OpenAI tunnel
