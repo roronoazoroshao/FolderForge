@@ -35,13 +35,13 @@ If a non-`main` branch contains work that is not safe to merge or abandon, prese
 1. Complete implementation and required tests; open/update the bounded PR to `main`.
 2. Verify final-head CI, required independent review, security/recovery gates and merge authorization.
 3. Merge the PR; fetch the actual `main` SHA and verify the merge ancestry.
-4. Delete the merged remote branch using a supported safe GitHub operation; delete the matching local branch after switching to `main`; run `git fetch --prune`.
+4. Verify the merged head is unchanged and auto-deletion completed, or safely delete it using a supported GitHub operation. Preserve dirty/untracked/stashed/worktree changes; switch to `main`, delete integrated local branches, and run `git fetch --prune`.
 5. Resolve every other non-`main` branch, including Dependabot, diagnostic and stale branches: merge it, or close/abandon it only with a documented disposition and preserved unique work, then delete its branch.
 6. Verify all three views:
-   - GitHub API branch list is exactly `[main]`.
+   - GitHub API branch list (all pages) is exactly `[main]`.
    - `git ls-remote --heads origin` returns exactly `refs/heads/main`.
-   - `git branch --format='%(refname:short)'` returns exactly `main`, and `git branch -r` contains only `origin/main` (ignoring the symbolic `origin/HEAD` alias).
-7. Record the exact `main` SHA, branch-list evidence, PR/CI/review links and any unresolved blocker in `docs/continuation/CURRENT_CONTEXT.md`.
+   - `git branch --format='%(refname:short)'` returns exactly `main`, and `git branch -r` contains only `origin/main` (ignoring the symbolic `origin/HEAD` alias); active local HEAD equals the remote main SHA.
+7. In the reviewed `CURRENT_CONTEXT.md`, record observed base, planned closeout and blockers. After merge/deletion, record exact final `main` SHA, evidence and PR/CI/review links in a durable closeout receipt on the merged PR or linked issue; reference that receipt in the next reviewed context update. Do not create a branch solely to record closeout.
 
 ## Completion contract
 

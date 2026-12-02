@@ -4,7 +4,7 @@
 
 **Goal:** Make a task/goal `DONE` only when GitHub and the active local checkout contain exactly one branch, `main`.
 
-**Architecture:** Keep `AGENTS.md` as the repository-wide source of truth and mirror the operational checklist in the stable recursive master prompt. Record the current branch inventory and blockers in the rolling context. Work on a short-lived PR branch; do not delete unrelated branches unless their work has been safely resolved.
+**Architecture:** Keep `AGENTS.md` as the repository-wide source of truth and mirror the operational checklist in the stable recursive master prompt. Record observed base/branch inventory and blockers in the rolling context; final post-merge evidence belongs in the merged PR closeout receipt. Work on a short-lived PR branch; do not delete unrelated branches unless their work has been safely resolved.
 
 **Tech Stack:** Markdown documentation, Git, GitHub PR/branch APIs, existing `npm run docs:check`.
 
@@ -21,7 +21,7 @@
 
 - An open PR still needs its head branch: keep it and mark the goal BLOCKED until disposition.
 - Dependabot/diagnostic branches count as branches too: resolve them before DONE.
-- Local branches and stale remote-tracking refs count: switch to main, delete safely, and prune.
+- Local branches and stale remote-tracking refs count: preserve uncommitted/stashed/worktree work, switch to main, delete safely, and prune. Check exact remote head before deletion and local HEAD against remote main.
 - `origin/HEAD` is a symbolic alias, not an additional branch.
 - A merged task PR does not satisfy DONE if another non-main branch remains.
 
@@ -53,5 +53,5 @@
 - [ ] **Step 1:** Fetch and list all GitHub branches; expected target after safe resolution: exactly `main`.
 - [ ] **Step 2:** Resolve every open PR/diagnostic/bot branch by merge or documented owner-approved abandonment; preserve unique work before deletion.
 - [ ] **Step 3:** Delete non-main remote branches only after safe resolution; switch local checkout to `main`, delete local task branches, run `git fetch --prune`.
-- [ ] **Step 4:** Verify GitHub API, `git ls-remote --heads origin`, and local branch commands all show only `main`.
+- [ ] **Step 4:** Verify all pages of GitHub API, `git ls-remote --heads origin`, local branch commands and exact HEAD SHA show only synchronized `main`. Record evidence in a durable PR closeout receipt, not another branch.
 - [ ] **Step 5:** If any active work, required approval, permission or recovery evidence prevents cleanup, record `BLOCKED`; do not claim the single-branch end state.

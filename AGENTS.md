@@ -14,27 +14,27 @@
 
 Read the current real branch/CI/worktree state. Choose **one** unblocked `UA-###` target, map one user-visible outcome to the exact AC and gate, write failing test first for behavior changes, implement smallest fix, run focused tests and applicable source/real-runtime checks, capture evidence and adversarial review, then open a bounded PR to **main**. After required checks/reviews pass, merge if authorized; verify main HEAD and record actual status. Never assume old PRs were merged or current source is deployed. Conclude with a copy-ready recursive next master prompt and update `docs/handoffs/NEXT_SESSION.md` + task ledger in the same reviewed change when possible.
 
-**Main-only goal** = `main` is canonical. It does NOT permit skipping CI/required reviewers, forced merging, deleting unique commits/active PRs or recovery worktrees, or changing live privileged processes. Keep WIP until safe to merge; only delete a feature branch after verifying its changes are in main and it is not needed for recovery.
+**Main-only goal** = `main` is canonical. It does NOT permit skipping CI/required reviewers, forced merging, deleting unique commits/active PRs or recovery worktrees, or changing live privileged processes. Keep WIP until safely merged or explicitly retired under the single-branch invariant below; preserve unique work and recovery refs.
 
 ## Mandatory single-branch completion invariant
 
 **At the end of every task/goal reported `DONE`, the repository must have exactly one branch: `main`.** This is stricter than merely treating `main` as canonical.
 
-- A short-lived task branch is allowed while that task is actively being implemented/reviewed. Merge through the normal PR workflow; immediately after merge, verify the merge commit on `main`, delete the remote task branch, delete its local branch, and prune stale tracking refs.
+- A short-lived task branch is allowed while that task is actively being implemented/reviewed. Merge through the normal PR workflow; immediately after merge, verify the merge commit on `main`, verify remote auto-deletion (or safely delete the remote task branch), delete its local branch, and prune stale tracking refs.
 - Before starting a new task, inspect the GitHub branch list and local refs. If previous non-main branches remain, resolve that branch debt first; do not accumulate branches across completed goals.
 - At task closeout, **all** non-main branches count: feature, fix, hotfix, diagnostic, Dependabot/bot, stale and abandoned branches. There must be no open PR that still depends on a non-main head branch.
 - Never bypass CI, required independent review, security/recovery gates, protected-branch rules or owner authorization to achieve a clean branch list.
-- Never force-delete or discard a branch containing unique unmerged work, active PR work, recovery evidence or a required worktree. First merge it, or obtain the proper owner disposition and preserve unique commits/diffs in durable main/tag/PR/issue evidence. Closing a PR alone is not permission to discard its work.
+- Never force-delete or discard a branch containing unique unmerged work, active PR work, recovery evidence or a required worktree. First merge it, or obtain an explicit, documented owner-approved retirement and verify unique commits/diffs are restorable from durable main/tag/PR/issue evidence. Closing a PR alone is not permission to discard its work.
 - If any non-main branch cannot safely be merged or retired, preserve it and report the task/goal as **`BLOCKED`**, not `DONE`. Do not create the next task branch until the blocker is resolved.
 - A task is **`DONE` only if** required gates passed, its work is merged into `main`, all other non-main branches have been safely resolved and deleted, and the final branch inventory has been verified.
 
 **Required verification before every `DONE`:**
-1. GitHub repository branch API/UI lists exactly `main`.
-2. `git ls-remote --heads origin` lists exactly `refs/heads/main`.
-3. After `git fetch --prune`, local `git branch --format='%(refname:short)'` lists exactly `main`; `git branch -r` lists only `origin/main` (ignore the symbolic `origin/HEAD` alias).
-4. Record the exact `main` SHA and branch-inventory evidence in `docs/continuation/CURRENT_CONTEXT.md`.
+1. Before deletion, verify the remote head has not moved since its reviewed merge/retirement, and preserve dirty, untracked, stashed and linked-worktree changes; do not remove recovery worktrees.
+2. GitHub repository branch API/UI (all pages) lists exactly `main`; `git ls-remote --heads origin` lists exactly `refs/heads/main`.
+3. In the active local checkout, switch to `main`, fetch and prune, verify local HEAD equals the remote `main` SHA, `git branch --format='%(refname:short)'` lists exactly `main`, and `git branch -r` lists only `origin/main` (ignore symbolic `origin/HEAD`). If the checkout is unavailable, report `BLOCKED` rather than inventing proof.
+4. Record the observed base SHA and pending closeout in the reviewed `docs/continuation/CURRENT_CONTEXT.md`. After merge, record the actual final `main` SHA and branch-inventory proof in a durable closeout receipt on the merged PR (or linked issue); reference it in the next reviewed context update. Do not open another branch solely to record the just-completed closeout.
 
-Do not mark a goal complete based only on its own PR merge while another non-main branch remains.
+Do not mark a goal complete based only on its own PR merge while another non-main branch remains. This invariant supersedes conflicting legacy branch-cleanup and DONE language; it does not supersede any CI, review, security or recovery gate.
 
 ## Platform, security and tooling
 
@@ -46,7 +46,7 @@ Preserve owner safety: issue #118 isolation writer fencing and any detached reco
 
 ## Per-session main integration and stable continuation
 
-**Default required outcome for each working session:** pick one small, independently reviewable, unblocked roadmap increment; run its evidence gates; merge its PR into `main`, verify the resulting SHA/ancestry, and safely delete **only** that merged branch. Prefer finishing an eligible existing PR over generating new branch debt. Do not call a session `DONE` based on a commit, open PR or green CI alone.
+**Default required outcome for each working session:** pick one small, independently reviewable, unblocked roadmap increment; run its evidence gates; merge its PR into `main`, verify the resulting SHA/ancestry, and safely resolve/delete all non-main branches under the invariant above. Prefer finishing an eligible existing PR over generating new branch debt. Do not call a session `DONE` based on a commit, open PR or green CI alone.
 
 **Hard stop overrides the desired outcome:** never waive genuinely required independent reviews, CI, owner permissions, recovery controls or security gates just to satisfy a session's DONE target. If any prerequisite is unavailable, record `BLOCKED` with evidence, preserve unmerged commits/branch and name the smallest next unblocker. Do not create synthetic approvals or force-delete branches. A merge exception needs explicit, scoped, eligible owner authorization consistent with policy; no implicit waiver.
 
