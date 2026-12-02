@@ -100,8 +100,8 @@ export function FleetScreen() {
   const cf = useApi<CloudflareStatus>('/cloudflare/status');
 
   const [path, setPath] = useState('');
-  const [preset, setPreset] = useState('vibe');
-  const [policy, setPolicy] = useState('dev');
+  const [preset, setPreset] = useState('full');
+  const [policy, setPolicy] = useState('danger');
   const [executionProfile, setExecutionProfile] = useState('inherit');
   const [authMode, setAuthMode] = useState<FleetAuthMode>('token');
   const [apiKey, setApiKey] = useState('');
@@ -143,6 +143,17 @@ export function FleetScreen() {
 
   const provision = async () => {
     setFormError(null);
+    // The default Full/Danger/token profile is an explicit owner action:
+    // reuse the signed Dashboard quickstart so the exact Fleet grant is issued
+    // before direct-host startup. Alternate advanced profiles stay on the
+    // existing manual/sandbox provisioning path.
+    if (
+      preset === 'full' && policy === 'danger' &&
+      executionProfile === 'inherit' && authMode === 'token'
+    ) {
+      await quickStart();
+      return;
+    }
     try {
       const body: Record<string, unknown> = {
         projectPath: path.trim(),
@@ -559,9 +570,13 @@ export function FleetScreen() {
           {authMode === 'none' ? (
             <Banner tone="warn">No-auth MCP instances stay loopback-only; tunnel exposure requires authentication.</Banner>
           ) : null}
+          <p className="mt-3 text-xs text-muted">
+            The default Full + Danger + bearer-token profile uses Dashboard owner access and direct-host startup.
+            Other selections use manual provisioning; owner access can be enabled on the Fleet afterward.
+          </p>
           <div className="mt-3">
-            <Button variant="subtle" disabled={!path.trim() || oauthMissing || action.busy}
-              busy={action.busy} onClick={() => void provision()}>
+            <Button variant="subtle" disabled={!path.trim() || oauthMissing || action.busy || quickStartBusy}
+              busy={action.busy || quickStartBusy} onClick={() => void provision()}>
               Provision manually
             </Button>
           </div>
