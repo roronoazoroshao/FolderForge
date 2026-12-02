@@ -36,9 +36,21 @@ describe('FleetManager zero-config tuple application', () => {
     expect(updated.policyMode).toBe('danger');
     expect(updated.terminalExecution).toBe('trusted-host');
     expect(h.fleet.get(h.instance.id).terminalExecution).toBe('trusted-host');
+    expect(() => h.fleet.assertDeletionInventoryCurrent()).not.toThrow();
     const yaml = readFileSync(join(h.root, '.folderforge', 'fleet', h.instance.id + '.yaml'), 'utf8');
     expect(yaml).toContain('requireInDanger: false');
     expect(yaml).toContain('apiKeys:');
+  });
+
+  it('does not adopt unrelated concurrent records when recording an atomic profile commit', () => {
+    const h = fixture();
+    const req = h.auth.requestProfile(h.instance.id, tuple, { id: 'credential:admin', role: 'admin' });
+    h.store.consumeLocalApproval(req.requestId, h.store.readPending(req.requestId)!.scopeHash);
+    const other = new FleetManager(h.root).create({ projectPath: h.root }).instance;
+    h.fleet.updateProfileAtomically(h.instance.id, tuple, h.auth);
+    expect(() => h.fleet.assertDeletionInventoryCurrent()).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(() => h.fleet.destroy(h.instance.id)).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(new FleetManager(h.root).list().map(record => record.id)).toEqual([h.instance.id, other.id]);
   });
 
   it('rejects stale revision after another profile change without partial elevation', () => {
