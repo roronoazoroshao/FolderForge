@@ -1,4 +1,4 @@
-const SAFE_TAR_VERSION = '7.5.22';
+const SAFE_TAR_VERSION = '8.0.5';
 
 export function compareVersions(left, right) {
   const leftParts = String(left).split('.').map((value) => Number.parseInt(value, 10));

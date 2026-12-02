@@ -1,10 +1,12 @@
-import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { MarketplaceManager } from '../../src/marketplace/marketplace-manager.js';
+import { gzipSync } from 'node:zlib';
+import { Header, type HeaderData } from 'tar';
+import { MarketplaceManager, signMarketplaceEntry } from '../../src/marketplace/marketplace-manager.js';
 import { PluginManager } from '../../src/plugins/plugin-manager.js';
 
 function keys(): { publicKeyPem: string; privateKeyPem: string } {
@@ -112,6 +114,47 @@ describe('marketplace trust, quarantine, and install', () => {
     expect(quarantined.scan).toMatchObject({ passed: true, manifest: { id: 'signed-demo', version: '1.0.0' } });
     const installed = marketplace.install('signed-demo', '1.0.0');
     expect(installed).toMatchObject({ id: 'signed-demo', version: '1.0.0', enabled: false });
+  });
+
+  it.each([
+    { name: 'traversal', headers: [{ path: '../outside.txt', type: 'File', size: 1 }], expected: /Unsafe archive path/ },
+    { name: 'link', headers: [{ path: 'link', type: 'SymbolicLink', linkpath: '../outside.txt', size: 0 }], expected: /Unsafe archive entry type/ },
+    { name: 'file count', headers: [{ path: 'first', type: 'File', size: 0 }, { path: 'second', type: 'File', size: 0 }], expected: /extraction budget/ },
+    { name: 'declared bytes', headers: [{ path: 'large', type: 'File', size: 2 }], expected: /extraction budget/ },
+  ])('rejects signed archive $name before unsafe extraction', async ({ headers, expected }) => {
+    // Construct tiny raw headers without creating filesystem links or unsafe paths.
+    const blocks: Buffer[] = [];
+    for (const data of headers as HeaderData[]) {
+      const block = Buffer.alloc(512);
+      new Header({ mode: 0o600, mtime: new Date(0), ...data }).encode(block);
+      blocks.push(block, Buffer.alloc(Math.ceil((data.size ?? 0) / 512) * 512));
+    }
+    const archive = gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
+    const archivePath = join(root, 'untrusted.tgz');
+    writeFileSync(archivePath, archive);
+    const digest = 'a'.repeat(64);
+    const entry = signMarketplaceEntry({
+      schemaVersion: 1,
+      id: 'signed-demo',
+      name: 'Signed Demo',
+      version: '1.0.0',
+      publisherId: 'verified-author',
+      packageUrl: pathToFileURL(archivePath).toString(),
+      packageDigest: createHash('sha256').update(archive).digest('hex'),
+      manifestDigest: digest,
+      sbomDigest: digest,
+      provenanceDigest: digest,
+      provenance: pluginSource(root).provenance,
+      compatibility: { folderforge: '>=2.0.0' },
+      permissions: { network: false, filesystem: 'none', env: [] },
+      publishedAt: 1_800_000_000_000,
+    }, publisherKeys.privateKeyPem);
+    const indexPath = join(root, 'untrusted-index.json');
+    writeFileSync(indexPath, JSON.stringify({ schemaVersion: 1, entries: [entry] }));
+    const bounded = new MarketplaceManager(root, '2.5.0', plugins, { maxFiles: 1, maxExtractedBytes: 1 });
+    await bounded.syncIndex(pathToFileURL(indexPath).toString());
+    await expect(bounded.quarantine('signed-demo', '1.0.0')).rejects.toThrow(expected);
+    expect(existsSync(join(root, '.folderforge', 'marketplace', 'quarantine', 'outside.txt'))).toBe(false);
   });
 
   it('rejects tampering after quarantine before installation', async () => {
