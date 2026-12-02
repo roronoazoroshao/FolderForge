@@ -759,7 +759,7 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
       const payload = await response.json() as {
         data?: { activation?: { status?: string } };
       };
-      expect(payload.data?.activation?.status).toBe('start_requested');
+      expect(payload.data?.activation?.status, JSON.stringify(payload)).toBe('start_requested');
       await page.getByText('Full AI Fleet created and startup requested. Check health before use.').waitFor();
 
       const instance = local.container.fleet.list().find(item => item.projectPath === project);
