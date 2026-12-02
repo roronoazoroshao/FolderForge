@@ -192,6 +192,54 @@ describe('FleetManager', () => {
     expect(existsSync(join(root, '.folderforge', 'fleet', `${instance.id}.yaml`))).toBe(false);
   });
 
+  it('verifies a running instance actually exits before deletion', async () => {
+    const { root, project } = fixture();
+    let alive = true;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => alive,
+      stopSession: () => undefined,
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    fleet.start(instance.id);
+    await expect(fleet.stopForTrustedHostTransition(instance.id, { timeoutMs: 1 })).rejects.toThrow('FLEET_PROFILE_STOP_UNVERIFIED');
+    expect(() => fleet.destroy(instance.id)).toThrow();
+    expect(fleet.get(instance.id)).toMatchObject({ state: 'stopping', pid: 4001 });
+    expect(fleet.stop(instance.id)).toMatchObject({ state: 'stopping', pid: 4001 });
+    alive = false;
+    await fleet.stopForTrustedHostTransition(instance.id);
+    expect(fleet.destroy(instance.id)).toEqual({ destroyed: instance.id });
+    expect(existsSync(project)).toBe(true);
+  });
+
+  it('retains concurrent persisted Fleet additions during a verified bulk stop', async () => {
+    const { root, project } = fixture();
+    let alive = true;
+    const first = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => alive,
+      stopSession: () => undefined,
+    });
+    const { instance } = first.create({ projectPath: project });
+    first.start(instance.id);
+    const termination = first.stopForTrustedHostTransition(instance.id, { verifyInventory: true });
+    const newerManager = new FleetManager(root, { isAlive: () => true });
+    const newer = newerManager.create({ projectPath: root }).instance;
+    alive = false;
+    await expect(termination).rejects.toThrow(/STALE_WRITER/);
+    expect(new FleetManager(root).list().map(record => record.id)).toContain(newer.id);
+    expect(existsSync(join(root, '.folderforge', 'fleet', `${instance.id}.yaml`))).toBe(true);
+  });
+
+  it('rejects a stale deletion writer without clobbering a newer Fleet record', () => {
+    const { root, project } = fixture();
+    const first = new FleetManager(root);
+    const { instance } = first.create({ projectPath: project });
+    const second = new FleetManager(root);
+    const newer = second.create({ projectPath: root }).instance;
+    expect(() => first.destroy(instance.id)).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(new FleetManager(root).list().map(record => record.id)).toEqual([instance.id, newer.id]);
+    expect(existsSync(join(root, '.folderforge', 'fleet', `${instance.id}.yaml`))).toBe(true);
+  });
+
   it('fails clearly when the runtime entrypoint is missing', () => {
     const { root, project } = fixture();
     const fleet = new FleetManager(root, {

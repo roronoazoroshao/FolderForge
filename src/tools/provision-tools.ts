@@ -8,10 +8,15 @@
  */
 
 import { isAbsolute, resolve } from 'node:path';
+import { createServer } from 'node:net';
+import { MISSION_CONTROL_OPERATOR_ROLE } from '../operator/mission-control.js';
+import type { ProcessSession } from '../managers/process-manager.js';
 import { canonicalCandidatePath, isPathWithin } from '../core/path-identity.js';
+import type { TunnelRecord } from '../tunnels/tunnel-manager.js';
 import { defineTool } from './registry.js';
 import type { ToolContext, ToolDefinition, ToolResult } from '../core/types.js';
 import {
+  defaultPidAlive,
   FLEET_AUTH_MODES,
   FLEET_POLICY_MODES,
   FLEET_TOOLS_PRESETS,
@@ -263,20 +268,70 @@ export function provisionTools(): ToolDefinition[] {
 
     defineTool({
       name: 'provision_destroy',
-      description: 'Destroy a stopped Fleet instance and remove its mode-0600 secret config. HIGH risk.',
+      description: 'Destroy a stopped Fleet instance and remove its mode-0600 secret config. Optional stopFirst verifies termination before deletion. HIGH risk.',
       group: 'provision',
       mutates: true,
       risk: 'HIGH',
       inputSchema: {
         type: 'object',
-        properties: { id: { type: 'string' } },
+        properties: { id: { type: 'string' }, stopFirst: { type: 'boolean' } },
         required: ['id'],
         additionalProperties: false,
       },
       handler: async (args, ctx) =>
-        guard(() => {
-          const result = ctx.container.fleet.destroy(String(args.id));
-          ctx.container.audit.record({ type: 'provision_event', summary: `destroy ${result.destroyed}` });
+        guardAsync(async () => {
+          const id = String(args.id);
+          const container = ctx.container;
+          const operator = ctx.control?.principal;
+          if (args.stopFirst === true && (operator?.role !== 'admin' ||
+              !operator.roles?.includes(MISSION_CONTROL_OPERATOR_ROLE))) {
+            throw new Error('SIGNED_DASHBOARD_OPERATOR_REQUIRED');
+          }
+          const assertNoExposure = () => {
+            const instance = container.fleet.get(id);
+            if (container.missionControl.isWriteFreezeActive()) throw new Error('FLEET_WRITE_FROZEN');
+            // Legacy tunnel stops may erase the original PID, and named
+            // teardown swallows remote delete errors. A tunnel record alone
+            // is not proof of successful teardown, even if marked stopped.
+            if (container.tunnels.list().some((tunnel: TunnelRecord) => tunnel.targetPort === instance.port)) {
+              throw new Error('Cloudflare exposure teardown is not verified; Fleet retained.');
+            }
+            if (instance.openAiTunnel) {
+              throw new Error('OpenAI tunnel teardown is not verified; Fleet retained.');
+            }
+          };
+          assertNoExposure();
+          container.fleet.assertDeletionInventoryCurrent();
+          container.audit.record({ type: 'provision_event', summary: `destroy requested ${id}` }, { required: true });
+          if (args.stopFirst === true) await container.fleet.stopForTrustedHostTransition(id, { verifyInventory: true });
+          assertNoExposure();
+          const instance = container.fleet.get(id);
+          // A legacy stop can erase the Fleet PID before its listener exits.
+          // Test the exact loopback port without contacting the MCP instance
+          // and reject live managed sessions even if marked killed/exited.
+          const portFree = await new Promise<boolean>(resolvePort => {
+            const server = createServer();
+            server.once('error', () => resolvePort(false));
+            server.listen({ host: '127.0.0.1', port: instance.port, exclusive: true }, () => {
+              server.close(error => resolvePort(!error));
+            });
+          });
+          if (!portFree || container.processes.list().some((session: ProcessSession) =>
+              session.command.includes(`${id}.yaml`) &&
+              (session.status === 'running' || (session.pid !== undefined && defaultPidAlive(session.pid))))) {
+            throw new Error('Fleet listener or managed process may still be active; Fleet retained.');
+          }
+          assertNoExposure();
+          const result = container.fleet.destroy(id, () => {
+            if (container.fleet.get(id).terminalExecution === 'trusted-host') {
+              if (operator?.role !== 'admin' || !operator.roles?.includes(MISSION_CONTROL_OPERATOR_ROLE)) {
+                throw new Error('SIGNED_DASHBOARD_OPERATOR_REQUIRED');
+              }
+              const consent = container.trustedHostConsentService();
+              if (!consent) throw new Error('Trusted-host grant revocation unavailable; Fleet retained.');
+              consent.revokeFromLocal(id);
+            }
+          });
           return { ok: true, data: result };
         }),
     }),

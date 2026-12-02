@@ -807,6 +807,10 @@ export class FleetManager {
 
   stop(id: string): FleetInstance {
     const record = this.mutable(id);
+    // Ordinary Stop must not erase the PID/fence owned by an in-flight
+    // verified transition, even if a second browser clicks Stop.
+    if (record.state === 'stopping' &&
+        record.lastError?.startsWith('FLEET_PROFILE_STOP_')) return cloneInstance(record);
     // No live session but a recorded pid: an orphan from a previous plane
     // life — reap it (fingerprint-gated, best-effort) before converging.
     if (record.sessionId === undefined && record.state !== 'stopped') {
@@ -857,61 +861,72 @@ export class FleetManager {
    */
   async stopForTrustedHostTransition(
     id: string,
-    opts: { timeoutMs?: number } = {},
+    opts: { timeoutMs?: number; verifyInventory?: boolean } = {},
   ): Promise<void> {
     const timeoutMs = opts.timeoutMs ?? 1_500;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10_000) {
       throw new Error('INVALID_FLEET_TRANSITION_TIMEOUT');
     }
-    const record = this.mutable(id);
-    if (record.openAiTunnel?.state === 'running' ||
-        record.openAiTunnel?.state === 'starting') {
-      throw new Error('OPENAI_TUNNEL_TRANSITION_UNSUPPORTED');
-    }
-    // A restart may have converted STOPPING to FAILED while retaining an
-    // old process PID. NEVER treat either state as proof of termination.
-    if (record.state === 'stopped' || record.state === 'failed' ||
-        record.state === 'stopping') {
-      if (record.pid !== undefined && this.isAliveFn(record.pid)) {
+    // Bulk deletion checks the full persisted inventory under the existing
+    // profile writer lock at *each* write phase, including after awaiting
+    // termination. Do not hold a synchronous filesystem lock across await.
+    const mutate = <T>(write: () => T): T => opts.verifyInventory
+      ? this.withFleetProfileLock(id, () => { this.assertDeletionInventoryCurrent(); return write(); })
+      : write();
+    const pending = mutate(() => {
+      const record = this.mutable(id);
+      if (record.openAiTunnel?.state === 'running' ||
+          record.openAiTunnel?.state === 'starting') {
+        throw new Error('OPENAI_TUNNEL_TRANSITION_UNSUPPORTED');
+      }
+      // A restart may have converted STOPPING to FAILED while retaining an
+      // old process PID. NEVER treat either state as proof of termination.
+      if (record.state === 'stopped' || record.state === 'failed' ||
+          record.state === 'stopping') {
+        if (record.pid !== undefined && this.isAliveFn(record.pid)) {
+          throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
+        }
+        if (record.pid === undefined && (record.sessionId !== undefined ||
+            record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED'))) {
+          throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
+        }
+        if (record.pid !== undefined || record.state === 'stopping' ||
+            record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED')) {
+          record.state = 'stopped';
+          delete record.pid;
+          delete record.sessionId;
+          delete record.leaseId;
+          delete record.lastError;
+          this.touch(record);
+          this.persist();
+        }
+        return undefined;
+      }
+      if (record.state !== 'running' && record.state !== 'starting') {
         throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
       }
-      if (record.pid === undefined && (record.sessionId !== undefined ||
-          record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED'))) {
-        throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
-      }
-      if (record.pid !== undefined || record.state === 'stopping' ||
-          record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED')) {
-        record.state = 'stopped';
-        delete record.pid;
-        delete record.sessionId;
-        delete record.leaseId;
-        delete record.lastError;
-        this.touch(record);
+      const originalPid = record.pid;
+      const originalSession = record.sessionId;
+      // A session without a PID cannot be independently proven terminated.
+      if (originalPid === undefined || originalSession === undefined || !this.stopFn) {
+        record.state = 'stopping';
+        record.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED';
         this.persist();
+        throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
       }
-      return;
-    }
-    if (record.state !== 'running' && record.state !== 'starting') {
-      throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
-    }
-    const originalPid = record.pid;
-    const originalSession = record.sessionId;
-    // A session without a PID cannot be independently proven terminated.
-    if (originalPid === undefined || originalSession === undefined || !this.stopFn) {
+      // Publish the durable STOPPING fence *before* sending a stop signal.
+      // Using stop() here would mark a sandbox child "stopped" immediately
+      // without waiting for its PID, exposing a concurrent start race.
       record.state = 'stopping';
-      record.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED';
+      record.lastError = 'FLEET_PROFILE_STOP_PENDING';
+      this.touch(record);
       this.persist();
-      throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
-    }
-    // Publish the durable STOPPING fence *before* sending a stop signal.
-    // Using stop() here would mark a sandbox child "stopped" immediately
-    // without waiting for its PID, exposing a concurrent start race.
-    record.state = 'stopping';
-    record.lastError = 'FLEET_PROFILE_STOP_PENDING';
-    this.touch(record);
-    this.persist();
+      return { originalPid, originalSession };
+    });
+    if (!pending) return;
+    const { originalPid, originalSession } = pending;
     try {
-      this.stopFn(originalSession);
+      this.stopFn!(originalSession);
     } catch {
       // A failed supervisor signal is not proof of exit. The PID check below
       // is still authoritative and either converges or fails closed.
@@ -922,27 +937,36 @@ export class FleetManager {
     while (this.isAliveFn(originalPid) && performance.now() - start < timeoutMs) {
       await new Promise<void>(resolve => setTimeout(resolve, 25));
     }
-    if (this.isAliveFn(originalPid)) {
-      const current = this.mutable(id);
-      current.state = 'stopping';
-      current.pid = originalPid;
-      current.sessionId = originalSession;
-      current.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED';
-      this.touch(current);
+    mutate(() => {
+      const latestRecord = this.mutable(id);
+      // A second in-process mutation must not transfer the stopped result
+      // from the old process to a new generation.
+      if (opts.verifyInventory && (latestRecord.state !== 'stopping' ||
+          latestRecord.pid !== originalPid || latestRecord.sessionId !== originalSession)) {
+        throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
+      }
+      if (this.isAliveFn(originalPid)) {
+        const current = this.mutable(id);
+        current.state = 'stopping';
+        current.pid = originalPid;
+        current.sessionId = originalSession;
+        current.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED';
+        this.touch(current);
+        this.persist();
+        throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
+      }
+      const latest = this.mutable(id);
+      if (latest.state === 'running' || latest.state === 'starting') {
+        throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
+      }
+      latest.state = 'stopped';
+      delete latest.pid;
+      delete latest.sessionId;
+      delete latest.leaseId;
+      delete latest.lastError;
+      this.touch(latest);
       this.persist();
-      throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
-    }
-    const latest = this.mutable(id);
-    if (latest.state === 'running' || latest.state === 'starting') {
-      throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
-    }
-    latest.state = 'stopped';
-    delete latest.pid;
-    delete latest.sessionId;
-    delete latest.leaseId;
-    delete latest.lastError;
-    this.touch(latest);
-    this.persist();
+    });
   }
 
   setAuth(
@@ -1028,7 +1052,7 @@ export class FleetManager {
     input: { tunnelId: string; apiKeyEnv?: string; oauth?: boolean; apiKey?: string },
   ): FleetInstance {
     const record = this.mutable(id);
-    if (record.state === 'running' || record.state === 'starting') {
+    if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping') {
       throw new Error(`Stop instance ${id} before starting its OpenAI tunnel supervisor.`);
     }
     if (record.openAiTunnel?.state === 'running' || record.openAiTunnel?.state === 'starting') {
@@ -1178,7 +1202,7 @@ export class FleetManager {
     return this.readFn(sessionId);
   }
 
-  destroy(id: string): { destroyed: string } {
+  assertDestroyable(id: string): void {
     const record = this.mutable(id);
     if (record.state !== 'stopped' && record.state !== 'failed') {
       throw new Error(`Stop instance ${id} before destroying it (state: ${record.state}).`);
@@ -1190,11 +1214,53 @@ export class FleetManager {
     ) {
       throw new Error(`Stop the OpenAI tunnel for ${id} before destroying the instance.`);
     }
-    const configPath = this.configPathFor(id);
-    if (existsSync(configPath)) unlinkSync(configPath);
-    this.instances = this.instances.filter((instance) => instance.id !== id);
-    this.persist();
-    return { destroyed: id };
+    if (record.sessionId !== undefined || (record.pid !== undefined && this.isAliveFn(record.pid)) ||
+        record.lastError?.includes('STOP_UNVERIFIED') || record.lastError?.includes('STOP_UNCERTAIN') || record.lastError?.includes('EXECUTION_UNCERTAIN') ||
+        record.openAiTunnel?.sessionId !== undefined || record.openAiTunnel?.pid !== undefined) {
+      throw new Error('Fleet termination has not been verified; Fleet retained.');
+    }
+  }
+
+  /** Refuse deletion if another manager has changed any persisted record. */
+  assertDeletionInventoryCurrent(): void {
+    const saved = JSON.parse(readFileSync(this.statePath, 'utf8')) as PersistedFleetState;
+    // Compare JSON representations, excluding undefined legacy fields.
+    if (JSON.stringify(saved.instances) !== JSON.stringify(this.instances)) {
+      throw new Error('FLEET_INVENTORY_STALE_WRITER');
+    }
+  }
+
+  destroy(id: string, beforeDelete?: () => void): { destroyed: string } {
+    return this.withFleetProfileLock(id, () => {
+      this.assertDeletionInventoryCurrent();
+      this.assertDestroyable(id);
+      beforeDelete?.();
+      // Only unlink exact managed files; never traverse the Fleet project path.
+      const unlinkManaged = (path: string) => {
+        try { unlinkSync(path); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      };
+      const oldInstances = this.instances;
+      this.instances = this.instances.filter(instance => instance.id !== id);
+      // Preserve the record on write failure; do not delete its credentials
+      // first. If cleanup fails, restore the record for a visible retry.
+      try {
+        this.persist();
+      } catch (error) {
+        this.instances = oldInstances;
+        throw error;
+      }
+      try {
+        unlinkManaged(this.openAiTunnelKeyPathFor(id));
+        unlinkManaged(this.configPathFor(id));
+      } catch (error) {
+        this.instances = oldInstances;
+        this.persist();
+        throw error;
+      }
+      return { destroyed: id };
+    });
   }
 
   logs(id: string): string {

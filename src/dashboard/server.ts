@@ -1462,6 +1462,48 @@ async function handle(
     });
   }
 
+  // A destructive bulk action requires an exact, freshly confirmed inventory
+  // and the same signed loopback owner used by the other privileged writes.
+  if (method === 'POST' && path === '/fleet/delete-all') {
+    if (!authenticatedLoopbackDashboardOwner(req, opts) || !sameOriginOperatorMutation(req)) {
+      return sendJson(res, 403, { error: 'SIGNED_OWNER_REQUIRED', message: 'Open the signed Dashboard link in this browser.' });
+    }
+    if ((req.headers['content-type'] ?? '').toString().split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+      return sendJson(res, 415, { error: 'INVALID_CONTENT_TYPE' });
+    }
+    if (container.missionControl.isWriteFreezeActive()) {
+      return sendJson(res, 409, { error: 'FLEET_WRITE_FROZEN' });
+    }
+    const body = await readJsonBody(req);
+    const ids: unknown = body?.ids;
+    if (body?.confirmation !== 'DELETE ALL FLEETS' || !Array.isArray(ids) ||
+        ids.some(id => typeof id !== 'string' || !/^flt_[a-f0-9]{8}$/.test(id)) ||
+        new Set(ids).size !== ids.length) {
+      return sendJson(res, 400, { error: 'FLEET_CONFIRMATION_REQUIRED' });
+    }
+    const current = container.fleet.list().map(instance => instance.id);
+    if (current.length !== ids.length || current.some(id => !ids.includes(id))) {
+      return sendJson(res, 409, { error: 'FLEET_INVENTORY_CHANGED', message: 'Fleet inventory changed. Refresh and confirm again.' });
+    }
+    container.audit.record({
+      type: 'dashboard_action', summary: 'fleet_delete_all_requested',
+      detail: { actorId: principal.id, ids },
+    }, { required: true });
+    const deleted: string[] = [];
+    const failed: Array<{ id: string; error: string }> = [];
+    for (const id of ids as string[]) {
+      if (container.missionControl.isWriteFreezeActive()) {
+        failed.push({ id, error: 'Write freeze active. Fleet retained.' });
+        continue;
+      }
+      const result = await runOperatorTool(registry, container, principal, 'provision_destroy', { id, stopFirst: true });
+      if (result.ok) deleted.push(id);
+      else failed.push({ id, error: container.policy.secret.redact(result.error ?? 'Fleet deletion refused.') });
+    }
+    const remaining = container.fleet.list().map(instance => instance.id);
+    return sendJson(res, 200, { ok: remaining.length === 0 && failed.length === 0, deleted, failed, remaining });
+  }
+
   if (method === "POST" && path === "/fleet") {
     const body = await readJsonBody(req);
     const projectPath =
