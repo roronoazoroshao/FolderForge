@@ -8,8 +8,8 @@ function fixture({
   version = '2.7.3',
   lockVersion = version,
   rootVersion = version,
-  tarRange = '^7.5.22',
-  lockedTar = '7.5.22',
+  tarRange = '^8.0.5',
+  lockedTar = '8.0.5',
 } = {}) {
   return {
     packageJson: {
@@ -38,7 +38,7 @@ describe('release preflight metadata', () => {
     expect(validateReleaseMetadata(packageJson, packageLock)).toMatchObject({
       version: '2.7.3',
       errors: [],
-      safeTarVersion: '7.5.22',
+      safeTarVersion: '8.0.5',
     });
   });
 
@@ -51,12 +51,12 @@ describe('release preflight metadata', () => {
 
   it('rejects dependency ranges and locks that can select vulnerable tar', () => {
     const { packageJson, packageLock } = fixture({
-      tarRange: '^7.5.20',
-      lockedTar: '7.5.20',
+      tarRange: '^7.5.22',
+      lockedTar: '7.5.22',
     });
     expect(validateReleaseMetadata(packageJson, packageLock).errors).toEqual([
-      expect.stringContaining('package.json must require tar >=7.5.22'),
-      expect.stringContaining('package-lock.json must resolve tar >=7.5.22'),
+      expect.stringContaining('package.json must require tar >=8.0.5'),
+      expect.stringContaining('package-lock.json must resolve tar >=8.0.5'),
     ]);
   });
 });

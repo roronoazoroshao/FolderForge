@@ -10,10 +10,10 @@ describe('full dependency audit pins', () => {
     const lock = JSON.parse(readFileSync(resolve('package-lock.json'), 'utf8')) as {
       packages: Record<string, { version?: string; integrity?: string }>;
     };
-    expect(manifest.overrides.minimatch).toBe('11.0.3');
+    expect(manifest.overrides.minimatch).toBe('11.0.10');
     expect(lock.packages['node_modules/minimatch']).toMatchObject({
-      version: '11.0.3',
-      integrity: 'sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==',
+      version: '11.0.10',
+      integrity: 'sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==',
     });
   });
 });

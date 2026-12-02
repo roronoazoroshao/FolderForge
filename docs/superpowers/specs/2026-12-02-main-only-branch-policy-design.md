@@ -1,6 +1,6 @@
 # Main-Only Branch Completion Policy
 
-**Date:** 2026-12-02  
+**Date:** 2026-12-02
 **Status:** Owner-requested policy; implementation is on PR #250 and becomes the main-branch contract after merge.
 
 ## Intent
