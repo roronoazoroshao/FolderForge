@@ -267,7 +267,20 @@ Fleet > Provision and Fleet > Configure now expose two terminal execution profil
 The Fleet instance must have authenticated MCP access (`authMode` cannot be `none`). Revoking a scoped grant through `folderforge operator trusted-host revoke req_<request-id>` prevents **future** elevated starts immediately. On macOS and Linux, the running parent periodically reconciles local revocations and initiates supervised termination of matching running children. The process is **not** reported as stopped until its PID is verified absent; if it survives, Fleet shows `REVOKED_EXECUTION_UNCERTAIN` and operator intervention may be required. This is not instantaneous process termination at CLI approval time. The capability's scope hash is never exposed in a Dashboard URL or printed as a bearer secret. Same-UID malicious processes and physical-presence assurance are **outside** this feature's security guarantee; hosted macOS CI primitive tests do not replace real macOS acceptance or APFS crash-durability qualification. Generated 0600 credentials, audit, hard-denies and OS file permissions remain enforced.
 
 This option does **not** remove the command deny list, OS file permissions,
-workspace authorization for native tools, audit, or rate limits. It also does
+workspace authorization for native tools, or audit. Authenticated calls to
+`shell_exec` and `process_start` in the managed trusted-host `danger` Fleet
+profile are exempt from per-window and daily call quotas; other tools and
+profiles keep their limits. Long-running commands can use `process_start`.
+`policy_ratelimits` reports configured rules and metered usage, not this runtime
+exception. Capsule budgets and output/time bounds still apply.
+
+**Operational risk (medium):** an authenticated autonomous Fleet can issue
+terminal calls rapidly and consume host CPU, process slots, disk or audit
+capacity. Keep Fleet credentials private, monitor the host and use OS resource
+controls or a bounded profile if needed. Per-Fleet resource budgets are a
+follow-up, not part of the requested call-quota exemption.
+
+This option also does
 not configure separately launched third-party MCP/plugin runtimes or the
 OpenAI Tunnel supervisor. Secure those runtimes independently. Avoid exposing a
 trusted-host instance without strong authentication.

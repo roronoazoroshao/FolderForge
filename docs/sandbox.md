@@ -68,7 +68,8 @@ A trusted local operator may explicitly set `requireInDanger: false` with
 `mode: process` for backward compatibility. That opts back into commands running
 with the FolderForge user's host privileges. Destructive-command blocks,
 workspace policy for native tools, authorization, audit, and rate limits still
-apply; the opt-out is not a general hard-deny bypass.
+apply (except terminal call quotas in authenticated managed trusted-host
+`danger` Fleets); the opt-out is not a general hard-deny bypass.
 
 ## Plugin manifest
 

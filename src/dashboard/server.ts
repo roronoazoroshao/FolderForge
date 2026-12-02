@@ -1462,9 +1462,11 @@ async function handle(
     });
   }
 
-  // A destructive bulk action requires an exact, freshly confirmed inventory
-  // and the same signed loopback owner used by the other privileged writes.
-  if (method === 'POST' && path === '/fleet/delete-all') {
+  // Both destructive actions require the signed loopback owner, same origin
+  // and explicit target confirmation. Bulk additionally fences the inventory.
+  const fleetDeleteMatch = /^\/fleet\/(flt_[a-f0-9]{8})\/delete$/.exec(path);
+  if (method === 'POST' && (path === '/fleet/delete-all' || fleetDeleteMatch)) {
+    const singleId = fleetDeleteMatch?.[1];
     if (!authenticatedLoopbackDashboardOwner(req, opts) || !sameOriginOperatorMutation(req)) {
       return sendJson(res, 403, { error: 'SIGNED_OWNER_REQUIRED', message: 'Open the signed Dashboard link in this browser.' });
     }
@@ -1475,18 +1477,19 @@ async function handle(
       return sendJson(res, 409, { error: 'FLEET_WRITE_FROZEN' });
     }
     const body = await readJsonBody(req);
-    const ids: unknown = body?.ids;
-    if (body?.confirmation !== 'DELETE ALL FLEETS' || !Array.isArray(ids) ||
+    const ids: unknown = singleId ? [body?.id] : body?.ids;
+    const confirmation = singleId ? 'DELETE FLEET' : 'DELETE ALL FLEETS';
+    if (body?.confirmation !== confirmation || (singleId && body?.id !== singleId) || !Array.isArray(ids) ||
         ids.some(id => typeof id !== 'string' || !/^flt_[a-f0-9]{8}$/.test(id)) ||
         new Set(ids).size !== ids.length) {
       return sendJson(res, 400, { error: 'FLEET_CONFIRMATION_REQUIRED' });
     }
     const current = container.fleet.list().map(instance => instance.id);
-    if (current.length !== ids.length || current.some(id => !ids.includes(id))) {
+    if (singleId ? !current.includes(singleId) : current.length !== ids.length || current.some(id => !ids.includes(id))) {
       return sendJson(res, 409, { error: 'FLEET_INVENTORY_CHANGED', message: 'Fleet inventory changed. Refresh and confirm again.' });
     }
     container.audit.record({
-      type: 'dashboard_action', summary: 'fleet_delete_all_requested',
+      type: 'dashboard_action', summary: singleId ? 'fleet_delete_requested' : 'fleet_delete_all_requested',
       detail: { actorId: principal.id, ids },
     }, { required: true });
     const deleted: string[] = [];
@@ -1501,7 +1504,7 @@ async function handle(
       else failed.push({ id, error: container.policy.secret.redact(result.error ?? 'Fleet deletion refused.') });
     }
     const remaining = container.fleet.list().map(instance => instance.id);
-    return sendJson(res, 200, { ok: remaining.length === 0 && failed.length === 0, deleted, failed, remaining });
+    return sendJson(res, 200, { ok: failed.length === 0 && (singleId ? !remaining.includes(singleId) : remaining.length === 0), deleted, failed, remaining });
   }
 
   if (method === "POST" && path === "/fleet") {

@@ -45,5 +45,5 @@ jobs:
       - name: Verify untrusted Fleet browser is denied without a local approval CLI
         run: |
           npx vitest run tests/visual/spa-visual.test.ts \
-            -t "rejects one-click host enrollment in Fleet Configure|requires confirmation before deleting all Fleet instances" \
+            -t "rejects one-click host enrollment in Fleet Configure|requires confirmation before deleting (all Fleet instances|one Fleet)" \
             --reporter=verbose

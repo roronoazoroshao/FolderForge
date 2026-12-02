@@ -199,12 +199,20 @@ governed dashboard routes (`POST /fleet/:id/policy`, `POST /fleet/:id/rotate-tok
 `POST /fleet/:id/tunnel`, `POST /fs/browse`, `POST /fs/mkdir`), all
 policy-enforced and audit-logged.
 
-To clean the Fleet inventory, use **Fleet → Delete all Fleets** in the signed
-Dashboard and type `DELETE ALL FLEETS`. The operation confirms the exact list,
+To remove a single instance, use **Delete Fleet** on its card in the signed Dashboard
+and type `DELETE FLEET`. To clean the entire inventory, use **Fleet → Delete all Fleets**
+and type `DELETE ALL FLEETS`. The bulk operation confirms the exact list. Each deletion
 attempts verified normal-service stops, removes managed credentials and revokes
 scoped trusted-host grants. It never deletes project folders or source files.
 Fleets with uncertain process state, tunnel teardown, or stale inventory remain
 visible with their refusal reason; a failed batch is not reported as success.
+
+Authenticated trusted-host `danger` Fleet terminal calls (`shell_exec` and
+`process_start`) have no per-window or daily call quota. Other tools and other
+runtime profiles retain their configured rate limits. Hard command denies,
+policy, authentication, audit and OS permissions remain in force. For longer
+commands use `process_start` or an explicit `shell_exec.timeoutMs`; output and
+process safety bounds still apply. Restart existing Fleet children after upgrading.
 
 **Reconnect recovery (lease fencing + orphan reaping):** every fleet/tunnel
 start mints a fresh lease id, plane shutdown (SIGTERM/SIGINT or `control stop`)
