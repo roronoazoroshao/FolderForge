@@ -41,6 +41,7 @@ import type { TrustedHostConsentService } from '../operator/trusted-host-consent
 import type { FleetProfileTuple } from '../operator/trusted-host-scope.js';
 import { fileURLToPath } from 'node:url';
 import { processCommandLine, terminatePidTree } from '../core/process-tree.js';
+import { logger } from '../core/logger.js';
 
 const RESTART_STOP_UNVERIFIED = 'FLEET_PROFILE_STOP_UNVERIFIED_AFTER_RESTART';
 
@@ -1196,20 +1197,38 @@ export class FleetManager {
    * Best-effort per record so one bad stop never blocks the rest.
    */
   shutdownAll(): void {
-    for (const record of this.instances) {
-      this.reapRecordedOrphans(record);
-      try {
-        this.stop(record.id);
-      } catch {
-        // Converge: remaining instances still get their stop.
+    // A Fleet runtime can use the control root itself. Its separate manager
+    // must not write a stale inventory over the parent's STOPPING fence when
+    // the parent signals it. An empty manager never has state to flush.
+    if (this.instances.length === 0) return;
+    try {
+      this.withDeletionInventoryLock(() => {
+        for (const record of this.instances) {
+          this.reapRecordedOrphans(record);
+          try {
+            this.stop(record.id);
+          } catch {
+            // Converge: remaining instances still get their stop.
+          }
+          try {
+            this.stopOpenAiTunnel(record.id);
+          } catch {
+            // Converge: remaining instances still get their stop.
+          }
+        }
+        this.persist();
+      });
+    } catch (error) {
+      // The runtime's ProcessManager shutdown backstop still stops its own
+      // sessions. Never signal or persist a stale Fleet inventory.
+      const reason = error instanceof Error ? error.message : '';
+      if (reason === 'FLEET_INVENTORY_STALE_WRITER' || reason === 'FLEET_PROFILE_BUSY') {
+        logger.warn({ reason: reason === 'FLEET_PROFILE_BUSY' ? reason : 'FLEET_INVENTORY_STALE_WRITER' },
+          'Fleet inventory shutdown skipped; another writer owns the current state');
+        return;
       }
-      try {
-        this.stopOpenAiTunnel(record.id);
-      } catch {
-        // Converge: remaining instances still get their stop.
-      }
+      throw error;
     }
-    this.persist();
   }
 
   openAiTunnelLogs(id: string): string {
@@ -1240,7 +1259,13 @@ export class FleetManager {
 
   /** Refuse deletion if another manager has changed any persisted record. */
   assertDeletionInventoryCurrent(): void {
-    const saved = JSON.parse(readFileSync(this.statePath, 'utf8')) as PersistedFleetState;
+    let raw: string;
+    try { raw = readFileSync(this.statePath, 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('FLEET_INVENTORY_STALE_WRITER');
+      throw error;
+    }
+    const saved = JSON.parse(raw) as PersistedFleetState;
     if (saved.schemaVersion !== 1 || !Array.isArray(saved.instances) ||
         JSON.stringify(saved.instances) !== this.persistedInventorySnapshot) {
       throw new Error('FLEET_INVENTORY_STALE_WRITER');

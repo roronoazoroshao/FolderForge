@@ -313,6 +313,35 @@ describe('FleetManager', () => {
     expect(() => restarted.destroy(instance.id)).toThrow(/termination/);
   });
 
+  it('does not let an empty stale manager erase a newer Fleet on shutdown', () => {
+    const { root, project } = fixture();
+    const stale = new FleetManager(root);
+    const owner = new FleetManager(root);
+    const { instance } = owner.create({ projectPath: project });
+    stale.shutdownAll();
+    expect(new FleetManager(root).list().map(record => record.id)).toEqual([instance.id]);
+  });
+
+  it('does not let a same-root child shutdown overwrite the parent deletion fence', async () => {
+    const { root } = fixture();
+    let alive = true;
+    const parent = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => alive,
+      stopSession: () => {
+        alive = false;
+        child.shutdownAll();
+      },
+    });
+    const { instance } = parent.create({ projectPath: root });
+    parent.start(instance.id);
+    // Child runtime on the exact same project has its own cached FleetManager.
+    // Parent STOPPING is written after that child booted and before signaling it.
+    const child = new FleetManager(root, { isAlive: () => alive, cmdlineOf: () => undefined });
+    await parent.stopForTrustedHostTransition(instance.id, { verifyInventory: true });
+    expect(parent.destroy(instance.id)).toEqual({ destroyed: instance.id });
+    expect(new FleetManager(root).list()).toEqual([]);
+  });
+
   it('retains concurrent persisted Fleet additions during a verified bulk stop', async () => {
     const { root, project } = fixture();
     let alive = true;

@@ -207,7 +207,9 @@ scoped trusted-host grants. It never deletes project folders or source files.
 Fleets with uncertain process state, tunnel teardown, or stale inventory remain
 visible with their refusal reason; a failed batch is not reported as success.
 After a control-plane restart, deletion compares the inventory actually read
-from disk, not the reconciled in-memory PID/session fields. If
+from disk, not the reconciled in-memory PID/session fields. A stale child
+such as a Fleet rooted in the Dashboard home cannot overwrite the parent
+stop fence during shutdown. If
 `FLEET_INVENTORY_STALE_WRITER` occurs, another writer changed the observed
 inventory: stop any duplicate control plane, restart the Dashboard for its
 original project root, refresh and retry. Never remove `fleet.json` manually
