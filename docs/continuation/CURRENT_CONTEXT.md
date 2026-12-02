@@ -1,28 +1,23 @@
 # FolderForge — Rolling Session Context
 
-**CONTEXT_ID:** `FF-RECURSIVE-01/STATE`  
-**CHECKED:** 2026-12-02 Asia/Ho_Chi_Minh  
-**GOAL:** SEC-CROSS-SPAWN-001A/B; clear CI blocker for repository-wide main-only closeout  
-**STATUS:** BLOCKED pending final-head CI and genuine independent security approval; operational C0 HOLD
+**CONTEXT_ID:** `FF-RECURSIVE-01/STATE`
+**CHECKED:** 2026-12-02 Asia/Ho_Chi_Minh
+**GOAL:** Main-only closeout; secure default Dashboard owner access and confirmed Fleet bulk deletion
+**STATUS:** PARTIAL — security merged; other PR integrations pending fresh CI
 **MASTER:** [MASTER_PROMPT.md](MASTER_PROMPT.md)
 
 ## Observed checkpoint
 
-- Actual `main` is `8cfbf2ae65be3f5ededdbb6162c6ce8a1664a34e`: [#249](https://github.com/roronoazoroshao/FolderForge/pull/249) owner-merged Full/Danger plus explicit signed Dashboard owner quickstart at 04:08:12Z. Final CI failed; no GitHub reviews. Direct process uses service UID, not OS isolation; Windows owner broker fails closed. No security-gate waiver or UA/C0 advancement.
-- CLEAN-001–005 integrated. #118/#202 OPEN; #218 closed unmerged, preserve recovery/evidence. C0 HOLD: writer fencing, independent review, production restart/crash, off-host recovery and capacity. No live host/IPC mutation, ARB/EBRA expansion or exception transfer.
-- [#247](https://github.com/roronoazoroshao/FolderForge/pull/247) previous head `d45a37d0a467f26e82cb9d3132b3f31c00495f83`: RED `ba748a9cf58444d76f1896e4d2b479186b7e1610` 5 failed/9 passed, GREEN 14/14; exact-head [historical CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46602971424) 7/7. Fixture pins cross-spawn 7.1.0, glob 14.0.7, minimatch 11.0.5; isolated lock-only audit 0, Playwright pin retained. Root cross-spawn 7.1.0 override/lock separately verified, then included in owner-authorized seven-path PR. Frontend advisories remain separate.
-- Reconciled #247 against main at head `98c6fb1b0c4b213ce9dce173d507c83945350a91`; [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46813930840) reproduced new fixture minimatch advisories. Owner approved expanding the same PR: root and fixture minimatch 11.0.10, tar 8.0.5, release preflight and provenance API migration. Baseline lock-only audit root 2 high/fixture 1 high; isolated candidate root and fixture 0. RED 8/20 failed, then 3 release provenance tests exposed tar 8 entry API; fixed with awaited entry.bytes(). Targeted GREEN 55/55, additional malicious archive tests 4/4; Node 24 Linux real third-party MCP probes 5/5, typecheck/lint/docs/architecture passed. Fresh final-head CI and genuine independent GitHub security approval still required; in-session reviewer is not external approval. No audit suppression.
+- [#247](https://github.com/roronoazoroshao/FolderForge/pull/247) exact head `b4f8e8fdae3d56cf12039c8962f03a15e656509c` merged into main `36dad1b032ea104c670a67843eb3f9580e850847`. [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46819955090) 7/7; root production/full and fixture audits zero; 5/5 real fixture probes on each of Ubuntu, macOS and Windows. In-session independent security re-review found no source-integration blocker; no non-author GitHub approval submitted. Owner expressly authorized merge under new CORE RULES; GitHub has no classic protection or ruleset requiring approval. Remote #247 branch automatically deleted and ancestry verified.
+- Owner supplied replacement [CORE RULES](../../AGENTS.md), persisted through [#250](https://github.com/roronoazoroshao/FolderForge/pull/250). Main-only completion remains mandatory; this branch incorporates actual main so old dependency CI failures are not carried forward.
+- [#252](https://github.com/roronoazoroshao/FolderForge/pull/252) previous exact head `bb0f3fc03880cabb6838cb77ee25368321d09b80`: local focused 56/56, build/lint/docs/architecture PASS; [Chromium owner](https://github.com/roronoazoroshao/FolderForge/actions/runs/46825488098) and [SSH handoff](https://github.com/roronoazoroshao/FolderForge/actions/runs/46825488053) green. [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46825488089) 4/7; Node22 mac/windows fixture audit, Ubuntu coverage rerun transient process-group termination assertion. Must reconcile against #247 and retest instead of suppressing checks.
+- Remote inventory observed: main, docs/main-only-branch-policy, fix/dashboard-owner-default. Four retired refs #245/#246/#248/#251 retain exact historical PR heads. No live host mutation.
 
-## Main-only cleanup
+## Deferred risk register
 
-- Owner-approved remote retirement: [#245](https://github.com/roronoazoroshao/FolderForge/pull/245) `d7128fdf44307329661570c93218cd30ef7fa048`, [#246](https://github.com/roronoazoroshao/FolderForge/pull/246) `29797afb5994d85b3922d6c5df1ac50600728ee9`, [#248](https://github.com/roronoazoroshao/FolderForge/pull/248) `d3114ca8632ad134d3408349dd4ecd6371a7cca8`, diagnostic [#251](https://github.com/roronoazoroshao/FolderForge/pull/251) `869395ead6ccc0606f114ef5d0e7ce8c3d350f6a`. Closed unmerged; branch refs deleted; exact PR head refs verified after deletion. Diagnostic workflow never merge.
-- Remote inventory now exactly three branches: `main`, `fix/sec-cross-spawn-fixture` (#247), `docs/main-only-branch-policy` ([#250](https://github.com/roronoazoroshao/FolderForge/pull/250)). Local validation used a disposable clone; production worktrees untouched. GitHub auto-deletes merged head branches.
-- #250 prior head `dfcf4a7a5829300fa5f7ce92fa15af12fe7f74dd`; [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46811403218) 4/7 (Node22 fixture audit failures on three OS), docs and Chromium passed. No non-author GitHub approval. Policy remains unmerged.
+- **High, operational C0:** #118 noncooperating writer fencing, crash/restart and off-host recovery; #202 historical review provenance; #218 archived evidence. Source integration is not deployment certification. Mitigation: scoped source fixtures and fail-closed controls; follow up independently before production attestation.
+- **Medium, bulk deletion:** historical Cloudflare/OpenAI exposure without teardown proof is retained, not silently deleted. Process leader/port checks are not whole-tree proof; crash between record removal and credential unlink can leave orphan managed credentials. Mitigate through audited refusal, reconciliation/cleanup follow-up; no project source deletion. #252 fresh review and CI required.
 
-## Next actions
+## Next
 
-1. Refetch exact #247 head, final CI, review and merge status. Only merge with required approval/checks; verify main SHA and remote branch deletion.
-2. Reconcile #250 against actual updated main, refresh exact-head CI/review; merge and verify main-only branch inventory. Do not start new branches.
-3. Preserve #118/#202/#218 gates; no milestone advance or production mutation. No automatic reuse of archived PR work without a new bounded reviewed task.
-
-**Precedence:** [AGENTS.md](../../AGENTS.md), [Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md), [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [Task Ledger](../../tasks/universal-agent-todo.md), [UA-002 Handoff](../handoffs/NEXT_SESSION.md).
+Finish fresh CI for #250 and #252, review, merge and verify actual main-only inventory and task worktree cleanup. Do not call DONE for pending CI or unmerged refs.
