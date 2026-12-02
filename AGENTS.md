@@ -16,6 +16,26 @@ Read the current real branch/CI/worktree state. Choose **one** unblocked `UA-###
 
 **Main-only goal** = `main` is canonical. It does NOT permit skipping CI/required reviewers, forced merging, deleting unique commits/active PRs or recovery worktrees, or changing live privileged processes. Keep WIP until safe to merge; only delete a feature branch after verifying its changes are in main and it is not needed for recovery.
 
+## Mandatory single-branch completion invariant
+
+**At the end of every task/goal reported `DONE`, the repository must have exactly one branch: `main`.** This is stricter than merely treating `main` as canonical.
+
+- A short-lived task branch is allowed while that task is actively being implemented/reviewed. Merge through the normal PR workflow; immediately after merge, verify the merge commit on `main`, delete the remote task branch, delete its local branch, and prune stale tracking refs.
+- Before starting a new task, inspect the GitHub branch list and local refs. If previous non-main branches remain, resolve that branch debt first; do not accumulate branches across completed goals.
+- At task closeout, **all** non-main branches count: feature, fix, hotfix, diagnostic, Dependabot/bot, stale and abandoned branches. There must be no open PR that still depends on a non-main head branch.
+- Never bypass CI, required independent review, security/recovery gates, protected-branch rules or owner authorization to achieve a clean branch list.
+- Never force-delete or discard a branch containing unique unmerged work, active PR work, recovery evidence or a required worktree. First merge it, or obtain the proper owner disposition and preserve unique commits/diffs in durable main/tag/PR/issue evidence. Closing a PR alone is not permission to discard its work.
+- If any non-main branch cannot safely be merged or retired, preserve it and report the task/goal as **`BLOCKED`**, not `DONE`. Do not create the next task branch until the blocker is resolved.
+- A task is **`DONE` only if** required gates passed, its work is merged into `main`, all other non-main branches have been safely resolved and deleted, and the final branch inventory has been verified.
+
+**Required verification before every `DONE`:**
+1. GitHub repository branch API/UI lists exactly `main`.
+2. `git ls-remote --heads origin` lists exactly `refs/heads/main`.
+3. After `git fetch --prune`, local `git branch --format='%(refname:short)'` lists exactly `main`; `git branch -r` lists only `origin/main` (ignore the symbolic `origin/HEAD` alias).
+4. Record the exact `main` SHA and branch-inventory evidence in `docs/continuation/CURRENT_CONTEXT.md`.
+
+Do not mark a goal complete based only on its own PR merge while another non-main branch remains.
+
 ## Platform, security and tooling
 
 Maintain compatibility with existing Node/TypeScript/MCP/CLI/React stack. Use installed Superpowers (`using-superpowers`, writing-plans, worktrees, executing-plans, TDD, code review, verification), `agent-skills` (context, security, browser, docs, Git/CI) and Karpathy (surgical code/no extra abstractions). Discover actual connected tools/skills each turn; use GitHub, FolderForge, browser/Playwright, Figma, Adobe, Postman, Cloudflare, Notion or other connectors **only when relevant and available**. Do not fabricate an external provider/independent reviewer run or claim connected ChatGPT plugins are already runtime adapters.
