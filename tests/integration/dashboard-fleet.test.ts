@@ -119,6 +119,41 @@ describe('dashboard fleet endpoints', () => {
     expect(missing.status).toBe(409);
   });
 
+  it('deletes only the individually confirmed Fleet and preserves its project', async () => {
+    const token = 'dashboard-single-delete-test-token';
+    const harness = await startHarness(false, token);
+    harnesses.push(harness);
+    const project = join(harness.root, 'single-project');
+    mkdirSync(project);
+    const marker = join(project, 'keep.txt');
+    writeFileSync(marker, 'keep project source');
+    const first = harness.container.fleet.create({ projectPath: project }).instance;
+    const second = harness.container.fleet.create({ projectPath: harness.root }).instance;
+    const request = (body: unknown, origin = harness.baseUrl, authorization = `Bearer ${token}`) =>
+      fetch(`${harness.baseUrl}/fleet/${first.id}/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization, origin },
+        body: JSON.stringify(body),
+      });
+    const confirmed = { id: first.id, confirmation: 'DELETE FLEET' };
+    expect((await request({ ...confirmed, confirmation: 'delete' })).status).toBe(400);
+    expect((await request({ ...confirmed, id: second.id })).status).toBe(400);
+    expect((await request(confirmed, 'https://untrusted.example')).status).toBe(403);
+    expect((await request(confirmed, harness.baseUrl, 'Bearer invalid')).status).toBe(401);
+    harness.container.missionControl.setWriteFreeze(true, 'test-owner');
+    expect((await request(confirmed)).status).toBe(409);
+    harness.container.missionControl.setWriteFreeze(false, 'test-owner');
+    expect(harness.container.fleet.list()).toHaveLength(2);
+    const response = await request(confirmed);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, deleted: [first.id], failed: [], remaining: [second.id] });
+    expect(harness.container.fleet.list().map(item => item.id)).toEqual([second.id]);
+    expect(readFileSync(marker, 'utf8')).toBe('keep project source');
+    expect(existsSync(join(harness.root, '.folderforge', 'fleet', `${first.id}.yaml`))).toBe(false);
+    expect(existsSync(join(harness.root, '.folderforge', 'fleet', `${second.id}.yaml`))).toBe(true);
+    expect((await request(confirmed)).status).toBe(409);
+  });
+
   it('bulk deletes only a confirmed signed-owner inventory and preserves project files', async () => {
     const token = 'dashboard-bulk-delete-test-token';
     const harness = await startHarness(false, token);
@@ -212,7 +247,7 @@ describe('dashboard fleet endpoints', () => {
     });
   });
 
-  it('denies bulk deletion in a tokenless dashboard even with explicit confirmation', async () => {
+  it('denies single and bulk deletion in a tokenless dashboard even with explicit confirmation', async () => {
     const harness = await startHarness();
     harnesses.push(harness);
     const { instance } = harness.container.fleet.create({ projectPath: harness.root });
@@ -220,6 +255,10 @@ describe('dashboard fleet endpoints', () => {
       ids: [instance.id], confirmation: 'DELETE ALL FLEETS',
     });
     expect(response.status).toBe(403);
+    const single = await postJson(`${harness.baseUrl}/fleet/${instance.id}/delete`, {
+      id: instance.id, confirmation: 'DELETE FLEET',
+    });
+    expect(single.status).toBe(403);
     expect(harness.container.fleet.get(instance.id).id).toBe(instance.id);
   });
 

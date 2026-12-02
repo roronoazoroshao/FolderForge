@@ -20,7 +20,8 @@ hard-deny/containment checks pass, it bypasses `policy.requireApproval`, HIGH an
 CRITICAL approval gates, policy-as-code `approval`, and session approvals.
 Policy-as-code `deny`, blocked commands, path/workspace boundaries, denied globs,
 Capsule containment, admin-only authorization, OAuth/scope checks, audit, and
-rate limits remain enforced. The legacy `allowCriticalInDanger` setting is read
+rate limits remain enforced, except the scoped terminal call-quota exemption
+for authenticated managed trusted-host `danger` Fleets. The legacy `allowCriticalInDanger` setting is read
 for compatibility but has no effect; `--dangerously-allow-critical` is a
 deprecated no-op.
 

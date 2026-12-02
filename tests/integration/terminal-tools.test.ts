@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { defaultConfig } from '../../src/runtime/config.js';
+import { defaultConfig, loadConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { buildRegistry } from '../../src/tools/index.js';
 import { spawnSync } from 'node:child_process';
@@ -16,6 +16,72 @@ describe('terminal tool diagnostics', () => {
   });
 
   afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it.each(['token', 'oauth'] as const)('exempts authenticated %s trusted-host danger Fleet shell calls from call quotas, not other tools or hard denies', async (authMode) => {
+    const parentConfig = defaultConfig(root);
+    parentConfig.terminal.sandbox = { mode: 'process', requireInDanger: false };
+    const parent = new Container(parentConfig);
+    const { instance } = parent.fleet.create({
+      projectPath: root, policyMode: 'danger', terminalExecution: 'trusted-host', authMode,
+      ...(authMode === 'oauth' ? { oauth: {
+        resource: 'https://mcp.example.com',
+        issuer: 'https://tenant.example.com',
+        scopes: ['folderforge:read', 'folderforge:write'],
+        readScope: 'folderforge:read',
+        writeScope: 'folderforge:write',
+        clientRegistration: 'dcr' as const,
+      } } : {}),
+    });
+    const config = loadConfig({ projectRoot: root, configPath: join(root, '.folderforge', 'fleet', `${instance.id}.yaml`) });
+    config.rateLimit.overrides.shell_exec = { maxCalls: 1, windowMs: 60_000, dailyQuota: 1 };
+    config.rateLimit.overrides.process_start = { maxCalls: 1, windowMs: 60_000, dailyQuota: 1 };
+    config.rateLimit.overrides.workspace_status = { maxCalls: 1, windowMs: 60_000 };
+    const child = new Container(config);
+    const registry = buildRegistry(child);
+    const principal = {
+      id: 'agent:fleet-test', role: 'agent' as const, authMode,
+      ...(authMode === 'oauth' ? {
+        scopes: ['folderforge:read', 'folderforge:write'],
+        readScope: 'folderforge:read', writeScope: 'folderforge:write',
+      } : {}),
+    };
+    for (let i = 0; i < 3; i++) {
+      const result = await registry.call('shell_exec', { command: 'echo fleet-quota-ok' }, { principal });
+      expect(result.ok, result.error).toBe(true);
+    }
+    try {
+      for (let i = 0; i < 3; i++) {
+        const result = await registry.call('process_start', { command: 'echo fleet-process-ok' }, { principal });
+        expect(result.ok, result.error).toBe(true);
+      }
+    } finally {
+      for (const session of child.processes.list()) {
+        if (session.status === 'running') child.processes.kill(session.sessionId);
+      }
+    }
+    expect((await registry.call('workspace_status', {}, { principal })).ok).toBe(true);
+    expect((await registry.call('workspace_status', {}, { principal })).error).toMatch(/Rate limit/i);
+    const denied = await registry.call('shell_exec', { command: 'git push --force origin main' }, { principal });
+    expect(denied.error).toMatch(/Blocked destructive command/i);
+    const anon = { id: 'agent:anonymous', role: 'agent' as const, authMode: 'none' as const };
+    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal: anon })).ok).toBe(true);
+    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal: anon })).error).toMatch(/Rate limit/i);
+  });
+
+  it('keeps shell quotas on a standalone trusted-host danger runtime', async () => {
+    const config = defaultConfig(root);
+    config.policy.defaultMode = 'danger';
+    config.terminal.sandbox = { mode: 'process', requireInDanger: false };
+    config.server.transport = 'http';
+    config.server.http.auth = { mode: 'token' };
+    config.server.http.token = 'standalone-runtime-test-token';
+    config.server.http.requireAuth = true;
+    config.rateLimit.overrides.shell_exec = { maxCalls: 1, windowMs: 60_000, dailyQuota: 1 };
+    const registry = buildRegistry(new Container(config));
+    const principal = { id: 'agent:standalone', role: 'agent' as const, authMode: 'token' as const };
+    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal })).ok).toBe(true);
+    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal })).error).toMatch(/Rate limit/i);
+  });
 
   it('preserves a useful primary error and structured output on non-zero exit', async () => {
     const config = defaultConfig(root);

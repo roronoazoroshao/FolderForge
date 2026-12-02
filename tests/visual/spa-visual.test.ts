@@ -546,6 +546,39 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   });
 
+  it('requires confirmation before deleting one Fleet from the signed Dashboard', { timeout: 30_000 }, async () => {
+    const local = await startHarness(false, { token: 'single-deletion-visual-token', requireAuth: true });
+    const project = join(local.root, 'single-delete-project');
+    mkdirSync(project);
+    const marker = join(project, 'keep.txt');
+    writeFileSync(marker, 'keep');
+    const first = local.container.fleet.create({ projectPath: project }).instance;
+    const second = local.container.fleet.create({ projectPath: local.root }).instance;
+    const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${local.baseUrl}/app/fleet?token=single-deletion-visual-token`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: `Delete Fleet ${first.id}`, exact: true }).click();
+      const modal = page.getByRole('dialog', { name: 'Delete Fleet' });
+      await modal.getByText(first.id, { exact: false }).waitFor();
+      expect(await modal.getByRole('button', { name: 'Confirm delete Fleet' }).isDisabled()).toBe(true);
+      expect(local.container.fleet.list()).toHaveLength(2);
+      await modal.getByRole('textbox', { name: 'Fleet deletion confirmation' }).fill('DELETE FLEET');
+      const response = page.waitForResponse(r => new URL(r.url()).pathname === `/fleet/${first.id}/delete`);
+      await modal.getByRole('button', { name: 'Confirm delete Fleet' }).click();
+      expect((await response).status()).toBe(200);
+      await page.getByRole('button', { name: `Delete Fleet ${first.id}`, exact: true }).waitFor({ state: 'detached' });
+      await page.getByRole('button', { name: `Delete Fleet ${second.id}`, exact: true }).waitFor();
+      expect(local.container.fleet.list().map(item => item.id)).toEqual([second.id]);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      await context.close();
+      local.server.closeAllConnections();
+      await new Promise<void>(resolve => local.server.close(() => resolve()));
+      rmSync(local.root, { recursive: true, force: true });
+    }
+  });
+
   it('requires confirmation before deleting all Fleet instances from the signed Dashboard', { timeout: 30_000 }, async () => {
     const local = await startHarness(false, { token: 'bulk-deletion-visual-token', requireAuth: true });
     const project = join(local.root, 'bulk-delete-project');
