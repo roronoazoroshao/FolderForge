@@ -27,13 +27,10 @@ export async function readPackedPackageJson(tarballPath) {
   await tar.t({
     file: tarballPath,
     strict: true,
-    onentry(entry) {
-      if (entry.path !== 'package/package.json') {
-        entry.resume();
-        return;
-      }
+    async onEntry(entry) {
+      if (entry.path !== 'package/package.json') return;
       found = true;
-      entry.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      chunks.push(Buffer.from(await entry.bytes()));
     },
   });
   if (!found) throw new Error('Tarball is missing package/package.json');
