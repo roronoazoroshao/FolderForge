@@ -1,7 +1,7 @@
 # Main-Only Branch Completion Policy
 
 **Date:** 2026-12-02  
-**Status:** Adopted by the repository owner request; operationalized in `AGENTS.md` and `docs/continuation/MASTER_PROMPT.md`.
+**Status:** Owner-requested policy; implementation is on PR #250 and becomes the main-branch contract after merge.
 
 ## Intent
 
