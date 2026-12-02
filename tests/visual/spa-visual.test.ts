@@ -721,15 +721,11 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     const page = await context.newPage();
     const project = join(local.root, 'default-full-access-project');
     mkdirSync(project);
-    vi.spyOn(local.container.processes, 'start').mockImplementation((command, cwd) => ({
-      sessionId: 'proc_default_owner',
-      pid: undefined,
-      command,
-      cwd,
-      status: 'running',
-      exitCode: null,
-      startedAt: Date.now(),
-    }));
+    // The visual job builds the SPA but intentionally does not build dist/main.js.
+    // Stub only the process-start boundary; the owner grant and Fleet profile stay real.
+    vi.spyOn(local.container.fleet, 'start').mockImplementation(id =>
+      local.container.fleet.get(id),
+    );
     try {
       await page.goto(`${local.baseUrl}/app/?token=${encodeURIComponent(token)}`, { waitUntil: 'networkidle' });
       await page.getByRole('link', { name: 'Fleet', exact: true }).click();
@@ -769,8 +765,7 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
         policyMode: 'danger',
         terminalExecution: 'trusted-host',
         authMode: 'token',
-        state: 'running',
-        sessionId: 'proc_default_owner',
+        state: 'stopped',
       });
       expect(local.container.trustedHostConsentService()?.status(instance!.id).status).toBe('approved');
     } finally {
