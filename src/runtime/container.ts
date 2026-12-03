@@ -225,7 +225,11 @@ export class Container {
     return this.hostConsentService;
   }
 
+  pinProjectRoot(root: string): () => void {
+    return this.workspace.pinCurrentRoot(root);
+  }
+
   projectRoot(): string {
-    return this.workspace.projectRoot() ?? this.config.workspace.defaultProject;
+    return this.workspace.executionRoot() ?? this.config.workspace.defaultProject;
   }
 }

@@ -811,6 +811,7 @@ async function main(): Promise<void> {
       );
     }
     await startHttpTransport(makeServer, {
+      workspaceBinding: { root: config.workspace.defaultProject, currentRoot: () => container.projectRoot() },
       protocolMode: config.server.mcpProtocol?.mode ?? 'legacy',
       modernServerFactory: principal => createModernMcpServer(registry, {
         name: config.server.name,

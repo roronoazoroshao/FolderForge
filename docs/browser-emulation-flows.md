@@ -46,7 +46,9 @@ per-step evidence; image blocks are represented by MIME type and byte count
 rather than duplicating base64.
 
 By default the flow stops at the first failed step. `continueOnError` is explicit
-per step. Cancellation stops the flow and preserves completed evidence.
+per step: it collects subsequent diagnostics but does not turn a failed step
+into overall success. Visual comparisons still return comparison metrics;
+a successful comparison operation is not a zero-difference assertion. Cancellation stops the flow and preserves completed evidence.
 
 Example:
 

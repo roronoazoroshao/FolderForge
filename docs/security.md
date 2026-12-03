@@ -369,6 +369,32 @@ On revocation, future elevated starts are denied immediately. A live child
 cannot be called stopped until PID termination has been positively verified;
 ambiguous revocation is shown as `REVOKED_EXECUTION_UNCERTAIN`.
 
+**Running authority and workspace selection (UA-002/003):** A token/OAuth
+HTTP listener is pinned to its configured canonical project. Switching the
+active workspace does not retarget existing credentials or fresh connections
+to that listener. Restore the bound workspace or use an independently
+owner-authorized listener/configuration. The runtime fences changes to the
+current workspace while a project-bound tool handler or resource read is in
+flight (including async work). Concurrent same-root calls remain unlimited;
+selecting a different workspace is an owner/local operation after the active
+calls finish, not a way for a scoped remote caller to widen its grant. The
+runtime uses the canonical execution path while pinned, retaining the lexical
+path for display. This is in-process selection fencing, not an OS root fd,
+whole-request grant/lease proof, or containment of subprocess descendants.
+
+A running or termination-unverified Trusted Host Fleet (local or tunnel)
+must be stopped and observed quiescent before changing its desired tool,
+policy, terminal or authentication authority or rotating static credentials.
+`FLEET_CHILD_TERMINATION_UNVERIFIED` means stop/verify first; do not keep
+retrying starts or edit persisted state to clear the fence. The normal stop
+path records STOPPING before signaling, preserves uncertain identities and
+restores its cached stop fence if durable settlement fails. Observed recorded
+supervisor absence alone does not prove process-tree or exposure teardown.
+Credential rotation in the stopped state does not attest an applied running
+configuration: reconnect under a newly started, reauthorized executor and
+verify the actual runtime. The legacy direct sandbox profile behavior is not
+an OS-isolation claim.
+
 **Directory-bound scope migration (UA-002):** New scoped grants bind the
 canonical path and directory filesystem fingerprint (device, inode, birth time).
 Recreating another directory at the old pathname cannot inherit a grant.

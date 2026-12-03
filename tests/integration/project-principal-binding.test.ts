@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { agentPrincipalFromCredential, withExecutionContext } from '../../src/core/principal.js';
@@ -7,6 +7,7 @@ import type { ToolPrincipal } from '../../src/core/types.js';
 import { Container } from '../../src/runtime/container.js';
 import { defaultConfig } from '../../src/runtime/config.js';
 import { buildRegistry } from '../../src/tools/index.js';
+import { defineTool } from '../../src/tools/registry.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -15,7 +16,7 @@ afterEach(() => {
 
 const owner: ToolPrincipal = { id: 'credential:owner', role: 'admin', authMode: 'token' };
 
-function setup() {
+function setup(useAlias = false) {
   const parent = mkdtempSync(join(tmpdir(), 'ff-project-binding-'));
   roots.push(parent);
   const a = join(parent, 'a');
@@ -24,12 +25,14 @@ function setup() {
   mkdirSync(b);
   writeFileSync(join(a, 'README.md'), 'Project A');
   writeFileSync(join(b, 'README.md'), 'Project B');
-  const config = defaultConfig(a);
+  const alias = join(parent, 'alias');
+  if (useAlias) symlinkSync(a, alias, 'dir');
+  const config = defaultConfig(useAlias ? alias : a);
   config.workspace.allowedDirectories = [parent];
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const registry = buildRegistry(container);
-  return { parent, a, b, container, registry };
+  return { parent, a, b, alias, container, registry };
 }
 
 function remote(mode: 'token' | 'oauth', root: string): ToolPrincipal {
@@ -84,6 +87,89 @@ describe('authenticated project-bound agent dispatch', () => {
     } finally {
       policy.mockRestore();
     }
+  });
+
+  it.each(['token', 'oauth'] as const)('pins the current workspace through concurrent asynchronous %s handlers', async mode => {
+    const { a, b, container, registry } = setup();
+    container.workspace.activate(b);
+    container.workspace.setCurrent(a);
+    const principal = remote(mode, a);
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+    let entered = 0;
+    registry.register(defineTool({
+      name: 'test_async_root', group: 'file', description: 'Fixture async observation',
+      mutates: false, risk: 'LOW', inputSchema: { type: 'object' },
+      handler: async (args, ctx) => {
+        entered++;
+        await (args.first ? firstGate : secondGate);
+        if (!args.first) throw new Error('fixture failure');
+        return { ok: true, data: { root: ctx.container.projectRoot() } };
+      },
+    }));
+    const first = registry.callAgent('test_async_root', { first: true }, { principal });
+    const second = registry.callAgent('test_async_root', { first: false }, { principal });
+    try {
+      expect(entered).toBe(2);
+      expect(await registry.call('workspace_switch', { path: b }, { principal: owner }))
+        .toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_CONTEXT_BUSY') });
+      expect(await registry.call('workspace_deactivate', { path: a }, { principal: owner }))
+        .toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_CONTEXT_BUSY') });
+      expect(await registry.call('workspace_activate', { path: b }, { principal: owner }))
+        .toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_CONTEXT_BUSY') });
+      releaseFirst();
+      expect(await first).toMatchObject({ ok: true, data: { root: realpathSync.native(a) } });
+      expect(await registry.call('workspace_switch', { path: b }, { principal: owner })).toMatchObject({ ok: false });
+      releaseSecond();
+      expect(await second).toMatchObject({ ok: false, error: 'fixture failure' });
+      expect(await registry.call('workspace_switch', { path: b }, { principal: owner })).toMatchObject({ ok: true });
+      expect(container.projectRoot()).toBe(b);
+    } finally {
+      releaseFirst();
+      releaseSecond();
+      await Promise.all([first, second]);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the execution root canonical while an activated display alias is retargeted', async () => {
+    const { a, b, alias, container, registry } = setup(true);
+    const principal = remote('token', a);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    registry.register(defineTool({
+      name: 'test_alias_root', group: 'file', description: 'Fixture async root observation',
+      mutates: false, risk: 'LOW', inputSchema: { type: 'object' },
+      handler: async (_args, ctx) => {
+        await gate;
+        return { ok: true, data: { selected: ctx.container.projectRoot(), bound: ctx.projectRoot } };
+      },
+    }));
+    const pending = registry.callAgent('test_alias_root', {}, { principal });
+    try {
+      unlinkSync(alias);
+      symlinkSync(b, alias, 'dir');
+      resume();
+      expect(await pending).toMatchObject({ ok: true, data: { selected: realpathSync.native(a), bound: realpathSync.native(a) } });
+      expect(container.workspace.projectRoot()).toBe(alias); // display contract preserved
+      expect(await registry.callAgent('file_read', { path: 'README.md' }, { principal }))
+        .toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_PRINCIPAL_SCOPE_MISMATCH') });
+    } finally { resume(); await pending; }
+  });
+
+  it('prevents a scoped agent from retargeting its own active workspace, while permitting owner selection afterward', async () => {
+    const { a, b, container, registry } = setup();
+    container.workspace.activate(b);
+    container.workspace.setCurrent(a);
+    const principal = remote('token', a);
+    expect(await registry.callAgent('workspace_activate', { path: a }, { principal })).toMatchObject({ ok: true });
+    expect(await registry.callAgent('workspace_switch', { path: b }, { principal }))
+      .toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_CONTEXT_BUSY') });
+    expect(await registry.callAgent('workspace_deactivate', { path: a }, { principal }))
+      .toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_CONTEXT_BUSY') });
+    expect(container.projectRoot()).toBe(a);
+    expect(await registry.call('workspace_switch', { path: b }, { principal: owner })).toMatchObject({ ok: true });
   });
 
   it.skipIf(process.platform === 'win32')('accepts an equivalent canonical workspace alias', async () => {

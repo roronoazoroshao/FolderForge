@@ -7,6 +7,8 @@ import type {
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import type { Container } from '../runtime/container.js';
 import type { ToolPrincipal } from '../core/types.js';
+import { canonicalExistingPath } from '../core/path-identity.js';
+import { projectPrincipalId } from '../core/principal.js';
 import type { McpTaskManager } from './mcp-task-manager.js';
 
 interface ResourceDefinition extends Resource {
@@ -145,11 +147,37 @@ export class McpResourceCatalog {
     return this.definitions.has(uri);
   }
 
+  /** Match the project-bound registry dispatch rule. Unscoped/local callers
+   * retain their existing behavior; an authenticated catalog cannot follow
+   * the process-wide current workspace into another project. */
+  assertProjectContext(): string | undefined {
+    const expectedProject =
+      this.principal.role === 'agent' &&
+      (this.principal.authMode === 'token' || this.principal.authMode === 'oauth')
+        ? this.principal.projectId
+        : undefined;
+    if (expectedProject === undefined) return undefined;
+    try {
+      const root = canonicalExistingPath(this.container.projectRoot());
+      if (projectPrincipalId(root) === expectedProject) return root;
+    } catch {
+      // Missing or unresolvable roots cannot be used as authority.
+    }
+    throw new Error('WORKSPACE_PRINCIPAL_SCOPE_MISMATCH: active workspace does not match authenticated resource context.');
+  }
+
   async read(uri: string): Promise<ReadResourceResult> {
     const definition = this.definitions.get(uri);
     if (!definition) throw new Error(`Unknown resource URI: ${uri}`);
-    const value = await definition.read();
-    return jsonContent(uri, this.sanitize(value));
+    const root = this.assertProjectContext();
+    const release = root === undefined ? undefined : this.container.pinProjectRoot(root);
+    try {
+      const value = await definition.read();
+      this.assertProjectContext();
+      return jsonContent(uri, this.sanitize(value));
+    } finally {
+      release?.();
+    }
   }
 
   private sanitize(value: unknown, key = ''): unknown {
@@ -173,6 +201,7 @@ export class McpResourceCatalog {
 
   async fingerprint(uri: string): Promise<string> {
     const result = await this.read(uri);
+    this.assertProjectContext();
     return createHash('sha256').update(JSON.stringify(result.contents)).digest('hex');
   }
 
@@ -188,6 +217,7 @@ export class McpResourceSubscriptions {
   private readonly subscribed = new Map<string, string>();
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
+  private disposed = false;
 
   constructor(
     private readonly server: Server,
@@ -196,8 +226,12 @@ export class McpResourceSubscriptions {
   ) {}
 
   async subscribe(uri: string): Promise<void> {
+    if (this.disposed) throw new Error('MCP resource subscription session is closed.');
     if (!this.catalog.has(uri)) throw new Error(`Unknown resource URI: ${uri}`);
-    this.subscribed.set(uri, await this.catalog.fingerprint(uri));
+    const fingerprint = await this.catalog.fingerprint(uri);
+    if (this.disposed) throw new Error('MCP resource subscription session is closed.');
+    this.catalog.assertProjectContext();
+    this.subscribed.set(uri, fingerprint);
     this.start();
   }
 
@@ -207,6 +241,7 @@ export class McpResourceSubscriptions {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.stop();
     this.subscribed.clear();
   }
@@ -230,7 +265,10 @@ export class McpResourceSubscriptions {
       for (const [uri, previous] of this.subscribed) {
         try {
           const next = await this.catalog.fingerprint(uri);
-          if (next === previous) continue;
+          if (next === previous || this.subscribed.get(uri) !== previous) continue;
+          // A finite fingerprint read released its project pin. Revalidate
+          // before notifying the session; an idle SSE stream never holds a pin.
+          this.catalog.assertProjectContext();
           this.subscribed.set(uri, next);
           await this.server.sendResourceUpdated({ uri });
         } catch {

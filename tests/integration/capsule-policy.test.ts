@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -56,6 +56,29 @@ describe('Workspace Capsule policy pipeline', () => {
     const allowed = await registry.callAgent('file_read', { path: 'README.md' }, { principal });
     expect(allowed.ok).toBe(true);
     expect(container.audit.recent(20).some((event) => event.detail?.capsuleId)).toBe(true);
+  });
+
+  it('reports and audits an unresolvable capsule target as a denial before dispatch', async () => {
+    const { root, container, registry } = setup();
+    const principal = remote(root, 'credential:agent-a', 'session-a');
+    const capsule = container.capsules.create({
+      workspaceRoot: root,
+      principalId: principal.id,
+      sessionId: principal.sessionId,
+      profile: 'develop',
+    });
+    const target = join(root, 'removed-dir');
+    const link = join(root, 'dangling-dir');
+    mkdirSync(target);
+    symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+    rmSync(target, { recursive: true });
+
+    const denied = await registry.callAgent('file_write', { path: 'dangling-dir/new.txt', content: 'no' }, { principal });
+    expect(denied).toMatchObject({ ok: false, execution: 'not_started', error: expect.stringMatching(/identity cannot be verified/) });
+    expect(existsSync(target)).toBe(false);
+    expect(container.audit.recent(20)).toEqual(expect.arrayContaining([expect.objectContaining({
+      type: 'policy_deny', tool: 'file_write', detail: expect.objectContaining({ capsuleId: capsule.id }),
+    })]));
   });
 
   it('permits directly and adaptively dispatched operations under their exact owner-granted group', async () => {

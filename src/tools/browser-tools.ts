@@ -200,10 +200,83 @@ async function callPlaywright(
   }
 }
 
-function firstImage(result: ToolResult): Extract<ToolContentBlock, { kind: 'image' }> | null {
-  return result.content?.find(
-    (block): block is Extract<ToolContentBlock, { kind: 'image' }> => block.kind === 'image'
-  ) ?? null;
+/** JPEG screenshots must have a frame, a scan, and a complete marker stream.
+ * This checks framing, not the decoded pixel contents (Playwright owns rendering).
+ */
+function hasJpegFrame(data: Buffer): boolean {
+  if (data.length < 4 || data.readUInt16BE(0) !== 0xffd8) return false;
+  let offset = 2;
+  let hasFrame = false;
+  let hasScan = false;
+  while (offset < data.length) {
+    if (data[offset++] !== 0xff) return false;
+    while (data[offset] === 0xff) offset++;
+    if (offset >= data.length) return false;
+    const marker = data[offset++]!;
+    if (marker === 0xd9) return hasFrame && hasScan && offset === data.length;
+    if (marker === 0xd8 || marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) return false;
+    if (offset + 2 > data.length) return false;
+    const segmentLength = data.readUInt16BE(offset);
+    const end = offset + segmentLength;
+    if (segmentLength < 2 || end > data.length) return false;
+    // Start-of-frame markers; exclude Huffman tables, extensions and arithmetic tables.
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      if (segmentLength < 11 || data.readUInt16BE(offset + 3) === 0 || data.readUInt16BE(offset + 5) === 0 ||
+        segmentLength !== 8 + data[offset + 7]! * 3) return false;
+      hasFrame = true;
+    }
+    if (marker !== 0xda) {
+      offset = end;
+      continue;
+    }
+    if (!hasFrame || segmentLength < 8 || segmentLength !== 6 + data[offset + 2]! * 2) return false;
+    offset = end;
+    // Entropy-coded data escapes 0xff and may contain restart markers. The
+    // first other marker ends the scan, and is processed by the outer loop.
+    let scanBytes = 0;
+    while (offset < data.length) {
+      if (data[offset] !== 0xff) {
+        scanBytes++;
+        offset++;
+        continue;
+      }
+      const next = data[offset + 1];
+      if (next === 0x00) { scanBytes++; offset += 2; continue; }
+      if (next !== undefined && next >= 0xd0 && next <= 0xd7) { offset += 2; continue; }
+      break;
+    }
+    if (scanBytes === 0) return false;
+    hasScan = true;
+  }
+  return false;
+}
+
+function decodeScreenshot(image: Extract<ToolContentBlock, { kind: 'image' }>): Buffer {
+  // The child transport already bounds JSON messages; keep the additional
+  // decode/re-encoding copies within actual available memory as well.
+  const availableMemory = process.availableMemory();
+  if (!Number.isFinite(availableMemory) || availableMemory <= 0 ||
+    image.data.length * 4 > availableMemory) {
+    throw new Error('Screenshot image exceeds available decode memory.');
+  }
+  const data = Buffer.from(image.data, 'base64');
+  if (data.length === 0 || data.toString('base64') !== image.data) {
+    throw new Error('Invalid base64 screenshot image.');
+  }
+  if (image.mimeType === 'image/jpeg') {
+    if (!hasJpegFrame(data)) throw new Error('Invalid JPEG screenshot image framing.');
+  } else if (image.mimeType !== 'image/png') {
+    throw new Error('Unsupported screenshot image MIME type.');
+  }
+  return data;
+}
+
+function screenshotFailure(result: ToolResult, error: string): ToolResult {
+  const diagnostics = result.content?.filter((block) => block.kind !== 'image');
+  const data = isRecord(result.data) && Array.isArray(result.data.content)
+    ? { ...result.data, content: result.data.content.filter((block) => !isRecord(block) || block.type !== 'image') }
+    : result.data;
+  return { ok: false, error, data, ...(diagnostics?.length ? { content: diagnostics } : {}) };
 }
 
 export function persistBrowserImage(
@@ -213,14 +286,28 @@ export function persistBrowserImage(
   label?: string
 ): ToolResult {
   if (!result.ok) return result;
-  const image = firstImage(result);
-  if (!image) return result;
+  const images = result.content?.filter(
+    (block): block is Extract<ToolContentBlock, { kind: 'image' }> => block.kind === 'image'
+  );
+  const image = images?.[0];
+  if (!image) return screenshotFailure(result, 'Screenshot returned no MCP image block.');
+  if (images?.length !== 1) return screenshotFailure(result, 'Expected one image block for a single screenshot.');
+  let data: Buffer;
   try {
-    const data = Buffer.from(image.data, 'base64');
+    data = decodeScreenshot(image);
+  } catch (error) {
+    return screenshotFailure(result, `Screenshot image validation failed: ${String(error)}`);
+  }
+  try {
     const artifact = ctx.container.artifacts.put(data, image.mimeType, {
       sourceTool,
       ...(label ? { label } : {}),
+      ...(image.mimeType === 'image/png' ? { requireValidPng: true } : {}),
     });
+    if (artifact.mimeType !== image.mimeType) throw new Error('Artifact metadata does not describe the screenshot image.');
+    // PNG's strict put already checks a deduplicated object. Verify the
+    // JPEG object's content address too; never certify a corrupt legacy blob.
+    if (image.mimeType === 'image/jpeg') ctx.container.artifacts.read(artifact.id);
     return {
       ...result,
       data: isRecord(result.data)
@@ -228,12 +315,7 @@ export function persistBrowserImage(
         : { childResult: result.data, artifact },
     };
   } catch (error) {
-    return {
-      ok: false,
-      error: `Screenshot artifact persistence failed: ${String(error)}`,
-      data: result.data,
-      ...(result.content ? { content: result.content } : {}),
-    };
+    return screenshotFailure(result, `Screenshot image validation or artifact persistence failed: ${String(error)}`);
   }
 }
 
@@ -334,6 +416,7 @@ async function runBrowserFlow(
     return { ok: false, error: 'browser_flow_run.steps must contain 1-50 steps.' };
   }
   const evidence: Array<Record<string, unknown>> = [];
+  let continuedFailure: string | undefined;
   const startedAt = Date.now();
   for (let index = 0; index < steps.length; index += 1) {
     if (ctx.control?.signal?.aborted) return { ok: false, error: 'Browser flow cancelled.', data: { evidence } };
@@ -370,16 +453,21 @@ async function runBrowserFlow(
       result: boundedFlowResult(result),
     };
     evidence.push(item);
-    if (!result.ok && raw.continueOnError !== true) {
-      return {
-        ok: false,
-        error: `Browser flow stopped at step ${index + 1} (${action}): ${result.error ?? 'unknown error'}`,
-        data: { completedSteps: index + 1, totalSteps: steps.length, durationMs: Date.now() - startedAt, evidence },
-      };
+    if (!result.ok) {
+      const failure = `step ${index + 1} (${action}): ${result.error ?? 'unknown error'}`;
+      if (raw.continueOnError !== true) {
+        return {
+          ok: false,
+          error: `Browser flow stopped at ${failure}`,
+          data: { completedSteps: index + 1, totalSteps: steps.length, durationMs: Date.now() - startedAt, evidence },
+        };
+      }
+      continuedFailure ??= failure;
     }
   }
   return {
-    ok: true,
+    ok: continuedFailure === undefined,
+    ...(continuedFailure !== undefined ? { error: `Browser flow completed with failed ${continuedFailure}` } : {}),
     data: { completedSteps: steps.length, totalSteps: steps.length, durationMs: Date.now() - startedAt, evidence },
   };
 }

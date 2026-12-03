@@ -337,14 +337,19 @@ export class WorkspaceCapsuleManager {
     }
     if (
       (capsule.profile === 'propose' || capsule.profile === 'autopilot') &&
-      call.mutates &&
-      (capsule.isolation !== 'worktree' || !this.isManagedWorktree(capsule.workspaceRoot))
+      call.mutates
     ) {
-      return {
-        kind: 'deny',
-        capsule,
-        reason: `${capsule.profile} profile permits mutations only inside a verified managed worktree.`,
-      };
+      try {
+        if (capsule.isolation !== 'worktree' || !this.isManagedWorktree(capsule.workspaceRoot)) {
+          return {
+            kind: 'deny',
+            capsule,
+            reason: `${capsule.profile} profile permits mutations only inside a verified managed worktree.`,
+          };
+        }
+      } catch {
+        return { kind: 'deny', capsule, reason: 'Managed worktree identity cannot be verified.' };
+      }
     }
     if (NEVER_AUTONOMOUS.has(call.name)) {
       return {
@@ -361,26 +366,30 @@ export class WorkspaceCapsuleManager {
       };
     }
     const referencedPaths = [...new Set(pathLikeValues(call.args))];
-    const capsuleRoot = canonicalCandidatePath(capsule.workspaceRoot);
-    for (const value of referencedPaths) {
-      const target = canonicalCandidatePath(
-        isAbsolute(value) ? resolve(value) : resolve(projectRoot, value),
-      );
-      if (!isPathWithin(capsuleRoot, target)) {
-        return {
-          kind: 'deny',
-          capsule,
-          reason: `Call path escapes the capsule workspace: ${value}`,
-        };
+    try {
+      const capsuleRoot = canonicalCandidatePath(capsule.workspaceRoot);
+      for (const value of referencedPaths) {
+        const target = canonicalCandidatePath(
+          isAbsolute(value) ? resolve(value) : resolve(projectRoot, value),
+        );
+        if (!isPathWithin(capsuleRoot, target)) {
+          return {
+            kind: 'deny',
+            capsule,
+            reason: `Call path escapes the capsule workspace: ${value}`,
+          };
+        }
+        const managedRoot = this.managedWorktreeForPath(target);
+        if (managedRoot && !samePath(canonicalCandidatePath(managedRoot), capsuleRoot)) {
+          return {
+            kind: 'deny',
+            capsule,
+            reason: `Call path enters a different managed worktree: ${value}`,
+          };
+        }
       }
-      const managedRoot = this.managedWorktreeForPath(target);
-      if (managedRoot && !samePath(canonicalCandidatePath(managedRoot), capsuleRoot)) {
-        return {
-          kind: 'deny',
-          capsule,
-          reason: `Call path enters a different managed worktree: ${value}`,
-        };
-      }
+    } catch {
+      return { kind: 'deny', capsule, reason: 'Call path or capsule workspace identity cannot be verified.' };
     }
     const fileCount = referencedPaths.length;
     if (fileCount > capsule.limits.maxFilesPerCall) {
@@ -466,13 +475,26 @@ export class WorkspaceCapsuleManager {
 
   private resolveBinding(principal: ToolPrincipal, projectRoot: string): CapsuleDecision {
     if (principal.role === 'admin') return { kind: 'allow' };
-    const root = canonicalCandidatePath(projectRoot);
-    const expectedProjectId = principal.projectId ?? projectPrincipalId(root);
-    const candidates = [...this.capsules.values()].filter(
-      (capsule) =>
-        samePath(canonicalCandidatePath(capsule.workspaceRoot), root) &&
-        capsule.principalId === principal.id,
-    );
+    let root: string;
+    let expectedProjectId: string;
+    try {
+      root = canonicalCandidatePath(projectRoot);
+      expectedProjectId = principal.projectId ?? projectPrincipalId(root);
+    } catch {
+      return { kind: 'deny', reason: 'Project workspace identity cannot be verified.' };
+    }
+    const candidates: WorkspaceCapsule[] = [];
+    for (const capsule of this.capsules.values()) {
+      // An unrelated principal's stale path cannot deny this principal's call.
+      if (capsule.principalId !== principal.id) continue;
+      try {
+        if (samePath(canonicalCandidatePath(capsule.workspaceRoot), root)) candidates.push(capsule);
+      } catch {
+        // Do not silently fall through to optional/unscoped access when one
+        // of this principal's persisted bindings is ambiguous.
+        return { kind: 'deny', capsule, reason: 'Capsule workspace identity cannot be verified.' };
+      }
+    }
     if (candidates.length === 0) {
       const remote = principal.authMode === 'token' || principal.authMode === 'oauth';
       if (this.enforcement === 'all' || (this.enforcement === 'remote' && remote)) {

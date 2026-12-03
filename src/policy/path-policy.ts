@@ -21,15 +21,35 @@ export class PathPolicy {
   /** Resolve a (possibly relative) path against the project root and validate it. */
   resolveSafe(inputPath: string, projectRoot: string): string {
     const abs = isAbsolute(inputPath) ? resolve(inputPath) : resolve(projectRoot, inputPath);
-    this.assertInsideAllowed(abs);
+    const canonical = this.canonicalForPolicy(abs);
+    if (!this.isCanonicalInsideAllowed(canonical)) {
+      throw new PathEscapeError(`Path is outside allowed directories: ${abs}`);
+    }
     this.assertNotDenied(abs, projectRoot);
-    this.assertNoSymlinkEscape(abs);
+    // Denials apply to both the requested spelling and its target, relative
+    // to the corresponding workspace root. Aliases cannot hide a denied path.
+    this.assertNotDenied(canonical, this.canonicalForPolicy(projectRoot));
     return abs;
   }
 
-  isInsideAllowed(abs: string): boolean {
-    const canonical = canonicalCandidatePath(abs);
+  private canonicalForPolicy(abs: string): string {
+    try {
+      return canonicalCandidatePath(abs);
+    } catch {
+      throw new PathEscapeError(`Path identity cannot be verified: ${abs}`);
+    }
+  }
+
+  private isCanonicalInsideAllowed(canonical: string): boolean {
     return this.allowed.some((root) => isPathWithin(root, canonical));
+  }
+
+  isInsideAllowed(abs: string): boolean {
+    try {
+      return this.isCanonicalInsideAllowed(canonicalCandidatePath(abs));
+    } catch {
+      return false;
+    }
   }
 
   assertInsideAllowed(abs: string): void {
@@ -49,7 +69,7 @@ export class PathPolicy {
       throw new PathEscapeError(`Path is denied by policy (secret/ignored): ${abs}`);
     }
     // Extra hard guards for sensitive home folders.
-    const lowered = abs.toLowerCase();
+    const lowered = `${abs.split(sep).join('/').toLowerCase()}/`;
     const sensitive = ['/.ssh/', '/.aws/', '/.gnupg/', '/.config/gcloud/', '/.kube/'];
     if (sensitive.some((s) => lowered.includes(s))) {
       throw new PathEscapeError(`Path touches a protected credential folder: ${abs}`);
@@ -58,8 +78,8 @@ export class PathPolicy {
 
   /** Resolve aliases/symlinks on the nearest existing ancestor and re-check the boundary. */
   assertNoSymlinkEscape(abs: string): void {
-    const real = canonicalCandidatePath(abs);
-    if (!this.isInsideAllowed(real)) {
+    const real = this.canonicalForPolicy(abs);
+    if (!this.isCanonicalInsideAllowed(real)) {
       throw new PathEscapeError(`Symlink escapes the workspace boundary: ${abs} -> ${real}`);
     }
   }

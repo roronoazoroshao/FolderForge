@@ -42,6 +42,38 @@ describe('browser composed flow', () => {
     });
   });
 
+  it('continues collecting diagnostics without reporting a failed step as flow success', async () => {
+    const callAgent = vi.fn(async (name: string) => name === 'browser_click'
+      ? { ok: false, error: 'Required element not found' }
+      : { ok: true, data: { name } });
+    const ctx = {
+      projectRoot: '/tmp/project',
+      config: {} as ToolContext['config'],
+      container: { registry: { callAgent }, audit: { record: vi.fn() } },
+    } as ToolContext;
+    const result = await flow.handler({ steps: [
+      { action: 'browser_open', args: { url: 'http://localhost' } },
+      { action: 'browser_click', args: { element: 'submit', ref: 'e1' }, continueOnError: true },
+      { action: 'browser_console' },
+      { action: 'browser_close' },
+    ] }, ctx);
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('Required element not found'),
+      data: {
+        completedSteps: 4,
+        totalSteps: 4,
+        evidence: [
+          { action: 'browser_open', result: { ok: true } },
+          { action: 'browser_click', result: { ok: false, error: 'Required element not found' } },
+          { action: 'browser_console', result: { ok: true } },
+          { action: 'browser_close', result: { ok: true } },
+        ],
+      },
+    });
+    expect(callAgent).toHaveBeenCalledTimes(4);
+  });
+
   it('forbids arbitrary browser_eval and stops after the first failed step by default', async () => {
     const callAgent = vi.fn(async (name: string) => name === 'browser_click'
       ? { ok: false, error: 'not found' }

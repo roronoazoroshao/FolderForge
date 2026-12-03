@@ -319,6 +319,7 @@ async function defaultStartServer(
     {
       host: '127.0.0.1',
       port: 0, // ephemeral: the share session reports the real bound port
+      workspaceBinding: { root: config.workspace.defaultProject, currentRoot: () => container.projectRoot() },
       authMode: input.auth === 'oauth' ? 'oauth' : 'token',
       ...(input.auth === 'oauth' && config.server.http.auth?.oauth
         ? { oauth: config.server.http.auth.oauth }

@@ -2,9 +2,10 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { WorkflowManager } from '../../src/workflows/workflow-manager.js';
+import { Container } from '../../src/runtime/container.js';
+import { defaultConfig } from '../../src/runtime/config.js';
+import { projectPrincipalId } from '../../src/core/principal.js';
 import { createMcpHandler } from '@modelcontextprotocol/server';
-import type { Container } from '../../src/runtime/container.js';
 import { createModernMcpServer } from '../../src/server/protocol/modern-adapter.js';
 import type { ToolRegistry } from '../../src/tools/registry.js';
 
@@ -157,10 +158,11 @@ it('G59-SEC-01: modern catalog stays fixed when another principal changes legacy
 it('G59-SEC-04: real OAuth workflow resources isolate owners, projects and OAuth clients', async () => {
   const root = mkdtempSync(join(tmpdir(), 'g59-mcp-workflow-owners-'));
   try {
-    const workflows = new WorkflowManager(root);
+    const container = new Container(defaultConfig(root));
+    const workflows = container.workflows;
     const owner = (id: string, oauthClientId: string) => ({
       id, role: 'agent' as const, authMode: 'oauth' as const, oauthClientId,
-      projectId: 'project:fixture',
+      projectId: projectPrincipalId(root),
       scopes: ['folderforge:read'], readScope: 'folderforge:read', writeScope: 'folderforge:write',
     });
     const alice = owner('oauth:alice', 'client:one');
@@ -173,10 +175,6 @@ it('G59-SEC-04: real OAuth workflow resources isolate owners, projects and OAuth
     });
     const aliceRun = workflows.create(definition('ALICE-PRIVATE-MARKER'), alice);
     const bobRun = workflows.create(definition('BOB-PRIVATE-MARKER'), bob);
-    const container = {
-      workflows, mcpTasks: { snapshot: (p: {id:string}) => [{ owner: p.id }] },
-      policy: { secret: { redactValue: (value: unknown) => value } },
-    } as unknown as Container;
     const read = async (principal: ReturnType<typeof owner>) => {
       const response = await call('resources/read', principal, container, { uri: 'folderforge://workflows' });
       expect(response.status).toBe(200);

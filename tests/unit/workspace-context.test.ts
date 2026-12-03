@@ -164,15 +164,26 @@ describe('server-issued trusted-host workspace context', () => {
     switch (change) {
       case 'directory': renameSync(h.project, join(h.root, 'old')); mkdirSync(h.project); break;
       case 'revoke': h.store.revoke(h.pending.identity); break;
-      case 'profile': h.fleet.setPolicyMode(h.id, 'safe'); break;
-      case 'rotate': h.fleet.rotateCredential(h.id); break;
+      case 'profile': h.fleet.stop(h.id); h.fleet.setPolicyMode(h.id, 'safe'); h.fleet.start(h.id); break;
+      case 'rotate': {
+        h.fleet.stop(h.id);
+        const rotated = h.fleet.rotateCredential(h.id);
+        h.fleet.start(h.id);
+        const replacement = agentPrincipalFromCredential(rotated.credential);
+        expect(h.resolver.bind(h.id, replacement)).toBeDefined();
+        expect(() => h.resolver.bind(h.id, h.principal)).toThrow();
+        break;
+      }
       case 'stop': h.fleet.stop(h.id); break;
       case 'restart': h.fleet.restart(h.id); break;
       case 'new grant': {
+        h.fleet.stop(h.id);
         h.fleet.setPolicyMode(h.id, 'safe');
         const replacement = h.approve('safe');
         expect(replacement.requestId).not.toBe(h.pending.requestId);
         expect(replacement.identity.revocationGeneration).toBe(h.pending.identity.revocationGeneration);
+        h.fleet.start(h.id);
+        expect(h.resolver.resolve(h.resolver.bind(h.id, h.principal), h.principal).grantId).toBe(replacement.requestId);
         break;
       }
     }
