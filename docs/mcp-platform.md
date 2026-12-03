@@ -103,6 +103,12 @@ stopped. On restart, persisted `working` or `input_required` records become
 whose completion state is uncertain. A caller may inspect the failure and create a
 new operation deliberately.
 
+**Deferred retention risk:** a task that is still executing past its retention TTL
+may complete after expiry cleanup and recreate a persisted record. TTL is not a
+usage quota or replay authorization. Keep no-automatic-replay semantics,
+monitor actual task/artifact retention and add an expiry-versus-completion
+regression before claiming operational retention closure.
+
 ## Compatibility and conformance
 
 Tools-only server construction remains supported for internal tests and embedders

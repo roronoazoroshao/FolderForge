@@ -36,7 +36,7 @@ state:
 - `replayed`: the same JSON-RPC request ID and canonical arguments were already
   handled in the current session, so FolderForge returned the recorded result
   without executing the handler again;
-- `not_started`: policy, approval, quota, cancellation, preflight validation, a
+- `not_started`: policy, approval, cancellation, preflight validation, a
   missing execution runtime, or required pre-execution evidence prevented the
   operation from starting;
 - `outcome_uncertain`: execution may have started, but FolderForge cannot prove a

@@ -71,7 +71,7 @@ local Mission Control surface for bounded containment actions.
 | Audit/evidence | `src/audit/*`, `src/evidence/*` | Governed event facade, durable hash chain, storage ports, verification |
 | Managers | `src/managers/*` | Long-running processes, DB connections |
 | Workspace | `src/workspace/*` | Project detection, activation, memory store |
-| Capsules | `src/capsule/*` | Principal/session/workspace/profile/budget/expiry enforcement |
+| Capsules | `src/capsule/*` | Principal/session/workspace/profile/per-call safety/expiry enforcement |
 | Isolation | `src/isolation/*` | Managed Git worktree lifecycle, review, safe apply/discard |
 | Task runtime | `src/workflows/*` | Durable owner-bound plans, pause/resume, handoff, bounded evidence |
 | Proof packs | `src/proof/*` | Secret-redacted immutable task evidence and integrity verification |
@@ -92,7 +92,7 @@ local Mission Control surface for bounded containment actions.
 
 ## Workflow control plane
 
-Persisted workflows are deterministic orchestration over `ToolRegistry.call`; they never invoke handlers directly. This preserves per-step policy, approval, rate limits, audit, adapter risk, and rich results. Checkpoints store bounded/redacted evidence and resume only unfinished steps. See [`workflows.md`](./workflows.md).
+Persisted workflows are deterministic orchestration over `ToolRegistry.call`; they never invoke handlers directly. This preserves per-step policy, approval, audit, adapter risk, and rich results. Checkpoints store bounded/redacted evidence and resume only unfinished steps. See [`workflows.md`](./workflows.md).
 
 
 ## Workspace Capsule and isolation boundary
@@ -100,7 +100,7 @@ Persisted workflows are deterministic orchestration over `ToolRegistry.call`; th
 A remote or explicitly capsule-bound call is checked by
 `WorkspaceCapsuleManager` before ordinary policy evaluation. The decision binds
 the active project root to principal, optional client/session, expiry/revocation,
-profile, budgets, and optional task identity. Approval matching then includes the
+profile, per-call safety protections, and optional task identity. Approval matching then includes the
 resolved capsule/task context. See [`workspace-capsules.md`](./workspace-capsules.md).
 
 `WorktreeManager` creates task branches without changing the source worktree.
@@ -133,7 +133,7 @@ the denied `.folderforge` control-plane directory. A frozen runtime restores
 `readonly` on restart. Normal agent calls cannot bypass it. The dashboard creates
 a server-owned operator role that can bypass only the baseline readonly check for
 an exact allowlist of pause, cancel, stop, kill, rollback, and discard actions;
-all remaining policy, approval, audit, capsule, rate-limit, and handler checks
+all remaining policy, approval, audit, capsule, and handler checks
 still run through `ToolRegistry`.
 
 The registry also exposes a process-local active-call inventory containing tool,

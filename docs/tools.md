@@ -157,7 +157,7 @@ The `plugin` group provides `plugin_list`, `plugin_inspect`, `plugin_install`, `
 
 The `artifact` group provides `artifact_put`, `artifact_list`, `artifact_get`,
 `artifact_compare`, and `artifact_delete`. Objects use full SHA-256 identities,
-atomic bounded storage, integrity verification on read, and PNG pixel-diff
+atomic content-addressed storage with per-object payload protection, integrity verification on read, and PNG pixel-diff
 metadata. Successful browser screenshots are also persisted automatically while
 the original MCP image remains available to vision-capable clients. See
 [`artifacts.md`](./artifacts.md).

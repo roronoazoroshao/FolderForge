@@ -2,19 +2,20 @@
 
 FolderForge uses the existing `project_verify` tool as the verification control
 plane. It does not introduce a second runner. Detected project commands still run
-through the shared registry, policy, Workspace Capsule, rate-limit, audit, and
+through the shared registry, policy, Workspace Capsule, audit, and
 cancellation pipeline.
 
 ## Actions
 
-`project_verify` accepts four actions:
+`project_verify` accepts the following actions:
 
 | Action | Risk contract | Behavior |
 | --- | --- | --- |
 | `plan` | LOW, read-only | Detect commands and report whether each requested check is available. |
 | `run` | MEDIUM, mutating | Execute checks and persist a durable verification run. |
 | `status` | LOW, read-only | Read one owner-bound run by ID. |
-| `list` | LOW, read-only | List bounded summaries visible to the current principal. |
+| `list` | LOW, read-only | Page all summaries visible to the current principal. |
+| `cancel` | Governed mutation | Cancel an authorized run. |
 
 `dryRun:true` remains a backward-compatible alias for `action:"plan"`.
 
@@ -76,6 +77,12 @@ Writes are atomic and mode `0600`. The entire verification state directory is
 denied to native agent file tools. Reports are accessed through `project_verify
 status/list`, which enforce the owner/project/client boundary while allowing a
 new transport session for the same authenticated identity.
+
+`project_verify({ "action": "list", "offset": 0, "limit": 200 })` returns
+`runs` with `total`, `count`, `offset`, `truncated` and `nextOffset`. Continue
+with the returned next offset until null. The default page is 50 summaries;
+maximum 200 per response is a payload control, not an inventory ceiling.
+The live inventory can change between pages.
 
 ## Restart and cancellation
 

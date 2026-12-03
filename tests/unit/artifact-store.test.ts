@@ -59,11 +59,21 @@ describe('ArtifactStore', () => {
     expect(() => objectBound.put(Buffer.from('four'), 'text/plain')).toThrow(/1-3 bytes/);
   });
 
-  it('ignores legacy count and aggregate-byte settings without losing existing artifacts', () => {
-    const oldOptions = { maxArtifactBytes: 10, maxTotalBytes: 5, maxArtifacts: 1 };
+  it('ignores legacy count settings without losing existing artifacts', () => {
+    const oldOptions = { maxArtifactBytes: 10, maxArtifacts: 1 };
     const store = new ArtifactStore(root, oldOptions);
     const first = store.put(Buffer.from('abc'), 'text/plain');
     const second = new ArtifactStore(root, oldOptions).put(Buffer.from('def'), 'text/plain');
+    expect(store.read(first.id).data.toString()).toBe('abc');
+    expect(store.read(second.id).data.toString()).toBe('def');
+    expect(store.stats()).toEqual({ count: 2, bytes: 6 });
+  });
+
+  it('continues saving artifacts beyond the retired aggregate-byte budget', () => {
+    const oldOptions = { maxArtifactBytes: 10, maxTotalBytes: 5 };
+    const store = new ArtifactStore(root, oldOptions);
+    const first = store.put(Buffer.from('abc'), 'text/plain');
+    const second = store.put(Buffer.from('def'), 'text/plain');
     expect(store.read(first.id).data.toString()).toBe('abc');
     expect(store.read(second.id).data.toString()).toBe('def');
     expect(store.stats()).toEqual({ count: 2, bytes: 6 });

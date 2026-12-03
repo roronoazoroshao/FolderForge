@@ -1,5 +1,7 @@
 # FolderForge v2 — Detailed Implementation Plan
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 > **Strategic supersession (2026-11-15):** This 33-task plan remains for FF issue mapping. The approved incremental execution reference is [Universal Agent Plan](2026-11-15-universal-agent-work-environment-implementation.md) and [UA Tasks](../../../tasks/universal-agent-todo.md). Do not auto-complete or delete historical FF issues.
 
 **North Star:** [Vision 2027–2030](../../strategy/FOLDERFORGE_NORTH_STAR_2027_2030.md) · **GitHub task tracker:** [Tasks index](../../../tasks/plan.md) · **Source-of-truth:** this plan for implementation details.

@@ -500,10 +500,17 @@ export class FleetManager {
     };
   }
 
+  /** A legacy startup opt-in does not authorize the expanded vibe-lite
+   * surface. Exact persisted owner consent must cover every such launch. */
+  private requiresTrustedHostGrant(record: FleetInstance): boolean {
+    return !this.allowTrustedHostExecution || record.workspaceReattached === true ||
+      record.toolsPreset === 'vibe-lite';
+  }
+
   /** Detect revoked on-host grants and supervise previously running children. */
   reconcileRevokedTrustedHosts(): string[] {
     const candidates = this.instances.filter((item) =>
-      (!this.allowTrustedHostExecution || item.workspaceReattached === true) &&
+      this.requiresTrustedHostGrant(item) &&
       item.terminalExecution === 'trusted-host' &&
       (item.state === 'running' || item.state === 'starting' || item.state === 'stopping' ||
         (item.state === 'failed' && (item.lastError === 'REVOKED_EXECUTION_UNCERTAIN_AFTER_RESTART' ||
@@ -845,7 +852,7 @@ export class FleetManager {
     this.assertSavedProfile(record);
     if (record.terminalExecution === 'trusted-host') {
       if (record.authMode === 'none') throw new Error('TRUSTED_HOST_AUTH_REQUIRED');
-      if (!this.allowTrustedHostExecution || record.workspaceReattached === true) {
+      if (this.requiresTrustedHostGrant(record)) {
         const consent = this.trustedHostConsent ?? this.consentResolver?.();
         if (!consent) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
         consent.assertAuthorized(record.id, {
@@ -1150,7 +1157,7 @@ export class FleetManager {
     // The tunnel supervisor spawns a second MCP server (not the local Fleet
     // process). Revalidate scoped host permission before inheriting its YAML.
     this.assertSavedProfile(record);
-    if (record.terminalExecution === 'trusted-host' && (!this.allowTrustedHostExecution || record.workspaceReattached === true)) {
+    if (record.terminalExecution === 'trusted-host' && this.requiresTrustedHostGrant(record)) {
       const consent = this.trustedHostConsent ?? this.consentResolver?.();
       if (!consent) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
       consent.assertAuthorized(record.id, {
@@ -1451,6 +1458,10 @@ export class FleetManager {
         throw new Error(`Invalid tools preset: ${preset} (expected one of ${FLEET_TOOLS_PRESETS.join(', ')}).`);
       }
       const record = this.mutable(id);
+      if (record.terminalExecution === 'trusted-host' && record.toolsPreset !== preset &&
+          (record.toolsPreset === 'vibe-lite' || preset === 'vibe-lite')) {
+        throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+      }
       record.toolsPreset = preset;
       this.touch(record);
       this.persist();
@@ -1464,6 +1475,10 @@ export class FleetManager {
         throw new Error(`Invalid policy mode: ${mode} (expected one of ${FLEET_POLICY_MODES.join(', ')}).`);
       }
       const record = this.mutable(id);
+      if (record.terminalExecution === 'trusted-host' && record.toolsPreset === 'vibe-lite' &&
+          record.policyMode !== mode) {
+        throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+      }
       record.policyMode = mode;
       // Strip the retired escape hatch whenever the record is touched.
       delete record.allowCriticalInDanger;
@@ -1479,6 +1494,20 @@ export class FleetManager {
         throw new Error('Invalid Fleet terminal execution profile.');
       }
       const record = this.mutable(id);
+      if (profile === 'trusted-host' && record.toolsPreset === 'vibe-lite') {
+        throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+      }
+      if (profile === 'sandbox-required' && record.terminalExecution === 'trusted-host' &&
+          record.toolsPreset === 'vibe-lite' &&
+          (record.state !== 'stopped' || record.pid !== undefined || record.sessionId !== undefined ||
+           record.lastError?.includes('STOP_UNCERTAIN') || record.lastError?.startsWith(RESTART_STOP_UNVERIFIED) ||
+           (record.openAiTunnel !== undefined &&
+             (record.openAiTunnel.state !== 'stopped' || record.openAiTunnel.pid !== undefined ||
+              record.openAiTunnel.sessionId !== undefined)))) {
+        // Do not hide a still-running or unverified host child from the consent
+        // monitor by changing only the desired profile.
+        throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+      }
       if (profile === 'trusted-host' && !this.allowTrustedHostExecution) {
         throw new Error('Trusted host execution requires operator startup opt-in: terminal.sandbox.mode=process and requireInDanger=false.');
       }

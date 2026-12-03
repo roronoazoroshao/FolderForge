@@ -1,5 +1,7 @@
 # FolderForge repository status and goal review — 2026-11-01
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 > **Status: REVIEW SNAPSHOT, not release approval or an implementation completion claim.**
 > Reviewed against GitHub `main@b97ea018bb541c80e197a5148550451d46de47ce` (2026-10-30), the run `41057339528`, current documentation, open issues and open PRs. Recheck all live heads and jobs before taking an action.
 

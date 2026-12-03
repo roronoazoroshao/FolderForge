@@ -59,7 +59,9 @@ Complete **static** environment reference covering 38 tracked source/script name
 
 Legacy `rateLimit` YAML configuration and `.folderforge/rate-limit-settings.json` (including any stale lock) are no longer used by the source runtime. Old files remain untouched; they do not prevent startup or authorize broader access. The quota-only Dashboard Settings inventory and its four `/operator/config*` routes are removed, as is the agent quota-report tool. No configuration flag restores the retired mechanism. Do not delete or overwrite project data to migrate. Old audit evidence is preserved.
 
-Legacy multi-project manifest request-window/count and session-count settings are ignored; see [gateway configuration](multi-project-gateway.md). Capsule lifetime call and mutation counters are non-gating telemetry, not configured budgets; see [Workspace Capsules](workspace-capsules.md). Per-message size, operation timeout, actual in-flight resource capacity and owner security controls are not cumulative quotas.
+Legacy multi-project manifest request-window/count and worker/session-count settings are ignored; see [gateway configuration](multi-project-gateway.md). Capsule lifetime call and mutation counters are non-gating telemetry, not configured budgets. Legacy zero-call authority migrates to immutable blocked authorization, and zero-mutation to read-only authorization (Observe already denies mutations); fresh owner approval is required to widen the scope. Positive former count budgets are fully retired; see [Workspace Capsules](workspace-capsules.md). Per-message size, operation timeout, actual in-flight resource capacity and owner security controls are not cumulative quotas.
+
+Existing Trusted Host `vibe-lite` owner grants require fresh signed approval of the widened capability surface; audit/revocation records remain readable. No automatic owner grant expansion.
 
 This section documents the P0 source contract; verify the associated final integration receipt before upgrading a real host.
 

@@ -116,7 +116,14 @@ folderforge connect chatgpt --openai-tunnel --profile safe
 folderforge connect chatgpt --openai-tunnel --profile full
 ```
 
-`safe` uses `safe` policy and `vibe-lite` tools. `full` uses `danger` policy and the full built-in tool surface. In danger mode, authorized HIGH and CRITICAL operations execute without approval; hard denies, authorization, containment, audit, and rate limits remain enforced. The legacy `--dangerously-allow-critical` flag is accepted as a deprecated no-op and is not forwarded to the server.
+`safe` uses `safe` policy and `vibe-lite` tools. `full` uses `danger` policy and the full built-in tool surface. In danger mode, authorized HIGH and CRITICAL operations execute without approval; hard denies, authorization, containment, audit and resource/protocol safety remain enforced. The legacy `--dangerously-allow-critical` flag is accepted as a deprecated no-op and is not forwarded to the server.
+
+Some external MCP clients impose their own advertised-tool listing constraints.
+If needed, explicitly choose `folderforge connect chatgpt --openai-tunnel
+--tools-preset adaptive` to expose a typed core plus the governed tool gateway.
+Pass the flag explicitly on subsequent tunnel runs. This is a compatibility
+surface, not a usage quota or policy bypass. Default profiles are unchanged and
+real external-client acceptance must still be verified separately.
 
 Override individual settings when needed:
 

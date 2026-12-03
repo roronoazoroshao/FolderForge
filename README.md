@@ -2,7 +2,7 @@
 
 > Turn a local project folder into a governed MCP workspace for AI coding agents.
 
-> **Product direction (not a shipped capability claim):** [Universal Agent Goal Map](docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) — the free, full-capability execution body for any authorized AI agent: coding/live E2E, real computer use, Blender editable creative workflows and Godot playtest/build. Current capabilities and limits remain as documented below; no claim of complete Full Access, desktop, Blender or independent ten-agent isolation. [Roadmap](docs/strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) · [Task ledger](tasks/universal-agent-todo.md) · [Stable continuation](docs/continuation/MASTER_PROMPT.md).
+> **Product direction (not a shipped capability claim):** [Universal Agent Goal Map](docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) — the free, unlimited, full-capability execution body for any authorized AI agent: coding/live E2E, real computer use, Blender editable creative workflows and Godot playtest/build. Current capabilities and limits remain as documented below; no claim of complete Full Access, desktop, Blender or independent ten-agent isolation. [Roadmap](docs/strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) · [Task ledger](tasks/universal-agent-todo.md) · [Stable continuation](docs/continuation/MASTER_PROMPT.md).
 
 [![CI](https://github.com/roronoazoroshao/FolderForge/actions/workflows/ci.yml/badge.svg)](https://github.com/roronoazoroshao/FolderForge/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@musashishao/folderforge)](https://www.npmjs.com/package/@musashishao/folderforge)
@@ -70,7 +70,7 @@ An opt-in, loopback-only authenticated multi-project gateway accepts an owner
 manifest and launches a separate bounded MCP worker for each authorized project.
 Clients select a project during initialization. Ambiguous requests fail closed.
 Optional F15 admission schedules concurrent project operations fairly, with
-bounded in-flight workers and queues for resource safety, not cumulative usage.
+bounded in-flight requests and queues for resource safety, not cumulative usage.
 The existing tunnel target and OS permissions are **not** changed by this
 command. See [the gateway guide](docs/multi-project-gateway.md).
 
@@ -223,7 +223,9 @@ artifact or tool inventories. The upgrade retires old usage-control settings
 without deleting existing user data. Hard command denies, policy, authentication,
 audit and OS permissions remain in force. For longer commands use
 `process_start` or an explicit `shell_exec.timeoutMs`; output, protocol and
-process safety bounds still apply. Restart existing Fleet children after upgrading.
+process safety bounds still apply. Coordinate upgrades with the owner: existing
+Trusted Host `vibe-lite` approval was bound to the previous tool surface and
+requires a fresh signed owner grant before authorizing the expanded surface.
 See [Goal Map](docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) and the exact
 P0 integration receipt before claiming the contract is shipped.
 
@@ -447,7 +449,7 @@ to `X-API-Key`. For ChatGPT/Auth0 and external authorization-server setup, use:
 
 | Flag | Alias | Description | Default |
 |---|---|---|---|
-| `--tools-preset <id>` | | Filter advertised tools: `vibe` (84 tools), `vibe-lite`, `readonly`, `full` (337), `godot`, `adaptive` (small core + governed `call_runtime_tool` gateway) | `vibe` |
+| `--tools-preset <id>` | | Filter advertised tools: `vibe`, `vibe-lite`, `readonly`, `full`, `godot`, `adaptive` (small core + governed `call_runtime_tool` gateway) | `vibe` |
 | `--http` | | Enable HTTP transport (in addition to stdio) | off |
 | `--stdio` | | Enable stdio transport | on |
 | `--port <n>` | | HTTP listen port | `7331` |
@@ -481,8 +483,13 @@ folderforge --project . --stdio --tools-preset adaptive   # ~25-tool core + call
 ```
 
 You can also enable groups or individual tools. Run `folderforge --help` and see
-[Tools reference](docs/tools.md). Tool counts are intentionally not hard-coded
-here because integrations and generated surfaces can change.
+[Tools reference](docs/tools.md). ChatGPT connections also accept an explicit
+`--tools-preset adaptive` when the external client's advertised list is too
+large; selected policy and authorization continue to apply. Tool counts are intentionally not hard-coded
+here because integrations and generated surfaces can change. Workflow,
+verification and owner Folder Picker discovery expose continuation pages
+instead of silently hiding records beyond a fixed first page. See
+[Mission Control](docs/mission-control.md) for the API and UI behavior.
 
 ## Godot addon
 

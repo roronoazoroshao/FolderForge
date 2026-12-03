@@ -190,6 +190,11 @@ export const PROJECT_VERIFY_OUTPUT_SCHEMA = {
     counts: { type: 'object', additionalProperties: { type: 'integer' } },
     plan: { type: 'array', items: { type: 'object', additionalProperties: true } },
     runs: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    total: { type: 'integer', minimum: 0 },
+    offset: { type: 'integer', minimum: 0 },
+    count: { type: 'integer', minimum: 0 },
+    truncated: { type: 'boolean' },
+    nextOffset: { type: ['integer', 'null'], minimum: 0 },
     results: {
       type: 'array',
       items: {

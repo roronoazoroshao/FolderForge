@@ -1,5 +1,7 @@
 # Documentation drift findings and scope
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 As-of 2026-11-10 `main@8c00b15`. This is a **reviewed drift sample** across current entrypoint, README, status files, mission-control, R13/R14 and release notes. **[UNVERIFIED]** no other mismatch exists across the remaining 117+ docs; older historical files remain history and should not be silently rewritten.
 
 | ID | Mismatch | Current code/ground truth | Docs action (this branch) |

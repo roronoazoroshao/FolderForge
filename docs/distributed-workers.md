@@ -96,7 +96,7 @@ The worker:
 4. downloads only artifacts declared as inputs of that job;
 5. replaces `{ "$artifact": "art_...", "filename": "input.txt" }` references
    with bounded local paths;
-6. executes through the worker's own FolderForge policy, approval, rate-limit,
+6. executes through the worker's own FolderForge policy, approval,
    and audit pipeline;
 7. refuses tools outside `--allow-tools`, admin tools, `distributed_*`, and
    `marketplace_*` recursion;
@@ -134,6 +134,10 @@ The completion record binds:
 - worker completion time and coordinator acceptance time.
 
 ## Operational limits
+
+Job list output is paginated (limit and offset), not a total queue/inventory
+ceiling. Signed leases, worker capability selection, artifact integrity and
+finite per-message payload bounds remain mandatory.
 
 The reference implementation is a single durable coordinator with a file lock,
 not a multi-coordinator consensus system. Run one writer per project state root.

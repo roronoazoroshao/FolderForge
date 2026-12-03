@@ -15,6 +15,7 @@ import YAML from "yaml";
 import {
   assertChatGptRuntimePortsAvailable,
   checkpointWaitingForChatGptClient,
+  chatGptHelp,
   executeChatGptCli,
   normalizeMcpUrl,
   parseChatGptArgs,
@@ -254,6 +255,14 @@ describe("ChatGPT connect CLI", () => {
     expect(parseChatGptArgs(["prune-dcr"]).action).toBe("prune-dcr");
   });
 
+  it("accepts an explicit adaptive surface without changing policy defaults", () => {
+    const parsed = parseChatGptArgs(["connect", "--tools-preset", "adaptive"]);
+    expect(parsed.toolsPreset).toBe("adaptive");
+    expect(parsed.policyMode).toBeUndefined();
+    expect(chatGptHelp()).toContain("adaptive");
+    expect(() => parseChatGptArgs(["connect", "--tools-preset", "unknown"])).toThrow();
+  });
+
   it("normalizes only canonical HTTPS MCP URLs", () => {
     expect(normalizeMcpUrl("https://mcp.example.com")).toBe(
       "https://mcp.example.com/mcp",
@@ -343,6 +352,8 @@ describe("ChatGPT connect CLI", () => {
     const second = await executeChatGptCli(args);
     expect(first.exitCode).toBe(0);
     expect(second.exitCode).toBe(0);
+    expect(first.receipt?.runtime).toMatchObject({ policyMode: "dev", toolsPreset: "vibe-lite" });
+    expect(first.receipt?.warnings.join(" ")).toContain("--tools-preset adaptive");
 
     const state = JSON.parse(readFileSync(statePath, "utf8")) as {
       creates: number;
@@ -668,6 +679,8 @@ describe("ChatGPT connect CLI", () => {
     });
     expect(config.policy.defaultMode).toBe("danger");
     expect(config.tools.preset).toBe("full");
+    expect(result.receipt?.warnings.join(" ")).toContain("--tools-preset adaptive");
+    expect(result.receipt?.warnings.join(" ")).not.toContain("--tools-preset vibe-lite");
     expect(config.adapters.playwright.enabled).toBe(true);
     expect(config.adapters.serena.enabled).toBe(true);
     const state = JSON.parse(readFileSync(statePath, "utf8")) as any;
@@ -680,6 +693,28 @@ describe("ChatGPT connect CLI", () => {
         client: { policy: "deny_all" },
       },
     });
+  });
+
+  it("preserves adaptive from existing generated YAML when reconnecting", async () => {
+    const root = mkdtempSync(join(tmpdir(), "folderforge-chatgpt-adaptive-"));
+    const stateDir = join(root, ".folderforge");
+    mkdirSync(stateDir);
+    writeFileSync(join(stateDir, "chatgpt-config.yaml"), YAML.stringify({
+      policy: { defaultMode: "safe" }, tools: { preset: "adaptive" },
+    }));
+    const statePath = join(root, "auth0-state.json");
+    writeFileSync(statePath, JSON.stringify({ apis: [], creates: 0, updates: 0 }));
+    process.env.PATH = `${installFakeAuth0(root)}${delimiter}${originalPath ?? ""}`;
+    process.env.FAKE_AUTH0_STATE = statePath;
+    const result = await executeChatGptCli([
+      "connect", "--quick", "--public-url", "https://mcp.example.com/mcp",
+      "--project", root, "--no-start",
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(result.receipt?.runtime).toMatchObject({ policyMode: "safe", toolsPreset: "adaptive" });
+    expect(YAML.parse(readFileSync(join(stateDir, "chatgpt-config.yaml"), "utf8")))
+      .toMatchObject({ policy: { defaultMode: "safe" }, tools: { preset: "adaptive" } });
+    expect(result.receipt?.warnings.join(" ")).not.toContain("--tools-preset adaptive");
   });
 
   it("rejects receipts containing secret fields or JWT-shaped values", () => {

@@ -4,7 +4,7 @@ import type { FleetInstance, FleetManager } from '../provisioner/fleet-manager.j
 import { FLEET_POLICY_MODES, FLEET_TOOLS_PRESETS } from '../provisioner/fleet-manager.js';
 import { TrustedHostStore } from './trusted-host-store.js';
 import type { SshSessionBroker, SshOperatorAuthority } from './ssh-session-broker.js';
-import { scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
+import { hasCurrentToolSurface, scopeDigest, VIBE_LITE_SURFACE_REVISION, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
 
 export interface OperatorPrincipal {
   id: string;
@@ -77,6 +77,7 @@ export class TrustedHostConsentService {
       workspaceFingerprint: workspaceFingerprint(workspaceRealpath),
       authMode: tokenUpgrade ? 'token' : record.authMode,
       revocationGeneration: 0,
+      vibeLiteSurfaceRevision: VIBE_LITE_SURFACE_REVISION,
     };
     identity.revocationGeneration = this.deps.store.currentRevocationGeneration(identity);
     return identity;
@@ -371,6 +372,7 @@ export class TrustedHostConsentService {
           grant.identity.workspaceRealpath !== before.projectPath ||
           grant.identity.authMode !== before.authMode ||
           grant.scopeHash !== scopeDigest(tuple, grant.identity) ||
+          !hasCurrentToolSurface(tuple, grant.identity) ||
           !grant.identity.workspaceFingerprint) throw new Error('CONSENT_GRANT_UNAVAILABLE');
       this.deps.store.assertWorkspaceOutsideStore(after.projectPath);
       if (workspaceFingerprint(after.projectPath) !== grant.identity.workspaceFingerprint) {

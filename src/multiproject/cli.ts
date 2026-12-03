@@ -7,7 +7,6 @@ import { FairProjectScheduler, type FairSchedulingOptions } from "./fair-schedul
 interface Manifest {
   parentRoot: string;
   port: number;
-  maxWorkers?: number;
   scheduling?: FairSchedulingOptions;
   projects: Array<{ id: string; root: string }>;
 }
@@ -48,10 +47,10 @@ export function loadProjectGatewaySpec(
   if ("host" in manifest) {
     throw new Error("Project gateway must remain loopback-only; host override refused");
   }
-  const allowed = new Set(["parentRoot", "port", "maxWorkers", "projects", "scheduling"]);
+  const allowed = new Set(["parentRoot", "port", "projects", "scheduling"]);
   for (const key of Object.keys(manifest)) {
     // Retired usage setting is inert; preserve the original owner file.
-    if (key === "maxSessions") continue;
+    if (key === "maxSessions" || key === "maxWorkers") continue;
     if (!allowed.has(key)) throw new Error("Unknown gateway configuration key: " + key);
   }
   if (typeof manifest.parentRoot !== "string" || !Array.isArray(manifest.projects) ||
@@ -88,7 +87,6 @@ export function loadProjectGatewaySpec(
     host: "127.0.0.1",
     port: manifest.port,
     token,
-    ...(manifest.maxWorkers !== undefined ? { maxWorkers: manifest.maxWorkers } : {}),
     ...(scheduling ? { scheduling } : {}),
   };
 }

@@ -17,6 +17,14 @@ function tool(name: string) {
 }
 
 describe('distributed tool governance surface', () => {
+  it('advertises artifact and capability arrays without numeric item ceilings', () => {
+    const submission = tool('distributed_job_submit').inputSchema.properties as Record<string, object>;
+    const worker = tool('distributed_worker_register').inputSchema.properties as Record<string, object>;
+    expect(submission.inputArtifacts).not.toHaveProperty('maxItems');
+    expect(submission.requiredCapabilities).not.toHaveProperty('maxItems');
+    expect(worker.capabilities).not.toHaveProperty('maxItems');
+  });
+
   it('routes every agent-visible operation to the coordinator with normalized arguments', async () => {
     const distributed = {
       stats: vi.fn(() => ({ jobs: { queued: 1 } })),
@@ -47,7 +55,8 @@ describe('distributed tool governance surface', () => {
       inputArtifacts: [`art_${'a'.repeat(64)}`],
     });
     expect(await tool('distributed_job_status').handler({ id: 'job_1234567890abcdef' }, ctx)).toMatchObject({ ok: true });
-    expect(await tool('distributed_job_list').handler({ limit: 10 }, ctx)).toMatchObject({ ok: true, data: { jobs: expect.any(Array) } });
+    expect(await tool('distributed_job_list').handler({ limit: 10, offset: 20 }, ctx)).toMatchObject({ ok: true, data: { jobs: expect.any(Array) } });
+    expect(distributed.listJobs).toHaveBeenCalledWith(10, 20);
     expect(await tool('distributed_job_cancel').handler({ id: 'job_1234567890abcdef', reason: 'operator' }, ctx)).toMatchObject({ ok: true });
     expect(await tool('distributed_job_retry').handler({ id: 'job_1234567890abcdef' }, ctx)).toMatchObject({ ok: true });
     expect(await tool('distributed_completion_verify').handler({ id: 'job_1234567890abcdef' }, ctx)).toMatchObject({ ok: true, data: { valid: true } });

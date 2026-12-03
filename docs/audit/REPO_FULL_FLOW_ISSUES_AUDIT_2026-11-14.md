@@ -1,5 +1,7 @@
 # FolderForge — Audit toàn bộ feature, runtime flow và issue đang tồn tại
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 **Thời điểm kiểm kê:** 14/11/2026 (Asia/Ho_Chi_Minh).
 **Baseline source:** `main@35a400319ea1abfebb786400b465b872b028bc03`, package `@musashishao/folderforge@3.2.4`.
 **Phạm vi bằng chứng:** source TypeScript, tests, GitHub issues/CI exact SHA, trạng thái FolderForge connector và phép đọc host. Không có production cutover/restart, không chạy reconcile/restore registry thực, không có độc lập security approval.

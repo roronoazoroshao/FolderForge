@@ -34,7 +34,7 @@ Hard constraints inherited from existing decisions:
 ## Decision
 
 FolderForge grows four coordinated capabilities, in this order. Each ships
-behind the normal policy, approval, rate-limit, and audit pipeline; none of them
+behind the normal policy, approval, and audit pipeline; none of them
 creates a privileged side channel around the tool registry.
 
 ### 1. Per-folder provisioner (`src/provisioner/`)

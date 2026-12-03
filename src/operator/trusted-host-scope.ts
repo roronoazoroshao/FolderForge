@@ -18,6 +18,15 @@ export interface ConsentIdentity {
   workspaceFingerprint?: string;
   authMode: 'token' | 'api-key' | 'oauth' | 'none';
   revocationGeneration: number;
+  /** Absent on legacy scopes; binds owner consent to the expanded vibe-lite surface. */
+  vibeLiteSurfaceRevision?: number;
+}
+
+/** Advance this revision if a future change widens the previously approved surface. */
+export const VIBE_LITE_SURFACE_REVISION = 1;
+
+export function hasCurrentToolSurface(tuple: FleetProfileTuple, identity: ConsentIdentity): boolean {
+  return tuple.toolsPreset !== 'vibe-lite' || identity.vibeLiteSurfaceRevision === VIBE_LITE_SURFACE_REVISION;
 }
 
 /** A symlinked allowed project must not expose the host-only operator store. */
@@ -64,6 +73,10 @@ export function scopeDigest(tuple: FleetProfileTuple, identity: ConsentIdentity)
       (typeof identity.workspaceFingerprint !== 'string' || !/^\d+:\d+:\d+$/.test(identity.workspaceFingerprint))) {
     throw new Error('INVALID_TRUSTED_HOST_SCOPE');
   }
+  if (identity.vibeLiteSurfaceRevision !== undefined &&
+      (!Number.isSafeInteger(identity.vibeLiteSurfaceRevision) || identity.vibeLiteSurfaceRevision <= 0)) {
+    throw new Error('INVALID_TRUSTED_HOST_SCOPE');
+  }
   // Explicit ordered fields avoid JS object insertion order altering a capability identity.
   return createHash('sha256').update(JSON.stringify([
     identity.workspaceFingerprint === undefined ? 'folderforge-trusted-host-scope-v1' : 'folderforge-trusted-host-scope-v2',
@@ -71,5 +84,9 @@ export function scopeDigest(tuple: FleetProfileTuple, identity: ConsentIdentity)
     identity.workspaceRealpath, identity.authMode, identity.revocationGeneration,
     tuple.toolsPreset, tuple.policyMode, tuple.terminalExecution,
     ...(identity.workspaceFingerprint === undefined ? [] : [identity.workspaceFingerprint]),
+    // Preserve the exact legacy digest for historical/revocation readers and
+    // unaffected presets. A current vibe-lite scope has a different digest.
+    ...(tuple.toolsPreset === 'vibe-lite' && identity.vibeLiteSurfaceRevision !== undefined
+      ? ['vibe-lite-surface-revision', identity.vibeLiteSurfaceRevision] : []),
   ])).digest('hex');
 }

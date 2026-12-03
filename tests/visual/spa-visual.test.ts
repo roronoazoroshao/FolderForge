@@ -391,6 +391,31 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   });
 
+  it('browses and selects a workspace beyond the first 200 folders', { timeout: 30_000 }, async () => {
+    const local = await startHarness();
+    const page = await desktop.newPage();
+    try {
+      for (let i = 0; i < 205; i++) mkdirSync(join(local.root, 'workspace-' + String(i).padStart(3, '0')));
+      await page.goto(local.baseUrl + '/app/fleet', { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'Change folder' }).click();
+      await page.getByRole('button', { name: 'Browse', exact: true }).click();
+      const modal = page.getByRole('dialog');
+      const more = modal.getByRole('button', { name: /Load more folders/ });
+      await more.waitFor({ state: 'visible' });
+      expect(await modal.getByRole('button', { name: 'workspace-204/' }).count()).toBe(0);
+      await more.click();
+      await modal.getByRole('button', { name: 'workspace-204/' }).click();
+      await modal.getByRole('button', { name: 'Select this folder' }).click();
+      expect(await page.getByRole('textbox', { name: 'Folder path to provision' }).inputValue())
+        .toBe(join(local.root, 'workspace-204'));
+    } finally {
+      await page.close();
+      local.server.closeAllConnections();
+      await new Promise<void>(resolve => local.server.close(() => resolve()));
+      rmSync(local.root, { recursive: true, force: true });
+    }
+  });
+
   it.each(['overview', 'fleet', 'settings'])('keeps %s inside the 390px mobile viewport', { timeout: 30_000 }, async name => {
     const path = name === 'overview' ? '/' : `/${name}`;
     const page = await mobile.newPage();

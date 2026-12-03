@@ -23,8 +23,6 @@ export interface ProjectGatewayOptions {
   host: "127.0.0.1" | "::1";
   port: number;
   token: string;
-  /** Concurrent live worker process capacity, not an allowlist or usage cap. */
-  maxWorkers?: number;
   sessionTtlMs?: number;
   maxBodyBytes?: number;
   /** Independently bounded live concurrency and retained queue resources. */
@@ -88,10 +86,6 @@ function validate(options: ProjectGatewayOptions): Map<string, ProjectSpec> {
   if (!options.projects.length) {
     throw new Error("Project allowlist must contain at least one entry");
   }
-  if (options.maxWorkers !== undefined &&
-    (!Number.isSafeInteger(options.maxWorkers) || options.maxWorkers < 1)) {
-    throw new Error("Concurrent worker capacity must be a positive safe integer");
-  }
   const found = new Map<string, ProjectSpec>();
   const roots = new Set<string>();
   for (const item of options.projects) {
@@ -123,7 +117,6 @@ export async function createProjectGateway(
 ): Promise<ProjectGateway> {
   const projects = validate(options);
   const parent = resolve(options.parentRoot);
-  const maxWorkers = options.maxWorkers ?? 8;
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
   const sessionTtlMs = options.sessionTtlMs ?? 30 * 60_000;
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1 || maxBodyBytes > 8 * 1024 * 1024) {
@@ -151,11 +144,10 @@ export async function createProjectGateway(
     }
     let worker = workers.get(project.id);
     if (worker) return worker;
-    // These are real, concurrently live processes. An apparently idle HTTP
-    // worker can still own managed background process trees, so reclaiming it
-    // automatically would risk destroying authorized work. Never evict it
-    // merely to make capacity for a different project.
-    if (workers.size >= maxWorkers) throw new Error("worker_capacity");
+    // Workers are retained for their authorized project; never auto-evict a
+    // worker merely because its HTTP connection is idle (it may own running
+    // background processes). Actual spawn/readiness failure is surfaced to the
+    // caller, not an artificial count gate on already attached projects.
     worker = Promise.resolve().then(() => startWorker(project)).then((ready) => {
       if (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65535 ||
         typeof ready.token !== "string" || ready.token.length < 16) {

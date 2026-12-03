@@ -39,6 +39,7 @@ import { SshOperatorWebSessions } from "./ssh-operator-session.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { PolicyMode, ToolPrincipal } from "../core/types.js";
 import { adminPrincipalFromCredential } from "../core/principal.js";
+import { canonicalCandidatePath, isPathWithin } from "../core/path-identity.js";
 import { ApprovalResolutionError } from "../policy/approvals.js";
 import { makeCloudflareClient } from "../cloudflare/api-client.js";
 import {
@@ -62,6 +63,7 @@ import { defaultPidAlive, publicFleetInstance } from "../provisioner/fleet-manag
 import { logger } from "../core/logger.js";
 import { MISSION_CONTROL_OPERATOR_ROLE } from "../operator/mission-control.js";
 import { GROUP_PRESETS, resolveActiveTools } from "../tools/index.js";
+import { paginate } from "../tools/pagination.js";
 import { readFolderForgeVersion } from "../core/version.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -361,9 +363,18 @@ function defaultBrowsePoint(): string {
 
 /** True when `target` equals or sits inside `root`. */
 function isWithinDir(root: string, target: string): boolean {
-  const from = resolve(root);
-  const to = resolve(target);
-  return to === from || to.startsWith(from + sep);
+  return isPathWithin(resolve(root), resolve(target));
+}
+
+/** Keep display roots lexical, but authorize against the pinned canonical grants. */
+function canonicalBrowseTarget(container: Container, roots: string[], target: string): string | undefined {
+  if (!roots.some(root => isWithinDir(root, target))) return undefined;
+  try {
+    const canonical = canonicalCandidatePath(target);
+    return container.policy.path.isInsideAllowed(canonical) ? canonical : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -836,13 +847,17 @@ function missionControlSnapshot(
   container: Container,
   registry: ToolRegistry,
   principal: ToolPrincipal,
+  taskOffset: number,
+  verificationOffset: number,
 ): Record<string, unknown> {
-  const tasks = container.workflows.list(principal, 100);
+  const allTasks = container.workflows.listAll(principal);
+  const { items: tasks, ...taskPage } = paginate(allTasks, taskOffset, 100);
   const capsules = container.capsules.list();
   const isolations = container.isolation.listObserved();
   const processes = container.processes.list();
   const approvals = container.policy.approvals.pending();
-  const verifications = container.verifications.list(principal, 100);
+  const allVerifications = container.verifications.listAll(principal);
+  const { items: verifications, ...verificationPage } = paginate(allVerifications, verificationOffset, 100);
   const activeCalls = registry.listActiveCalls();
   const recentActivity = container.audit
     .recent(100)
@@ -859,9 +874,10 @@ function missionControlSnapshot(
     .slice(0, 50);
   const activeCapsules = capsules.filter(
     (capsule) =>
+      capsule.authorityRestriction !== 'blocked' &&
       !capsule.revokedAt && Date.parse(capsule.expiresAt) > Date.now(),
   );
-  const proofPackCount = tasks.reduce(
+  const proofPackCount = allTasks.reduce(
     (count, task) => count + task.proofPacks.length,
     0,
   );
@@ -876,9 +892,9 @@ function missionControlSnapshot(
     summary: {
       activeCalls: activeCalls.length,
       authorizedSessions: activeCapsules.length,
-      tasks: tasks.length,
-      runningTasks: tasks.filter((task) => task.state === "running").length,
-      pausedTasks: tasks.filter((task) => task.state === "paused").length,
+      tasks: allTasks.length,
+      runningTasks: allTasks.filter((task) => task.state === "running").length,
+      pausedTasks: allTasks.filter((task) => task.state === "paused").length,
       pendingApprovals: approvals.length,
       managedProcesses: processes.length,
       activeProcesses: processes.filter(
@@ -886,11 +902,11 @@ function missionControlSnapshot(
       ).length,
       isolations: isolations.length,
       proofPacks: proofPackCount,
-      verificationRuns: verifications.length,
-      runningVerifications: verifications.filter(
+      verificationRuns: allVerifications.length,
+      runningVerifications: allVerifications.filter(
         (run) => run.state === "running",
       ).length,
-      verificationIssues: verifications.filter(
+      verificationIssues: allVerifications.filter(
         (run) => run.overall === "failed" || run.overall === "unavailable",
       ).length,
     },
@@ -905,10 +921,13 @@ function missionControlSnapshot(
       workspaceRoot: capsule.workspaceRoot,
       expiresAt: capsule.expiresAt,
       usage: capsule.usage,
+      authorityRestriction: capsule.authorityRestriction,
     })),
     tasks,
+    taskPage,
     approvals,
     verifications,
+    verificationPage,
     processes,
     isolations,
     recentActivity,
@@ -1311,7 +1330,8 @@ async function handle(
         ? body.path
         : roots[0]!,
     );
-    if (!roots.some((r) => isWithinDir(r, target))) {
+    const canonicalTarget = canonicalBrowseTarget(container, roots, target);
+    if (!canonicalTarget) {
       return sendJson(res, 403, {
         error: "forbidden",
         message: `Browsing is restricted to the allowed roots: ${roots.join(", ")}`,
@@ -1319,7 +1339,7 @@ async function handle(
     }
     let entries;
     try {
-      entries = readdirSync(target, { withFileTypes: true });
+      entries = readdirSync(canonicalTarget, { withFileTypes: true });
     } catch {
       return sendJson(res, 404, {
         error: "not_found",
@@ -1331,21 +1351,26 @@ async function handle(
         if (!e.isDirectory()) return false;
         if (e.name === "node_modules" || e.name.startsWith(".")) return false;
         try {
-          return !lstatSync(join(target, e.name)).isSymbolicLink();
+          return !lstatSync(join(canonicalTarget, e.name)).isSymbolicLink();
         } catch {
           return false;
         }
       })
       .map((e) => ({ name: e.name, path: join(target, e.name) }))
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .slice(0, 200);
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const offset = body?.offset ?? 0;
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      return sendJson(res, 400, { error: 'invalid_offset' });
+    }
+    const { items: folderPage, ...page } = paginate(directories, offset, 200);
     return sendJson(res, 200, {
       path: target,
       parent: dirname(target),
-      canGoUp: roots.some((r) => isWithinDir(r, dirname(target))),
+      canGoUp: canonicalBrowseTarget(container, roots, dirname(target)) !== undefined,
       home: homedir(),
       root: roots.find((r) => isWithinDir(r, target)) ?? roots[0],
-      directories,
+      directories: folderPage,
+      ...page,
     });
   }
 
@@ -1367,14 +1392,15 @@ async function handle(
       });
     }
     const target = join(parent, name);
-    if (!roots.some((r) => isWithinDir(r, target))) {
+    const canonicalTarget = canonicalBrowseTarget(container, roots, target);
+    if (!canonicalTarget) {
       return sendJson(res, 403, {
         error: "forbidden",
         message: `Creating folders is restricted to the allowed roots: ${roots.join(", ")}`,
       });
     }
     try {
-      mkdirSync(target, { recursive: true });
+      mkdirSync(canonicalTarget, { recursive: true });
     } catch (err) {
       return sendJson(res, 409, {
         error: "mkdir_failed",
@@ -1425,10 +1451,15 @@ async function handle(
   }
 
   if (method === "GET" && path === "/mission-control") {
+    const taskOffset = Number(url.searchParams.get("taskOffset") ?? 0);
+    const verificationOffset = Number(url.searchParams.get("verificationOffset") ?? 0);
+    if (![taskOffset, verificationOffset].every(offset => Number.isSafeInteger(offset) && offset >= 0)) {
+      return sendJson(res, 400, { error: "invalid_offset" });
+    }
     return sendJson(
       res,
       200,
-      missionControlSnapshot(container, registry, principal),
+      missionControlSnapshot(container, registry, principal, taskOffset, verificationOffset),
     );
   }
 

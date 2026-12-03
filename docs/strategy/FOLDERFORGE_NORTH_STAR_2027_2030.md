@@ -87,7 +87,7 @@ Pick folder → Review scope → Connect agent → Do work → Verify result →
 | **Folders** | AI đang được cấp thư mục nào? | folder list, Add Folder, canonical root, profile, health, Start/Stop, quick connect | Danh sách 300 tools, Fleet operator |
 | **Connections** | Agent nào đang kết nối thật? | client config vs connected session, method, scope, last-seen, revoke | Tunnel raw flags và OAuth internals trong mặc định |
 | **Activity** | Nó đã làm gì và có thể chứng minh không? | runs, approvals, diff, tests, errors, evidence receipt, timeline | Raw JSON làm giao diện chính |
-| **Settings** | Tôi kiểm soát quyền và runtime thế nào? | grants, quotas, browser capability, alerts, service diagnostics, Advanced entry | Cấu hình YAML tùy ý không giới hạn |
+| **Settings** | Tôi kiểm soát quyền và runtime thế nào? | grants, browser capability, alerts, service diagnostics, Advanced entry | Cấu hình YAML tùy ý không giới hạn |
 
 **Phân biệt quan trọng:** Web Control là UI điều khiển FolderForge; Browser Automation là **quyền để agent thao tác trình duyệt**. Browser Automation phải có quyền cấp độc lập, session profile và network/download controls.
 

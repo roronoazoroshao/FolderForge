@@ -10,7 +10,6 @@ Create an owner-controlled absolute JSON file with mode 0600:
 {
   "parentRoot": "/srv/approved-projects",
   "port": 7339,
-  "maxWorkers": 4,
   "scheduling": {
     "globalConcurrency": 8,
     "perProjectConcurrency": 2,
@@ -41,7 +40,7 @@ The gateway binds loopback 127.0.0.1 at the configured port; requires a bearer t
 - The returned `Mcp-Session-Id` pins follow-up requests to the same project, even when no selection header is supplied. A different project selector with that session yields 409; unknown/expired sessions yield 404.
 - With multiple authorized projects, a request lacking project identity and valid session fails closed (400), not routed to the previously selected folder. One-project mode has an explicit backward-compatible default.
 - Worker processes are started lazily for individually authorized projects. Each worker uses a fixed project root supplied by private startup IPC (not a CLI `--project` argument), scoped tool policy, audit, MCP sessions, task/memory state. Each is authenticated using a fresh private per-worker token over IPC; gateway token/cookies are not forwarded.
-- The gateway rejects browser `Origin` headers, unapproved projects, symlinks, changed root identity, public binds, forged session IDs and disallowed methods. Requests have a 1 MiB default size cap; max concurrent worker processes are bounded for actual process-resource safety. The authorized project manifest is not subject to an artificial total project count.
+- The gateway rejects browser `Origin` headers, unapproved projects, symlinks, changed root identity, public binds, forged session IDs and disallowed methods. Requests have a 1 MiB default size cap. There is no artificial total project or worker-process count ceiling; actual OS failures to allocate or start a worker are reported. Persisted workers are not automatically stopped to make space.
 
 ## Boundaries and future hardening
 
@@ -49,9 +48,9 @@ This MVP terminates **static bearer auth**, not OAuth federation. Existing publi
 
 ## F15 MVP — fair request admission and bounded queues
 
-The optional `scheduling` manifest object (shown above) controls admission **after authentication and project/session binding, before buffering the HTTP body or launching a worker**. Per-project concurrency and queue memory are tracked separately to prevent resource starvation. Retired usage-window/count and session-count keys from legacy manifests are ignored without rewriting the file; other unknown keys are denied.
+The optional `scheduling` manifest object (shown above) controls admission **after authentication and project/session binding, before buffering the HTTP body or launching a worker**. Per-project concurrency and queue memory are tracked separately to prevent resource starvation. Retired usage-window/count, worker-count and session-count keys from legacy manifests are ignored without rewriting the file; other unknown keys are denied.
 
-**Queue memory fairness:** each owner-approved project reserves an equal `maxQueuedBytes / projectCount` portion of the queued-body budget. An overactive A cannot consume the memory reserved for B. Only requests waiting in the queue are charged against this reservation; immediately runnable calls are admitted independently. Requests without a known Content-Length reserve the allowed maximum body size while waiting. The byte budget is for **queued requests**, not a total heap/process memory bound.
+**Queue memory fairness:** each owner-approved project reserves an equal `maxQueuedBytes / projectCount` portion of the queued-body budget. An overactive A cannot consume the memory reserved for B. Only requests waiting in the queue are charged against this reservation; immediately runnable calls are admitted independently. Requests without a known Content-Length reserve the allowed maximum body size while waiting. The byte budget is for **queued requests**, not a total heap/process memory bound. Queue metadata is also bounded by the number of simultaneously retained entries; this in-flight memory protection is released as queued work finishes and is not a cumulative usage gate.
 
 | Operator field | Default | Hard maximum |
 | --- | ---: | ---: |

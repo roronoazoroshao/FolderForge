@@ -2,7 +2,7 @@
 
 The 2.0 candidate supports prepared local MCP packages without creating a
 second execution or governance path. Installed plugins become child MCP adapters
-and use the same facade, policy, approval, audit, rate-limit, and rich-content
+and use the same facade, policy, approval, audit, and rich-content
 bridges as built-in adapters. This remains a local package flow rather than a
 public marketplace. Trusted plugins may run directly as host processes; plugins
 that declare Docker or Podman use an enforceable container boundary with bounded

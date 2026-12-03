@@ -2,7 +2,7 @@
 
 FolderForge loads restrictive project policy from `.folderforge/policies/*.yaml`
 and optional project-relative entries in `policy.files`. Policy files supplement the
-built-in mode, risk, command, path, approval, OAuth, rate-limit, and secret controls;
+built-in mode, risk, command, path, approval, OAuth, and secret controls;
 they never replace or weaken them.
 
 ## Schema
@@ -39,7 +39,7 @@ startup instead of silently weakening policy.
 
 Only two effects exist:
 
-- `deny` — the call is rejected before quota or handler execution;
+- `deny` — the call is rejected before handler execution;
 - `approval` — the call enters the existing principal-bound approval workflow.
 
 There is deliberately no `allow` effect. A policy file cannot bypass readonly mode,
@@ -85,7 +85,7 @@ Local stdio/token sessions receive local organization, team, project, and
 session context. A client-provided MCP session header is hashed together with the
 authenticated principal and is never an authentication factor by itself.
 
-Policy decisions, approval requests, rate limits, tool results, and tool errors
+Policy decisions, approval requests, tool results, and tool errors
 carry the identity dimensions in the append-only audit trail. Approval consumption
 continues to bind to the authenticated principal and exact canonical arguments;
 execution session context adds correlation and policy selectors but does not weaken

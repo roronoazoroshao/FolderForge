@@ -1,4 +1,6 @@
 # Mission Control Configuration Hub — security-first design
+
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
 **Date:** 2026-11-01  
 **Status:** DESIGN PROPOSAL / requires maintainer review before runtime changes  
 **Context:** [repository status review](../../reviews/2026-11-01-status-and-goals.md); `docs/stability-policy.md`, `docs/security.md`, `docs/mission-control.md`

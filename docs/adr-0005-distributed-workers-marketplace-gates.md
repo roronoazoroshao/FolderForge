@@ -44,7 +44,7 @@ The coordinator uses:
 - lease-bound artifact transfer;
 - worker result signatures plus coordinator countersignatures;
 - mandatory worker-side tool allowlists and the normal FolderForge policy,
-  approval, rate-limit, and audit pipeline;
+  approval and audit pipeline;
 - TLS-required non-loopback HTTP transport.
 
 See [`distributed-workers.md`](./distributed-workers.md).
@@ -74,7 +74,7 @@ operators still need evidence outside this repository:
 
 - exact six-job CI evidence for the release commit;
 - external workload identity/TLS certificate lifecycle;
-- shared transactional storage and rate limits for multiple coordinators;
+- shared transactional storage and actual resource/backpressure safeguards for multiple coordinators;
 - leader/fencing behavior at the storage layer;
 - worker-host sandbox/VM attestation and patch management;
 - network-partition, clock-skew, duplicate-delivery, malicious-worker, and

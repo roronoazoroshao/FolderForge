@@ -40,6 +40,8 @@ export interface WorkspaceCapsule {
   clientId?: string;
   taskId?: string;
   profile: PermissionProfile;
+  /** Explicit deny-only authority from a legacy complete or mutation prohibition. */
+  authorityRestriction?: 'blocked' | 'read-only';
   grantedScopes: string[];
   createdAt: string;
   expiresAt: string;
@@ -148,6 +150,25 @@ function nonNegativeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && Number(value) >= 0;
 }
 
+/** Retire positive metering, but never convert an explicit zero authorization
+ * into additional authority. These legacy-only fields are not persisted again. */
+function legacyAuthorityRestriction(
+  limits: Partial<CapsuleLimits>, profile: PermissionProfile,
+): WorkspaceCapsule['authorityRestriction'] {
+  const legacy = limits as Record<string, unknown>;
+  for (const key of ['maxCalls', 'maxMutations']) {
+    if (Object.hasOwn(legacy, key) && !nonNegativeInteger(legacy[key])) {
+      throw new Error('Invalid legacy capsule authority settings.');
+    }
+  }
+  if (profile === 'observe' && legacy.maxMutations !== undefined && legacy.maxMutations !== 0) {
+    throw new Error('Observe profile blocks all mutations.');
+  }
+  if (legacy.maxCalls === 0) return 'blocked';
+  if (legacy.maxMutations === 0 && profile !== 'observe') return 'read-only';
+  return undefined;
+}
+
 function pathLikeValues(value: unknown, key = ''): string[] {
   if (typeof value === 'string') {
     return /(^|_)(path|file|from|to|cwd|root|output|source|target)s?$/i.test(key)
@@ -202,9 +223,14 @@ export class WorkspaceCapsuleManager {
     if (!['chatgpt', 'claude', 'generic'].includes(clientCompatibility)) {
       throw new Error(`Unknown client compatibility profile: ${String(clientCompatibility)}`);
     }
+    if (input.limits && legacyAuthorityRestriction(input.limits, input.profile)) {
+      throw new Error('Legacy zero capsule count settings deny authority; request explicit new owner authorization.');
+    }
     const limits: CapsuleLimits = {
-      maxFilesPerCall: input.limits?.maxFilesPerCall ?? defaults.limits.maxFilesPerCall,
-      maxCommandLength: input.limits?.maxCommandLength ?? defaults.limits.maxCommandLength,
+      maxFilesPerCall: input.limits?.maxFilesPerCall !== undefined
+        ? input.limits.maxFilesPerCall : defaults.limits.maxFilesPerCall,
+      maxCommandLength: input.limits?.maxCommandLength !== undefined
+        ? input.limits.maxCommandLength : defaults.limits.maxCommandLength,
     };
     for (const [name, value] of Object.entries(limits)) {
       if (!Number.isInteger(value) || value < 0) {
@@ -303,6 +329,9 @@ export class WorkspaceCapsuleManager {
       }
     }
 
+    if (capsule.authorityRestriction === 'read-only' && call.mutates) {
+      return { kind: 'deny', capsule, reason: 'Legacy capsule authority permits reads only.' };
+    }
     if (capsule.profile === 'observe' && call.mutates) {
       return { kind: 'deny', capsule, reason: 'Observe profile blocks all mutations.' };
     }
@@ -402,6 +431,8 @@ export class WorkspaceCapsuleManager {
     // Recheck the authorization state after asynchronous policy/approval steps.
     if (capsule.revokedAt) throw new Error('Workspace Capsule has been revoked.');
     if (Date.parse(capsule.expiresAt) <= Date.now()) throw new Error('Workspace Capsule has expired.');
+    if (capsule.authorityRestriction === 'blocked') throw new Error('Legacy capsule authority requires fresh owner approval.');
+    if (capsule.authorityRestriction === 'read-only' && mutates) throw new Error('Legacy capsule authority permits reads only.');
     if (capsule.profile === 'observe' && mutates) throw new Error('Observe profile blocks all mutations.');
     // Telemetry cannot exhaust authority, even if a counter reaches numeric precision.
     capsule.usage.calls = Math.min(Number.MAX_SAFE_INTEGER, capsule.usage.calls + 1);
@@ -415,6 +446,7 @@ export class WorkspaceCapsuleManager {
     enforcement: CapsuleEnforcement;
     total: number;
     active: number;
+    blocked: number;
     expired: number;
     revoked: number;
   } {
@@ -423,7 +455,10 @@ export class WorkspaceCapsuleManager {
     return {
       enforcement: this.enforcement,
       total: values.length,
-      active: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) > now).length,
+      active: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) > now &&
+        item.authorityRestriction !== 'blocked').length,
+      blocked: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) > now &&
+        item.authorityRestriction === 'blocked').length,
       expired: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) <= now).length,
       revoked: values.filter((item) => Boolean(item.revokedAt)).length,
     };
@@ -474,6 +509,9 @@ export class WorkspaceCapsuleManager {
     }
     if (Date.parse(bound.expiresAt) <= Date.now()) {
       return { kind: 'deny', capsule: bound, reason: 'Workspace Capsule has expired.' };
+    }
+    if (bound.authorityRestriction === 'blocked') {
+      return { kind: 'deny', capsule: bound, reason: 'Legacy capsule authority requires fresh owner approval.' };
     }
     return { kind: 'allow', capsule: bound };
   }
@@ -542,7 +580,16 @@ export class WorkspaceCapsuleManager {
     }
     // The existing on-disk digest has already been checked. Preserve the grant,
     // security limits, and usage history; retire the legacy lifetime quota keys.
-    // The normalized record is written by the next authorized store mutation.
+    // Absolute denies are authorization, not positive metering. Persist those
+    // as immutable deny-only authority on the next authorized store mutation.
+    if (capsule.authorityRestriction !== undefined &&
+        !['blocked', 'read-only'].includes(capsule.authorityRestriction)) {
+      throw new Error('Capsule authority restriction is invalid.');
+    }
+    const restriction = legacyAuthorityRestriction(capsule.limits, capsule.profile);
+    if (restriction === 'blocked' || (restriction === 'read-only' && capsule.authorityRestriction !== 'blocked')) {
+      capsule.authorityRestriction = restriction;
+    }
     capsule.limits = { maxFilesPerCall, maxCommandLength };
     if (!capsule.usage || !nonNegativeInteger(capsule.usage.calls) || !nonNegativeInteger(capsule.usage.mutations)) {
       throw new Error('Capsule usage counters are invalid.');

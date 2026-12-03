@@ -382,7 +382,16 @@ may stop children/tunnels whose old grants no longer validate. Do not deploy
 this migration without owner coordination. The explicit legacy startup
 opt-in is unchanged; no per-request authentication binding is claimed here.
 
-#### Same-directory reattachment (UA-002 source candidate)
+**Tool-surface scope migration (P0):** The former fixed `vibe-lite` tool cap
+must not be preserved or replaced. Removing count-based trimming widens the
+actual selected tool surface; prior Trusted Host grants/pending approvals for
+that exact preset must not authorize the widened surface automatically.
+Require a new signed owner approval bound to the current surface revision.
+Retain old grants for audit/revocation. Arrange an owner-approved maintenance
+window before upgrading; affected old authority must fail closed, not bypass
+the grant check. Other applicable security/profile controls remain intact.
+
+#### Same-directory reattachment (UA-002 / #258 merged source)
 
 A separate owner-authorized control operation preserves the Fleet ID when the
 same directory is renamed. `POST /fleet/:id/reattach` accepts exactly the JSON

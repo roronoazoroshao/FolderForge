@@ -49,14 +49,18 @@ describe('distributed coordinator', () => {
     expect(reloaded.listJobs(1, 1)[0]?.id).toBe(first.id);
   });
 
-  it('matches workers across more than 32 owner-granted capabilities and accepts more than 64 inputs', () => {
+  it('matches workers across more than 32 owner-granted capabilities', () => {
     const capabilities = Array.from({ length: 33 }, (_, i) => `cap-${i}`);
-    const assets = Array.from({ length: 65 }, (_, i) => `art_${i.toString(16).padStart(64, '0')}`);
     const keys = workerKeys();
     const worker = coordinator.registerWorker({ name: 'worker', publicKeyPem: keys.publicKeyPem, capabilities });
-    const job = coordinator.submitJob({ tool: 'run_test', args: {}, requiredCapabilities: capabilities, inputArtifacts: assets }).job;
+    const job = coordinator.submitJob({ tool: 'run_test', args: {}, requiredCapabilities: capabilities }).job;
     expect(coordinator.leaseJob(worker.token)?.job.id).toBe(job.id);
-    expect(coordinator.getJob(job.id).inputArtifacts).toHaveLength(65);
+  });
+
+  it('supports more than 64 verified artifact inputs', () => {
+    const assets = Array.from({ length: 65 }, (_, i) => `art_${i.toString(16).padStart(64, '0')}`);
+    const job = coordinator.submitJob({ tool: 'run_test', args: {}, inputArtifacts: assets }).job;
+    expect(coordinator.getJob(job.id).inputArtifacts).toEqual(assets);
   });
 
   it('accepts and verifies signed output evidence exceeding the old 64-artifact count quota', () => {

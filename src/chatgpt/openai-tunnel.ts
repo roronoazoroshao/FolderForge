@@ -35,6 +35,9 @@ import * as tar from "tar";
 import { redactSensitiveText } from "./lifecycle.js";
 import {
   executeChatGptCli,
+  CHATGPT_TOOLS_PRESETS,
+  MCP_TOOL_LIST_COMPATIBILITY_HINT,
+  type ChatGptToolsPreset,
   type ChatGptCliResult,
   type ChatGptConnectionReceipt,
 } from "./cli.js";
@@ -66,8 +69,7 @@ const REQUIRED_TUNNEL_CLIENT_FLAGS = [
 const CLI_ENTRY = fileURLToPath(new URL("../main.js", import.meta.url));
 
 export type OpenAiTunnelPolicyMode = "readonly" | "safe" | "dev" | "danger";
-export type OpenAiTunnelToolsPreset =
-  "vibe" | "vibe-lite" | "readonly" | "full" | "godot";
+export type OpenAiTunnelToolsPreset = ChatGptToolsPreset;
 export type OpenAiTunnelProfile = "safe" | "developer" | "full";
 export type OpenAiTunnelAuthMode = "token" | "oauth";
 
@@ -321,7 +323,7 @@ export function parseOpenAiTunnelArgs(
       case "--tools-preset":
         options.toolsPreset = parseEnum(
           valueAfter(argv, index, arg),
-          ["vibe", "vibe-lite", "readonly", "full", "godot"] as const,
+          CHATGPT_TOOLS_PRESETS,
           arg,
         );
         index += 1;
@@ -458,7 +460,8 @@ export function openAiTunnelHelp(): string {
     "      --full-access         Shortcut for --profile full (danger/full)",
     "      --dangerously-allow-critical  Deprecated no-op; danger already bypasses approvals",
     "      --policy <mode>       readonly|safe|dev|danger",
-    "      --tools-preset <id>   vibe|vibe-lite|readonly|full|godot",
+    `      --tools-preset <id>   ${CHATGPT_TOOLS_PRESETS.join("|")}`,
+    "      adaptive lists a typed core plus the governed gateway for clients with listing constraints.",
     "      --port <n>            Preferred local MCP port (default 7331 or free port)",
     "      --dashboard/--no-dashboard  Local approval dashboard (default enabled)",
     "      --dashboard-port <n>  Preferred dashboard port (default 7332 or free port)",
@@ -1822,6 +1825,9 @@ export async function executeOpenAiTunnelCli(
       previous,
       sink,
     );
+    if (runtime.toolsPreset !== "adaptive") {
+      sink.line(`! ${MCP_TOOL_LIST_COMPATIBILITY_HINT}`);
+    }
     runtime.auth = await resolveTunnelAuth(
       options,
       runtime,

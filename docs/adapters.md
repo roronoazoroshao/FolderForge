@@ -145,7 +145,11 @@ safe mode and approval-gated elsewhere even when reached through the facade, and
 the audit trail records the real sub-tool name. The catalog is cached on first
 `list_tools`; when a child advertises `capabilities.tools.listChanged`, its
 `notifications/tools/list_changed` invalidates that cache and the next access
-re-discovers every bounded cursor page. FolderForge does not trust unadvertised
+re-discovers the complete paginated catalog, with repeated-cursor detection and
+an operation timeout rather than artificial catalog cardinality. Full catalog
+assembly may consume significant RAM with exceptionally large child catalogs;
+actual memory pressure or timeout remains an availability failure, not a
+reason to restore an artificial tool-count cap. FolderForge does not trust unadvertised
 list-change notifications. See [`mcp-facade.md`](./mcp-facade.md) for the facade
 design and the separate future option of notifying parent MCP clients when the
 FolderForge-visible surface itself changes.
@@ -184,6 +188,6 @@ intentional. `folderforge doctor` performs a real bounded `initialize` and
    failed child startup and prove that mutating calls are not automatically
    replayed after recovery.
 
-Every proxied call passes through the same policy, approval, rate-limit, and audit
+Every proxied call passes through the same policy, approval, and audit
 pipeline as native tools. The child process is still local executable code, so
 review its provenance and permissions independently of MCP-level governance.

@@ -36,6 +36,8 @@ export async function runTrustedHostOperatorCli(
         `Fleet instance: ${pending.instanceId}`,
         `Project: ${pending.identity.workspaceRealpath}`,
         `Preset: ${pending.tuple.toolsPreset}`,
+        ...(pending.tuple.toolsPreset === 'vibe-lite'
+          ? ['vibe-lite now exposes every tool in the selected capability groups, including mutating tools allowed by policy.'] : []),
         `Policy: ${pending.tuple.policyMode}`,
         `Execution: ${pending.tuple.terminalExecution}`,
         'Commands will execute as the FolderForge OS account; audit and hard-denies still apply.',

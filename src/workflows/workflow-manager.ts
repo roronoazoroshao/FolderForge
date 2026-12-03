@@ -501,7 +501,14 @@ export class WorkflowManager {
   list(
     principal?: ToolPrincipal,
     limit = 50,
+    offset = 0,
   ): WorkflowRunView[] {
+    const start = Math.max(0, Math.trunc(offset));
+    return this.listAll(principal).slice(start, start + Math.min(200, Math.max(1, Math.trunc(limit))));
+  }
+
+  /** Complete authorized discovery; response consumers can page the summaries. */
+  listAll(principal?: ToolPrincipal): WorkflowRunView[] {
     if (!existsSync(this.runsDir)) return [];
     return readdirSync(this.runsDir)
       .filter((name) => /^wf_[a-z0-9]+\.json$/i.test(name))
@@ -515,8 +522,7 @@ export class WorkflowManager {
         }
       })
       .filter((item): item is WorkflowRunView => item !== null)
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, Math.min(200, Math.max(1, limit)));
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
   }
 
   save(run: WorkflowRun): void {

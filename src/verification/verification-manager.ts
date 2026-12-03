@@ -330,7 +330,13 @@ export class VerificationManager {
     return structuredClone(run);
   }
 
-  list(principal?: ToolPrincipal, limit = 50): VerificationRunSummary[] {
+  list(principal?: ToolPrincipal, limit = 50, offset = 0): VerificationRunSummary[] {
+    const start = Math.max(0, Math.trunc(offset));
+    return this.listAll(principal).slice(start, start + Math.min(200, Math.max(1, Math.trunc(limit))));
+  }
+
+  /** Complete authorized discovery; response consumers can page the summaries. */
+  listAll(principal?: ToolPrincipal): VerificationRunSummary[] {
     if (!existsSync(this.runsDir)) return [];
     return readdirSync(this.runsDir)
       .filter((name) => /^verify_[a-f0-9]{16}\.json$/.test(name))
@@ -344,8 +350,7 @@ export class VerificationManager {
         }
       })
       .filter((item): item is VerificationRunSummary => item !== null)
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-      .slice(0, Math.min(200, Math.max(1, Math.trunc(limit))));
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id));
   }
 
   checkpoint(run: VerificationRun): VerificationRun {

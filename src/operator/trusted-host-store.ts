@@ -4,7 +4,7 @@ import {
   readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { operatorStateOutsideProjects, scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
+import { hasCurrentToolSurface, operatorStateOutsideProjects, scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
 
 export interface TrustedHostIntent {
   schemaVersion: 1;
@@ -175,6 +175,7 @@ export class TrustedHostStore {
 
   createPending(intent: TrustedHostIntent): void {
     if (intent.schemaVersion !== 1 || intent.instanceId !== intent.identity.instanceId ||
+        !hasCurrentToolSurface(intent.tuple, intent.identity) ||
         intent.scopeHash !== scopeDigest(intent.tuple, intent.identity) ||
         intent.consumedAt !== undefined || intent.expiresAt <= this.now() ||
         intent.expiresAt - intent.createdAt > 600_000 || intent.createdAt > this.now() ||
@@ -191,6 +192,7 @@ export class TrustedHostStore {
     const value = readPrivateJson<TrustedHostIntent>(path, this.uid);
     if (value.schemaVersion !== 1 || value.requestId !== requestId ||
         value.consumedAt !== undefined || value.expiresAt <= this.now() ||
+        !hasCurrentToolSurface(value.tuple, value.identity) ||
         value.scopeHash !== scopeDigest(value.tuple, value.identity)) return null;
     return value;
   }
@@ -254,7 +256,8 @@ export class TrustedHostStore {
   }
 
   validateGrant(identity: ConsentIdentity, tuple: FleetProfileTuple): boolean {
-    if (identity.authMode === 'none' || this.currentRevocationGeneration(identity) !== identity.revocationGeneration) return false;
+    if (identity.authMode === 'none' || !hasCurrentToolSurface(tuple, identity) ||
+        this.currentRevocationGeneration(identity) !== identity.revocationGeneration) return false;
     const grant = this.readGrantByScope(scopeDigest(tuple, identity));
     return grant !== null && grant.instanceId === identity.instanceId;
   }

@@ -1,5 +1,7 @@
 # Feature inventory — evidence at main 8c00b15 (2026-11-10)
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 **Assessment:** `working` = implemented and directly testable, not production certified; `partial` = implemented but external setup, operational proof or stated scope missing; `dead/broken` only when reproduced, otherwise **[UNVERIFIED]**. Source citations use `path:line`. Maturity: 1 prototype, 2 guarded, 3 tested, 4 operationally qualified, 5 proven SLO + independent review. Test presence is not coverage percentage.
 
 | Feature | Location / evidence | Status | LLM or script? | Test evidence | Documented? | Maturity | Notes / risks |

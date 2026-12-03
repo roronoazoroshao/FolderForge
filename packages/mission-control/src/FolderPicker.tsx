@@ -20,15 +20,17 @@ export function FolderPicker(props: {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
 
-  const load = useCallback(async (path?: string) => {
+  const load = useCallback(async (path?: string, offset = 0) => {
     setBusy(true);
     setError(null);
     try {
       const result = await api<BrowseResult>('/fs/browse', {
         method: 'POST',
-        body: path ? { path } : {},
+        body: path ? { path, offset } : { offset },
       });
-      setBrowse(result);
+      setBrowse(previous => offset > 0 && previous?.path === result.path
+        ? { ...result, directories: [...previous.directories, ...result.directories] }
+        : result);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -98,6 +100,12 @@ export function FolderPicker(props: {
             </ul>
           )}
         </div>
+
+        {browse && typeof browse.nextOffset === 'number' ? (
+          <Button size="sm" variant="subtle" disabled={busy} onClick={() => void load(browse.path, browse.nextOffset!)}>
+            Load more folders ({browse.directories.length} of {browse.total})
+          </Button>
+        ) : null}
 
         {creating ? (
           <div className="flex gap-2">

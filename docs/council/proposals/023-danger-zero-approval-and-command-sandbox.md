@@ -1,5 +1,7 @@
 # Proposal 023: ratify zero-approval danger mode with fail-closed command sandboxing
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 - Author role: Security / QA / DX council
 - Date: 2026-10-04
 - Status: implemented; maintainer ratification pending

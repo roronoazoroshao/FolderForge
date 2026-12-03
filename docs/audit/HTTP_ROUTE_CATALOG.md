@@ -1,5 +1,7 @@
 # Dashboard and MCP HTTP route inventory
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 Baseline `main@8c00b15` (2026-11-10). **Static extraction** from `src/dashboard/server.ts:936-3024`, not a generated OpenAPI definition. Inputs and output JSON schemas are not centralized; inspect the cited handler (normally the next 20–70 lines) before calling. Methods and exact patterns in the source win over this extract. For remote MCP, see `src/server/transports/http.ts:595-715` and `src/openai/responses-http.ts:97-134`.
 
 **Authorization:** Dashboard owner/auth checks are middleware- and route-dependent; never infer that GET is public or that a POST is safe. Privileged Fleet owner endpoints require verified bearer/loopback origin or SSH proof (`src/dashboard/server.ts:950-1028`). Policy/approvals apply to governed tool invocation (`src/tools/registry.ts:529-600`). For exact request bodies, response codes and identity constraints inspect source. This catalog does not grant an endpoint any permission.

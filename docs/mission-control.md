@@ -20,6 +20,22 @@ It does not create a second execution path.
 - recent governed audit activity; and
 - aggregate counts for the dashboard summary.
 
+Task and verification summaries are independently paginated. Call
+`GET /mission-control?taskOffset=100&verificationOffset=100` to request the next
+100-item pages, using each returned `taskPage.nextOffset` and
+`verificationPage.nextOffset` until null. Each metadata envelope includes
+`total`, `count`, `offset`, `truncated` and `nextOffset`. All summary task,
+running/paused-task, verification, issue and proof-pack counts describe the
+complete authorized inventory, not only the returned pages. These are
+live snapshots rather than a locked multi-request transaction.
+
+The owner Folder Picker uses authenticated `POST /fs/browse` with
+`{ "path": "<allowed directory>", "offset": 0 }`. It returns up to 200
+authorized sibling directories alongside the same paging envelope. Select
+**Load more** to append additional results, or pass `nextOffset` in another
+request. Folder visibility, path checks and owner-approved roots remain
+enforced; page size is not an inventory limit.
+
 Active-call records contain only tool metadata and argument **keys**. FolderForge
 does not retain raw argument values in the active-call inventory. The inventory
 is process-local and disappears when a call completes or the server restarts.
@@ -113,7 +129,9 @@ The four `/operator/config*` routes are no longer available. The runtime does no
 load or enforce the old quota settings file, and migration leaves its bytes and
 any lock untouched. No settings UI can create an artificial usage or inventory
 limit. The supported terminal timeout/output settings above, authentication,
-owner consent, audit and emergency write freeze are unchanged.
+owner consent, audit and emergency write freeze are unchanged. The wider
+`vibe-lite` selected tool surface requires a fresh signed owner grant for
+existing Trusted Host approvals, not automatic grant expansion.
 
 ## Operator endpoints
 

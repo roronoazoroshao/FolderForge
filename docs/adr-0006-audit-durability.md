@@ -7,7 +7,7 @@
 
 ## Context
 
-FolderForge records tool calls, policy decisions, approvals, rate-limit events,
+FolderForge records tool calls, policy decisions, approvals,
 and outcomes in an append-only JSONL audit log. Historically, audit append
 failures were logged as warnings and execution continued. That behavior preserved
 local availability but allowed a HIGH- or CRITICAL-risk action to run without
@@ -71,7 +71,7 @@ continue.
 | Startup/append finds a torn final JSONL record (crash-interrupted write) | Torn bytes are quarantined to `audit.v2.torn-<timestamp>.jsonl`; the chain resumes from the last complete record with an in-chain `audit_repair` marker; the startup/call proceeds | Repaired before execution   | None required; inspect the quarantine file               |
 | Startup finds any other malformed or modified JSONL                      | Required startup/call fails with `AUDIT_UNAVAILABLE`                                                                                                                               | Not started                 | Preserve and repair or migrate the evidence file         |
 | Initial call-event write                                                 | Tool returns `AUDIT_UNAVAILABLE`                                                                                                                                                   | Not started                 | Repair storage; a later call is safe                     |
-| Policy, approval, or rate-limit event write                              | Tool returns `AUDIT_UNAVAILABLE`                                                                                                                                                   | Not started                 | Repair storage; a later call is safe                     |
+| Policy or approval event write                              | Tool returns `AUDIT_UNAVAILABLE`                                                                                                                                                   | Not started                 | Repair storage; a later call is safe                     |
 | Terminal result/error write after handler starts                         | Tool returns `AUDIT_OUTCOME_UNCERTAIN`                                                                                                                                             | Completed or may be partial | Do not retry automatically                               |
 | Any best-effort write                                                    | Warning and in-memory event                                                                                                                                                        | Unchanged                   | Operator decides whether degraded evidence is acceptable |
 

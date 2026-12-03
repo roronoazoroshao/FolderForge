@@ -208,6 +208,48 @@ describe('WorkspaceCapsuleManager', () => {
     expect(reloaded.get(capsule.id)?.limits).not.toHaveProperty('maxMutations');
   });
 
+  it('preserves a legacy complete deny and read-only authority when retiring zero count settings', () => {
+    const projectRoot = root();
+    const capsules = manager(projectRoot);
+    const blocked = capsules.create({ workspaceRoot: projectRoot, principalId: 'principal:blocked', profile: 'develop' });
+    const reader = capsules.create({ workspaceRoot: projectRoot, principalId: 'principal:reader', profile: 'develop' });
+    const path = join(projectRoot, '.folderforge', 'capsules.json');
+    const legacy = JSON.parse(readFileSync(path, 'utf8'));
+    for (const capsule of legacy.capsules) {
+      capsule.limits.maxCalls = capsule.id === blocked.id ? 0 : 100;
+      capsule.limits.maxMutations = capsule.id === reader.id ? 0 : 100;
+    }
+    legacy.digest = `sha256:${createHash('sha256').update(JSON.stringify(legacy.capsules)).digest('hex')}`;
+    writeFileSync(path, JSON.stringify(legacy));
+    const read = { name: 'file_read', risk: 'LOW' as const, mutates: false, args: {} };
+    const mutate = { name: 'file_write', risk: 'MEDIUM' as const, mutates: true, args: {} };
+    let migrated = manager(projectRoot);
+    const blockedPrincipal = principal(projectRoot, { id: blocked.principalId });
+    const readerPrincipal = principal(projectRoot, { id: reader.principalId });
+    expect(migrated.describe()).toMatchObject({ total: 2, active: 1, blocked: 1 });
+    expect(migrated.check(blockedPrincipal, projectRoot, read).kind).toBe('deny');
+    expect(migrated.check(blockedPrincipal, projectRoot, mutate).kind).toBe('deny');
+    expect(migrated.check(readerPrincipal, projectRoot, read).kind).toBe('allow');
+    expect(migrated.check(readerPrincipal, projectRoot, mutate).kind).toBe('deny');
+    expect(() => migrated.reserve(blocked.id, false)).toThrow();
+    expect(() => migrated.reserve(reader.id, true)).toThrow();
+    migrated.reserve(reader.id, false);
+    migrated = manager(projectRoot);
+    expect(migrated.check(blockedPrincipal, projectRoot, read).kind).toBe('deny');
+    expect(migrated.check(readerPrincipal, projectRoot, mutate).kind).toBe('deny');
+    expect(migrated.get(blocked.id)?.limits).not.toHaveProperty('maxCalls');
+    expect(migrated.get(reader.id)?.limits).not.toHaveProperty('maxMutations');
+  });
+
+  it('rejects legacy zero count creation inputs instead of silently broadening the requested authority', () => {
+    const projectRoot = root();
+    const capsules = manager(projectRoot);
+    const input = { workspaceRoot: projectRoot, principalId: 'principal:blocked', profile: 'develop' as const };
+    expect(() => capsules.create({ ...input, limits: { maxCalls: 0 } as never })).toThrow(/authority|authorization/i);
+    expect(() => capsules.create({ ...input, limits: { maxMutations: 0 } as never })).toThrow(/authority|authorization/i);
+    expect(capsules.list()).toEqual([]);
+  });
+
   it('retains observe, expiry, and revoke enforcement at reservation', () => {
     vi.useFakeTimers();
     const projectRoot = root();
