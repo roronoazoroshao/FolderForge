@@ -46,6 +46,10 @@ function isMatchingResponse(value: unknown, id: number): value is BridgeResponse
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_TIMEOUT_MS = 10_000;
+// Bound one wire frame before UTF-8 decoding or JSON parsing. This permits the
+// bridge's existing 20 MiB PNG capture plus base64 and JSON overhead. It is a
+// per-message integrity/memory guard, not a count limit on runtime operations.
+const MAX_RESPONSE_FRAME_BYTES = 32 * 1024 * 1024;
 
 export class GodotRuntime {
   private readonly host: string;
@@ -136,7 +140,9 @@ export class GodotRuntime {
   ): Promise<GodotRuntimeResult<unknown>> {
     return new Promise((resolvePromise) => {
       const socket = new Socket();
-      let buffer = '';
+      let frame = Buffer.alloc(0);
+      let frameBytes = 0;
+      const decoder = new TextDecoder('utf-8', { fatal: true });
       let settled = false;
       const id = Math.floor(Math.random() * 1e9);
 
@@ -153,24 +159,41 @@ export class GodotRuntime {
         timeoutMs
       );
 
-      socket.setEncoding('utf8');
-
       socket.on('connect', () => {
         socket.write(`${JSON.stringify({ id, op, params })}\n`);
       });
 
-      socket.on('data', (chunk: string) => {
-        buffer += chunk;
-        let nl: number;
-        while ((nl = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, nl).trim();
-          buffer = buffer.slice(nl + 1);
-          if (!line) continue;
+      socket.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        let offset = 0;
+        while (offset < chunk.length) {
+          const nl = chunk.indexOf(0x0a, offset);
+          const end = nl === -1 ? chunk.length : nl;
+          const needed = frameBytes + end - offset;
+          if (needed > MAX_RESPONSE_FRAME_BYTES) {
+            finish({ ok: false, error: `Godot runtime response frame exceeds ${MAX_RESPONSE_FRAME_BYTES} bytes (${op})` });
+            return;
+          }
+          if (needed > frame.length) {
+            // Geometric growth avoids repeatedly copying an entire partial
+            // response on each TCP chunk; allocated capacity stays bounded.
+            const grown = Buffer.allocUnsafe(Math.min(MAX_RESPONSE_FRAME_BYTES, Math.max(4096, needed, frame.length * 2)));
+            frame.copy(grown, 0, 0, frameBytes);
+            frame = grown;
+          }
+          chunk.copy(frame, frameBytes, offset, end);
+          frameBytes = needed;
+          if (nl === -1) return; // incomplete frames never reach the parser
+          offset = nl + 1;
+          const bytes = frame.subarray(0, frameBytes);
+          frameBytes = 0;
           let msg: unknown;
           try {
+            const line = decoder.decode(bytes).trim();
+            if (!line) continue;
             msg = JSON.parse(line);
           } catch {
-            continue; // ignore non-JSON noise
+            continue; // ignore malformed UTF-8/JSON, not replacement characters
           }
           // Only a response with the exact request ID and an explicit boolean
           // outcome can settle the operation. This is correlation, not authentication.

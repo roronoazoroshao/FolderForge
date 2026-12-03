@@ -13,16 +13,88 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { defineTool } from './registry.js';
-import type { ToolDefinition } from '../core/types.js';
+import type { ToolContext, ToolDefinition } from '../core/types.js';
 import { simpleDiff } from './diff-util.js';
-import { openWorkspaceRootHandle, supportsWorkspaceRootHandlePlatform } from '../workspace/workspace-root-handle.js';
+import { openWorkspaceRootHandle, supportsWorkspaceRootHandlePlatform, type WorkspaceRootHandle } from '../workspace/workspace-root-handle.js';
 
 const TEXT_LIMIT = 2_000_000;
+// Errors from the descriptor authority checks, rather than an individual
+// unavailable/unsafe leaf, invalidate every byte already read in a batch.
+const MANAGED_READ_FATAL_ERRORS = new Set([
+  'WORKSPACE_ROOT_ATTACHMENT_CHANGED',
+  'WORKSPACE_ROOT_FD_UNAVAILABLE',
+  'WORKSPACE_ROOT_HANDLE_CLOSED',
+  'Tool call cancelled before result delivery.',
+]);
 
 function isProbablyBinary(buf: Buffer): boolean {
   const len = Math.min(buf.length, 8000);
   for (let i = 0; i < len; i++) if (buf[i] === 0) return true;
   return false;
+}
+
+function closeReadHandles(handles: WorkspaceRootHandle[]): void {
+  let cleanupError: unknown;
+  let failed = false;
+  for (const handle of handles.reverse()) {
+    try { handle.close(); } catch (error) {
+      if (!failed) cleanupError = error;
+      failed = true;
+    }
+  }
+  if (failed) throw cleanupError;
+}
+
+/** Keep every successful managed read's directory identity through the final
+ * broker await. Per-file diagnostics cannot turn an authority failure into a
+ * partial successful batch. The callback is synchronous; neither path policy
+ * nor descriptor-backed I/O yields between the two broker checks. */
+async function withManagedFileReads<T>(ctx: ToolContext, read: (readFile: (path: string) => Buffer) => T): Promise<T> {
+  const attachment = ctx.control?.workspaceAttachment;
+  if (!attachment) throw new Error('WORKSPACE_BINDING_STALE');
+  const before = await attachment();
+  const grant = { canonicalRoot: before.canonicalRoot, workspaceFingerprint: before.workspaceFingerprint };
+  if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  const open = () => openWorkspaceRootHandle(grant, () => {
+    if (ctx.container.projectRoot() !== grant.canonicalRoot) {
+      throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    }
+    if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
+  });
+  // Eagerly check the root outside the batch's per-file catch, even when
+  // every requested path is denied or the batch is empty.
+  const root = open();
+  const handles: WorkspaceRootHandle[] = [root];
+  let first = true;
+  try {
+    const result = read(rawPath => {
+      // Derive the lexical name, never a canonicalized alias. Reapply the
+      // ordinary policy after the broker await before opening any leaf.
+      ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
+      const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, rawPath));
+      if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
+        throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+      }
+      const handle = first ? root : open();
+      first = false;
+      try {
+        const bytes = handle.readRelativeLeaf(leaf);
+        if (handle !== root) handles.push(handle);
+        return bytes;
+      } catch (error) {
+        if (handle !== root) handle.close();
+        throw error;
+      }
+    });
+    const after = await attachment();
+    if (after.canonicalRoot !== grant.canonicalRoot || after.workspaceFingerprint !== grant.workspaceFingerprint) {
+      throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    }
+    for (const handle of handles) handle.assertCurrent();
+    return result;
+  } finally {
+    closeReadHandles(handles);
+  }
 }
 
 interface ContextDiagnostic {
@@ -150,40 +222,11 @@ export function fileTools(): ToolDefinition[] {
       handler: async (args, ctx) => {
         const rawPath = String(args.path);
         const abs = ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
-        // Derive the requested lexical path, never a canonicalized symlink
-        // target. Managed Linux reads require the held-root backend for every
-        // relative component; other platforms keep the existing logical policy.
-        const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, rawPath));
-        const attachment = ctx.control?.workspaceAttachment;
         let buf: Buffer;
         let size: number;
-        if (attachment && supportsWorkspaceRootHandlePlatform()) {
-          if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
-            throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
-          }
-          const before = await attachment();
-          const grant = { canonicalRoot: before.canonicalRoot, workspaceFingerprint: before.workspaceFingerprint };
-          if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
-          // The broker await can permit other work to advance. Reapply the
-          // ordinary path policy before the descriptor-backed I/O.
-          ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
-          const handle = openWorkspaceRootHandle(grant, () => {
-            if (ctx.container.projectRoot() !== grant.canonicalRoot) {
-              throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
-            }
-            if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
-          });
-          try {
-            buf = handle.readRelativeLeaf(leaf);
-            size = buf.length;
-            const after = await attachment();
-            if (after.canonicalRoot !== grant.canonicalRoot || after.workspaceFingerprint !== grant.workspaceFingerprint) {
-              throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
-            }
-            handle.assertCurrent();
-          } finally {
-            handle.close();
-          }
+        if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          buf = await withManagedFileReads(ctx, read => read(rawPath));
+          size = buf.length;
           // A failed descriptor or broker check above must never fall back to
           // the ordinary pathname reader on supported managed paths.
         } else {
@@ -225,26 +268,33 @@ export function fileTools(): ToolDefinition[] {
       handler: async (args, ctx) => {
         const paths = (args.paths as string[]).slice(0, Number(args.maxFiles ?? 25));
         const maxBytes = Number(args.maxBytes ?? 500_000);
-        let total = 0;
-        const out: Record<string, string> = {};
-        for (const p of paths) {
-          try {
-            const abs = ctx.container.policy.path.resolveSafe(p, ctx.projectRoot);
-            const buf = readFileSync(abs);
-            if (isProbablyBinary(buf)) {
-              out[p] = '[binary file omitted]';
-              continue;
+        const managed = ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform();
+        const readBatch = (readFile: (path: string) => Buffer) => {
+          let total = 0;
+          const out: Record<string, string> = {};
+          for (const p of paths) {
+            try {
+              const buf = readFile(p);
+              if (isProbablyBinary(buf)) {
+                out[p] = '[binary file omitted]';
+                continue;
+              }
+              if (total + buf.length > maxBytes) {
+                out[p] = '[skipped: byte budget exceeded]';
+                continue;
+              }
+              total += buf.length;
+              out[p] = ctx.container.policy.secret.redact(buf.toString('utf8'));
+            } catch (err) {
+              if (managed && err instanceof Error && MANAGED_READ_FATAL_ERRORS.has(err.message)) throw err;
+              out[p] = `[error: ${String(err)}]`;
             }
-            if (total + buf.length > maxBytes) {
-              out[p] = '[skipped: byte budget exceeded]';
-              continue;
-            }
-            total += buf.length;
-            out[p] = ctx.container.policy.secret.redact(buf.toString('utf8'));
-          } catch (err) {
-            out[p] = `[error: ${String(err)}]`;
           }
-        }
+          return out;
+        };
+        const out = managed
+          ? await withManagedFileReads(ctx, readBatch)
+          : readBatch(p => readFileSync(ctx.container.policy.path.resolveSafe(p, ctx.projectRoot)));
         return { ok: true, data: { files: out } };
       },
     }),

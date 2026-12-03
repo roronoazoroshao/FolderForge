@@ -43,13 +43,124 @@ function fixture() {
   const read = (path: string, workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => grant,
     args: Record<string, unknown> = {}) =>
     registry.callAgent('file_read', { path, ...args }, { principal, workspaceAttachment });
+  const readMany = (paths: string[], workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => grant,
+    args: Record<string, unknown> = {}) =>
+    registry.callAgent('file_read_many', { paths, ...args }, { principal, workspaceAttachment });
   const replace = () => {
     renameSync(root, join(parent, 'previous'));
     mkdirSync(root);
     writeFileSync(join(root, 'safe.txt'), 'replacement sentinel must never be delivered');
   };
-  return { parent, root, grant, registry, principal, read, replace };
+  return { parent, root, grant, registry, principal, read, readMany, replace };
 }
+
+describe.skipIf(!supportsBackend)('managed file_read_many via held workspace descriptors', () => {
+  it('keeps per-file diagnostics, secret redaction, binary and payload semantics without following aliases', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, 'safe.txt'), join(h.root, 'alias'));
+    symlinkSync(join(h.root, 'nested'), join(h.root, 'nested-alias'), 'dir');
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    const paths = ['safe.txt', join(h.root, 'nested', 'safe.txt'), 'secret.txt', 'binary', 'alias', 'nested-alias/safe.txt', 'missing', '.env'];
+    const result = await h.readMany(paths);
+    expect(result).toMatchObject({ ok: true, data: { files: {
+      'safe.txt': 'authoritative sentinel\nsecond line',
+      [paths[1]!]: 'nested content',
+      'secret.txt': 'password= [REDACTED]',
+      binary: '[binary file omitted]',
+      alias: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF'),
+      'nested-alias/safe.txt': expect.stringContaining('WORKSPACE_ROOT_UNSAFE_DIRECTORY'),
+      missing: expect.stringContaining('error:'),
+      '.env': expect.stringContaining('denied by policy'),
+    } } });
+    expect(await h.registry.call('file_read_many', { paths: ['alias'] })).toMatchObject({ ok: true, data: { files: { alias: 'authoritative sentinel\nsecond line' } } });
+    expect(await h.readMany(['safe.txt'], undefined, { maxBytes: 1 })).toMatchObject({ ok: true, data: { files: { 'safe.txt': '[skipped: byte budget exceeded]' } } });
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('refuses a root replaced during the initial broker check', async () => {
+    const h = fixture();
+    const result = await h.readMany(['safe.txt'], async () => { h.replace(); return h.grant; });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+    expect(JSON.stringify(result)).not.toContain('sentinel');
+  });
+
+  it('withholds every prior result if authority is revoked at the post-read broker check', async () => {
+    const h = fixture();
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.readMany(['safe.txt', 'nested/safe.txt'], async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(JSON.stringify(result)).not.toContain('authoritative sentinel');
+    expect(JSON.stringify(result)).not.toContain('nested content');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('rechecks every read directory chain, including the first, after the post-read broker await', async () => {
+    const h = fixture();
+    let checks = 0;
+    const result = await h.readMany(['nested/deep/safe.txt', 'safe.txt'], async () => {
+      if (++checks === 2) {
+        renameSync(join(h.root, 'nested'), join(h.parent, 'moved'));
+        mkdirSync(join(h.root, 'nested'));
+      }
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+    expect(JSON.stringify(result)).not.toContain('deep content');
+    expect(JSON.stringify(result)).not.toContain('authoritative sentinel');
+  });
+
+  it('withholds accumulated bytes when an intermediate authority check reports drift even if the path is restored later', async () => {
+    const h = fixture();
+    const original = join(h.root, 'nested');
+    const moved = join(h.parent, 'moved');
+    const originalOpen = fs.openSync;
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let swapped = false;
+    let checks = 0;
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+      const fd = originalOpen(path, flags, mode);
+      if (!swapped && typeof path === 'string' && path.startsWith('/proc/self/fd/') && path.endsWith('/nested')) {
+        renameSync(original, moved);
+        mkdirSync(original);
+        swapped = true;
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await h.readMany(['safe.txt', 'nested/safe.txt'], async () => {
+        if (++checks === 2 && swapped) {
+          rmSync(original, { recursive: true });
+          renameSync(moved, original);
+        }
+        return h.grant;
+      });
+      expect(swapped).toBe(true);
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+      expect(JSON.stringify(result)).not.toContain('authoritative sentinel');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('allows explicit batches beyond the former usage quota and closes held descriptors on completion', async () => {
+    const h = fixture();
+    const paths = Array.from({ length: 66 }, (_, i) => `nested/read-${i}`);
+    paths.forEach(path => writeFileSync(join(h.root, path), path));
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.readMany(paths, async () => { checks++; return h.grant; }, { maxFiles: paths.length });
+    expect(result).toMatchObject({ ok: true, data: { files: Object.fromEntries(paths.map(path => [path, path])) } });
+    expect(checks).toBe(2);
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+  });
+});
 
 describe.skipIf(!supportsBackend)('managed direct-leaf file_read via held root descriptor', () => {
   it('preserves text, offset, secret redaction, binary schema and absolute lexical leaf reads', async () => {
