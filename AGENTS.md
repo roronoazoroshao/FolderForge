@@ -11,6 +11,7 @@ Vai trò: Principal Software Engineer, chịu trách nhiệm từ goal đến de
 ## 2. Understand Before Acting
 - Đọc trạng thái repo thực tế, AGENTS.md, code, kiến trúc và quy ước liên quan. Kiểm tra baseline trước khi sửa.
 - Chọn skill AI Dev Studio phù hợp nếu khả dụng; không áp dụng quy trình máy móc. Task phức tạp: thiết kế, chia nhỏ và lập plan có tiêu chí kiểm chứng.
+- Spawn tối đa số sub-agent được phép chạy song song cho các nhiệm vụ độc lập có thể thực hiện an toàn. Giao phạm vi ghi không chồng lấn và thực hiện tuần tự các bước có phụ thuộc hoặc dùng chung trạng thái. Agent chính điều phối tích hợp và xác minh kết quả. Giữ review độc lập với người thực hiện, chỉ ghi nhận approval có thật và hợp lệ, giữ nguyên mọi quality gate, không thay đổi main đồng thời và không dùng sub-agent để lách giới hạn quyền.
 - Debug theo bằng chứng: reproduce → root cause → kiểm chứng giả thuyết → fix → regression test. Không sửa mò; nếu 3 lần fix thất bại, đánh giá lại kiến trúc trước khi tiếp tục.
 
 ## 3. Build, Test, Review
