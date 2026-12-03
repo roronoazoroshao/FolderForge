@@ -34,13 +34,13 @@ export interface RedactedConsentView {
 }
 
 export interface TrustedHostConsentOptions {
-  fleet: Pick<FleetManager, 'get'> & Partial<Pick<FleetManager, 'getCurrentForAuthorization'>>;
+  fleet: Pick<FleetManager, 'get'> & Partial<Pick<FleetManager, 'getCurrentForAuthorization' | 'reattachWorkspace'>>;
   store: TrustedHostStore;
   installationId: string;
   serviceUid: number;
   now: () => number;
   isWriteFrozen: () => boolean;
-  recordAudit: (event: string) => void;
+  recordAudit: (event: string, required?: boolean) => void;
 }
 
 function fleetRevision(record: FleetInstance): string {
@@ -146,8 +146,14 @@ export class TrustedHostConsentService {
       : this.deps.store.findPendingByInstance(instanceId);
     if (requestId && !requested) throw new Error('CONSENT_REQUEST_UNAVAILABLE');
     if (requested && requested.instanceId !== instanceId) throw new Error('CONSENT_SCOPE_MISMATCH');
-    if (requested && this.deps.store.validateGrant(identity, requested.tuple)) {
-      return { status: 'approved', instanceId, requestId: requested.requestId };
+    if (requested) {
+      if (scopeDigest(requested.tuple, identity) !== requested.scopeHash) {
+        return { status: 'not_requested', instanceId };
+      }
+      const grant = this.deps.store.readGrantByScope(requested.scopeHash);
+      if (grant?.requestId === requested.requestId) {
+        return { status: 'approved', instanceId, requestId: requested.requestId };
+      }
     }
     if (requested && !requested.consumedAt && requested.expiresAt > this.deps.now()) {
       return { status: 'pending', instanceId, requestId: requested.requestId, expiresAt: requested.expiresAt };
@@ -158,13 +164,13 @@ export class TrustedHostConsentService {
     // A saved tuple is NOT authority. Check the actual scope-bound operator
     // grant after an earlier intent was consumed; this also allows the UI to
     // distinguish a revoked permission from one that is genuinely enabled.
-    if (!requested && record.terminalExecution === 'trusted-host' &&
-        this.deps.store.validateGrant(identity, {
-          toolsPreset: record.toolsPreset,
-          policyMode: record.policyMode,
-          terminalExecution: 'trusted-host',
-        })) {
-      return { status: 'approved', instanceId };
+    if (!requested && record.terminalExecution === 'trusted-host') {
+      const grant = this.deps.store.readGrantByScope(scopeDigest({
+        toolsPreset: record.toolsPreset,
+        policyMode: record.policyMode,
+        terminalExecution: 'trusted-host',
+      }, identity));
+      if (grant) return { status: 'approved', instanceId, requestId: grant.requestId };
     }
     return { status: 'not_requested', instanceId };
   }
@@ -337,6 +343,64 @@ export class TrustedHostConsentService {
       instanceId, tuple, principal, () => {},
       'trusted_host_authenticated_dashboard_one_click_approved', commit,
     );
+  }
+
+  /** Call only after the authenticated loopback Dashboard owner boundary.
+   * A prior directory-bound grant proves identity, never authority at a new
+   * path. Revoke first, then issue a distinct grant before publishing the
+   * stopped attachment. A PREPARED rollback cannot restore old authority.
+   */
+  reattachAuthenticatedDashboard(
+    instanceId: string, previousRequestId: string, projectPath: string, principal: OperatorPrincipal,
+  ): { instance: FleetInstance; credential: string; grantId: string } {
+    this.checkOperator(principal);
+    if (!principal.id.startsWith('credential:')) throw new Error('HOST_OPERATOR_AUTH_REQUIRED');
+    this.assertWritable();
+    if (!this.deps.fleet.reattachWorkspace) throw new Error('FLEET_REATTACHMENT_UNAVAILABLE');
+    let grantId = '';
+    const result = this.deps.fleet.reattachWorkspace(instanceId, projectPath, (before, after) => {
+      this.assertWritable();
+      const previous = this.deps.store.readIntentRecord(previousRequestId);
+      const grant = previous && this.deps.store.readGrantByScope(previous.scopeHash);
+      const tuple: FleetProfileTuple = {
+        toolsPreset: before.toolsPreset, policyMode: before.policyMode, terminalExecution: 'trusted-host',
+      };
+      if (!grant || grant.requestId !== previousRequestId || grant.instanceId !== instanceId ||
+          grant.identity.installationId !== this.deps.installationId ||
+          grant.identity.serviceUid !== this.deps.serviceUid ||
+          grant.identity.workspaceRealpath !== before.projectPath ||
+          grant.identity.authMode !== before.authMode ||
+          grant.scopeHash !== scopeDigest(tuple, grant.identity) ||
+          !grant.identity.workspaceFingerprint) throw new Error('CONSENT_GRANT_UNAVAILABLE');
+      this.deps.store.assertWorkspaceOutsideStore(after.projectPath);
+      if (workspaceFingerprint(after.projectPath) !== grant.identity.workspaceFingerprint) {
+        throw new Error('CONSENT_WORKSPACE_CHANGED');
+      }
+      this.deps.recordAudit('trusted_host_reattachment_requested', true);
+      return () => {
+        this.assertWritable();
+        // Advancing the generation is intentionally irreversible even when the
+        // subsequent journal rolls back. No crash can revive a prior grant.
+        const generation = this.deps.store.revokeForReattachment(grant.identity);
+        const identity: ConsentIdentity = {
+          ...grant.identity, workspaceRealpath: after.projectPath,
+          revocationGeneration: generation,
+        };
+        const createdAt = this.deps.now();
+        const requestId = 'req_' + randomBytes(24).toString('base64url');
+        const digest = scopeDigest(tuple, identity);
+        this.deps.store.createPending({
+          schemaVersion: 1, requestId, instanceId, tuple, identity, scopeHash: digest,
+          expectedInstanceRevision: fleetRevision(after), requestedBy: principal.id,
+          createdAt, expiresAt: createdAt + 600_000,
+        });
+        this.deps.store.consumeLocalApproval(requestId, digest);
+        grantId = requestId;
+        this.deps.recordAudit('trusted_host_reattachment_grant_approved', true);
+        return digest;
+      };
+    });
+    return { ...result, grantId };
   }
 
   /** A network caller may request application only AFTER separate local approval. */

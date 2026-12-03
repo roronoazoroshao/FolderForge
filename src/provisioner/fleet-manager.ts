@@ -36,6 +36,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { canonicalCandidatePath, canonicalExistingPath, samePath } from '../core/path-identity.js';
 import { FleetProfileTransaction } from './fleet-profile-transaction.js';
 import type { TrustedHostConsentService } from '../operator/trusted-host-consent.js';
 import type { FleetProfileTuple } from '../operator/trusted-host-scope.js';
@@ -120,6 +121,8 @@ export interface FleetInstance {
   createdBy: string;
   updatedAt: string;
   lastError?: string;
+  /** Reattached workspaces always require an exact owner grant, not legacy startup opt-in. */
+  workspaceReattached?: true;
 }
 
 export interface FleetSpawnResult {
@@ -508,8 +511,8 @@ export class FleetManager {
 
   /** Detect revoked on-host grants and supervise previously running children. */
   reconcileRevokedTrustedHosts(): string[] {
-    if (this.allowTrustedHostExecution) return []; // explicit legacy startup grant, not a scoped operator grant
     const candidates = this.instances.filter((item) =>
+      (!this.allowTrustedHostExecution || item.workspaceReattached === true) &&
       item.terminalExecution === 'trusted-host' &&
       (item.state === 'running' || item.state === 'starting' || item.state === 'stopping' ||
         (item.state === 'failed' && (item.lastError === 'REVOKED_EXECUTION_UNCERTAIN_AFTER_RESTART' ||
@@ -666,13 +669,75 @@ export class FleetManager {
     }
   }
 
+  /** Owner service only: stopped, directory-bound static Fleet. Never start a child here. */
+  reattachWorkspace(
+    id: string, projectPath: string,
+    authorize: (before: FleetInstance, after: FleetInstance) => () => string,
+  ): { instance: FleetInstance; credential: string } {
+    this.recoverPendingProfile();
+    const cached = this.instances.find(item => item.id === id);
+    if (!cached) throw new Error('UNKNOWN_FLEET_INSTANCE');
+    let credential = '';
+    const updated = this.profileTransaction.commitReattachment(id, this.persistedInventorySnapshot,
+      (record, beforeYaml, inventory) => {
+        if (JSON.stringify(cached) !== JSON.stringify(record)) throw new Error('FLEET_AUTHORITY_STALE');
+        if (record.state !== 'stopped' || record.pid !== undefined || record.sessionId !== undefined ||
+            record.leaseId !== undefined || record.openAiTunnel !== undefined ||
+            record.lastError?.includes('UNCERTAIN') || record.lastError?.includes('UNVERIFIED')) {
+          throw new Error('FLEET_REATTACHMENT_NOT_QUIESCENT');
+        }
+        if (record.terminalExecution !== 'trusted-host' ||
+            (record.authMode !== 'token' && record.authMode !== 'api-key')) {
+          throw new Error('FLEET_REATTACHMENT_UNSUPPORTED');
+        }
+        try {
+          lstatSync(record.projectPath);
+          throw new Error('FLEET_OLD_WORKSPACE_EXISTS');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        if (resolve(projectPath) !== projectPath ||
+            !samePath(canonicalExistingPath(projectPath), projectPath)) throw new Error('CONSENT_WORKSPACE_CHANGED');
+        if (inventory.some(row => row.id !== id &&
+            samePath(canonicalCandidatePath(row.projectPath), projectPath))) throw new Error('FLEET_WORKSPACE_ALREADY_ATTACHED');
+        // Do not silently replace customized/ambiguous config or credentials.
+        const match = record.authMode === 'token'
+          ? /^ {4}token: ("(?:[^"\\]|\\.)*")$/m.exec(beforeYaml)
+          : /^ {6}- ("(?:[^"\\]|\\.)*")$/m.exec(beforeYaml);
+        const oldCredential = match ? JSON.parse(match[1]!) as string : undefined;
+        if (!oldCredential || sha256(oldCredential) !== record.tokenSha256 ||
+            instanceConfigYaml(record, oldCredential) !== beforeYaml) throw new Error('UNMANAGED_FLEET_YAML');
+        credential = record.authMode === 'token' ? generateToken() : generateApiKey();
+        const next: FleetInstance = {
+          ...record, projectPath, tokenSha256: sha256(credential), workspaceReattached: true,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+        const approvedDigest = authorize(record, next);
+        return {
+          updated: next, afterYaml: instanceConfigYaml(next, credential),
+          approvedDigest, fenceBefore: { ...record, workspaceReattached: true },
+        };
+      });
+    Object.assign(cached, updated);
+    this.recordProfileCommit(updated);
+    return { instance: cloneInstance(updated), credential };
+  }
+
   private recoverPendingProfile(): void {
     if (!existsSync(resolve(dirname(this.statePath), 'fleet-profile.journal'))) return;
     this.profileTransaction.recoverBeforeReadOrStart();
     this.load();
   }
 
-  create(input: {
+  create(input: Parameters<FleetManager['createUnlocked']>[0]): ReturnType<FleetManager['createUnlocked']> {
+    this.recoverPendingProfile();
+    return this.profileTransaction.runGuardedMutation(() => {
+      this.assertInventoryBeforePersist();
+      return this.createUnlocked(input);
+    });
+  }
+
+  private createUnlocked(input: {
     projectPath: string;
     name?: string;
     port?: number;
@@ -792,7 +857,7 @@ export class FleetManager {
     this.assertSavedProfile(record);
     if (record.terminalExecution === 'trusted-host') {
       if (record.authMode === 'none') throw new Error('TRUSTED_HOST_AUTH_REQUIRED');
-      if (!this.allowTrustedHostExecution) {
+      if (!this.allowTrustedHostExecution || record.workspaceReattached === true) {
         const consent = this.trustedHostConsent ?? this.consentResolver?.();
         if (!consent) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
         consent.assertAuthorized(record.id, {
@@ -1001,7 +1066,11 @@ export class FleetManager {
     });
   }
 
-  setAuth(
+  setAuth(id: string, input: Parameters<FleetManager['setAuthUnlocked']>[1]): ReturnType<FleetManager['setAuthUnlocked']> {
+    return this.withFleetProfileLock(id, () => this.setAuthUnlocked(id, input));
+  }
+
+  private setAuthUnlocked(
     id: string,
     input: { mode: FleetAuthMode; apiKey?: string; oauth?: Partial<FleetOAuthConfig> },
   ): { instance: FleetInstance; token?: string; apiKey?: string; restartRequired: boolean } {
@@ -1093,7 +1162,7 @@ export class FleetManager {
     // The tunnel supervisor spawns a second MCP server (not the local Fleet
     // process). Revalidate scoped host permission before inheriting its YAML.
     this.assertSavedProfile(record);
-    if (record.terminalExecution === 'trusted-host' && !this.allowTrustedHostExecution) {
+    if (record.terminalExecution === 'trusted-host' && (!this.allowTrustedHostExecution || record.workspaceReattached === true)) {
       const consent = this.trustedHostConsent ?? this.consentResolver?.();
       if (!consent) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
       consent.assertAuthorized(record.id, {
@@ -1367,12 +1436,13 @@ export class FleetManager {
       const fingerprint = (value: FleetInstance) => JSON.stringify([
         value.toolsPreset, value.policyMode, value.terminalExecution,
         value.authMode, value.updatedAt, value.autoRestart, value.tokenSha256,
-        value.oauth,
+        value.oauth, value.projectPath, value.workspaceReattached,
       ]);
       if (!cached) throw new Error(`Unknown fleet instance: ${id}`);
       if (!recorded || fingerprint(recorded) !== fingerprint(cached)) {
         throw new Error('FLEET_PROFILE_STALE_WRITER');
       }
+      this.assertDeletionInventoryCurrent();
       return action();
     });
   }
@@ -1976,7 +2046,18 @@ export class FleetManager {
     );
   }
 
+  private assertInventoryBeforePersist(): void {
+    if (this.persistedInventorySnapshot === '[]' && !lstatSync(this.statePath, { throwIfNoEntry: false })) return;
+    this.assertDeletionInventoryCurrent();
+  }
+
   private persist(): void {
+    if (this.profileTransaction.mutationLockHeld) return this.persistLocked();
+    this.profileTransaction.runGuardedMutation(() => this.persistLocked());
+  }
+
+  private persistLocked(): void {
+    this.assertInventoryBeforePersist();
     mkdirSync(dirname(this.statePath), { recursive: true });
     const tmp = `${this.statePath}.${randomUUID().slice(0, 8)}.tmp`;
     const state: PersistedFleetState = { schemaVersion: 1, instances: this.instances };

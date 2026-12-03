@@ -226,10 +226,10 @@ export class Container {
         serviceUid: uid,
         now: Date.now,
         isWriteFrozen: () => this.missionControl.isWriteFreezeActive(),
-        recordAudit: (event) => this.audit.record({
+        recordAudit: (event, required = false) => this.audit.record({
           type: 'dashboard_action', summary: event,
           detail: { source: 'trusted_host_operator_consent' },
-        }),
+        }, { required }),
       });
     } catch (error) {
       // A failed grant initialization must never elevate, and must not crash other features.

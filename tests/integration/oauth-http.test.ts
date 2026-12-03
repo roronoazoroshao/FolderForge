@@ -123,11 +123,17 @@ async function signToken(options: {
   expiresInSeconds?: number;
   notBeforeSeconds?: number;
   tokenType?: string;
+  roles?: string[];
+  organizationId?: string;
+  teamIds?: string[];
 }): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({
     scope: (options.scopes ?? ['folderforge:read']).join(' '),
     client_id: options.clientId ?? 'chatgpt-test-client',
+    ...('roles' in options ? { roles: options.roles } : {}),
+    ...('organizationId' in options ? { org_id: options.organizationId } : {}),
+    ...('teamIds' in options ? { team_ids: options.teamIds } : {}),
   })
     .setProtectedHeader({
       alg: 'RS256',
@@ -385,6 +391,67 @@ describe('OAuth HTTP MCP protocol', () => {
     );
     expect((allowed.message.result as { isError?: boolean }).isError).not.toBe(true);
     expect(fixture.calls.map((call) => call.name)).toEqual(['read_test', 'write_test']);
+  });
+
+  it.each([
+    { change: 'scope downgrade', claims: { scopes: ['folderforge:read'] } },
+    { change: 'role change', claims: { roles: ['viewer'] } },
+    { change: 'organization change', claims: { organizationId: 'other-organization' } },
+    { change: 'team change', claims: { teamIds: ['other-team'] } },
+  ])('rejects legacy session authorization drift: $change', async ({ claims }) => {
+    const fixture = await startOAuthMcp();
+    const options = {
+      key: fixture.key,
+      issuer: fixture.auth.issuer,
+      audience: fixture.resource,
+      scopes: ['folderforge:read', 'folderforge:write'],
+      roles: ['agent', 'member'],
+      organizationId: 'owner-organization',
+      teamIds: ['owner-team', 'development'],
+    };
+    const initialToken = await signToken(options);
+    const initialized = await rpc(`${fixture.base}/mcp`, initialToken, 'initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'oauth-session-fixture', version: '1.0.0' },
+    }, 1);
+    expect(initialized.response.status).toBe(200);
+    const sessionId = initialized.response.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+    const sessionHeaders = { 'mcp-session-id': sessionId! };
+    const acknowledged = await fetch(`${fixture.base}/mcp`, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        authorization: `Bearer ${initialToken}`,
+        ...sessionHeaders,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    expect(acknowledged.status).toBe(202);
+    await acknowledged.text();
+
+    const changedToken = await signToken({ ...options, ...claims });
+    const denied = await rpc(`${fixture.base}/mcp`, changedToken, 'tools/call',
+      { name: 'write_test', arguments: {} }, 2, sessionHeaders);
+    expect(denied.response.status).toBe(404);
+    expect(fixture.calls).toHaveLength(0);
+
+    // A valid renewal with equivalent rights in a different order can continue
+    // the session; security context pinning must not pin the raw JWT.
+    const renewedToken = await signToken({
+      ...options,
+      expiresInSeconds: 600,
+      scopes: [...options.scopes].reverse(),
+      roles: [...options.roles].reverse(),
+      teamIds: [...options.teamIds].reverse(),
+    });
+    const allowed = await rpc(`${fixture.base}/mcp`, renewedToken, 'tools/call',
+      { name: 'write_test', arguments: {} }, 3, sessionHeaders);
+    expect(allowed.response.status).toBe(200);
+    expect((allowed.message.result as { isError?: boolean }).isError).not.toBe(true);
+    expect(fixture.calls.map(call => call.name)).toEqual(['write_test']);
   });
 
   it('uses dynamic call classification for OAuth step-up before dispatch', async () => {

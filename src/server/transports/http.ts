@@ -168,11 +168,40 @@ const MAX_JSON_BODY_BYTES = 1_048_576;
 
 interface HttpMcpSession {
   id: string;
-  principalId: string;
+  authorizationContext: string;
   server: Server;
   transport: StreamableHTTPServerTransport;
   lastUsedAt: number;
   activeRequests: number;
+}
+
+/**
+ * A legacy SDK server captures the principal at initialization. Require the
+ * same verified authorization claims on subsequent requests, not merely the
+ * same issuer/subject/client identity. A refreshed JWT with equivalent claims
+ * is compatible; changes in rights require a fresh MCP session.
+ */
+function authorizationContext(principal: ToolPrincipal): string {
+  const orderedSet = (values: string[] | undefined) =>
+    values === undefined ? undefined : [...new Set(values)].sort();
+  const snapshot = {
+    id: principal.id,
+    role: principal.role,
+    roles: orderedSet(principal.roles),
+    organizationId: principal.organizationId,
+    teamIds: orderedSet(principal.teamIds),
+    projectId: principal.projectId,
+    sessionId: principal.sessionId,
+    authMode: principal.authMode,
+    scopes: orderedSet(principal.scopes),
+    oauthClientId: principal.oauthClientId,
+    capsuleId: principal.capsuleId,
+    taskId: principal.taskId,
+    resourceMetadataUrl: principal.resourceMetadataUrl,
+    readScope: principal.readScope,
+    writeScope: principal.writeScope,
+  } satisfies Record<keyof ToolPrincipal, unknown>;
+  return JSON.stringify(snapshot);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -349,7 +378,7 @@ export async function startHttpTransport(
     });
     const session: HttpMcpSession = {
       id,
-      principalId: principal.id,
+      authorizationContext: authorizationContext(principal),
       server,
       transport,
       lastUsedAt: Date.now(),
@@ -435,7 +464,7 @@ export async function startHttpTransport(
     const requestedSessionId = sessionHeader(req);
     if (requestedSessionId) {
       const session = sessions.get(requestedSessionId);
-      if (!session || session.principalId !== principal.id) {
+      if (!session || session.authorizationContext !== authorizationContext(principal)) {
         writeJson(res, 404, {
           jsonrpc: '2.0',
           id: null,
@@ -716,7 +745,9 @@ export async function startHttpTransport(
           );
           return;
         }
-        await handleMcp(req, res, agentPrincipalFromCredential(provided));
+        // Headers on an auth-none endpoint are not credentials: never promote
+        // an unverified caller to a static-token principal.
+        await handleMcp(req, res, agentPrincipalFromCredential(authMode === 'token' ? provided : undefined));
         return;
       }
 
