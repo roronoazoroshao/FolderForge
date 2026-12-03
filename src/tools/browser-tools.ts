@@ -271,11 +271,25 @@ function decodeScreenshot(image: Extract<ToolContentBlock, { kind: 'image' }>): 
   return data;
 }
 
+/** A screenshot's rich image already carries the bytes. Keep the remaining
+ * child diagnostics without a duplicate raw MCP image in structured data
+ * (which is nested by visual_compare and browser_flow_run). Only the parent
+ * artifact store and comparator may populate the evidence fields.
+ */
+function screenshotChildData(data: unknown): unknown {
+  if (!isRecord(data)) return data;
+  const diagnostics = { ...data };
+  delete diagnostics.artifact;
+  delete diagnostics.comparison;
+  if (Array.isArray(diagnostics.content)) {
+    diagnostics.content = diagnostics.content.filter((block) => !isRecord(block) || block.type !== 'image');
+  }
+  return diagnostics;
+}
+
 function screenshotFailure(result: ToolResult, error: string): ToolResult {
   const diagnostics = result.content?.filter((block) => block.kind !== 'image');
-  const data = isRecord(result.data) && Array.isArray(result.data.content)
-    ? { ...result.data, content: result.data.content.filter((block) => !isRecord(block) || block.type !== 'image') }
-    : result.data;
+  const data = screenshotChildData(result.data);
   return { ok: false, error, data, ...(diagnostics?.length ? { content: diagnostics } : {}) };
 }
 
@@ -285,7 +299,7 @@ export function persistBrowserImage(
   sourceTool: string,
   label?: string
 ): ToolResult {
-  if (!result.ok) return result;
+  if (!result.ok) return screenshotFailure(result, result.error ?? 'Screenshot capture failed.');
   const images = result.content?.filter(
     (block): block is Extract<ToolContentBlock, { kind: 'image' }> => block.kind === 'image'
   );
@@ -308,11 +322,12 @@ export function persistBrowserImage(
     // PNG's strict put already checks a deduplicated object. Verify the
     // JPEG object's content address too; never certify a corrupt legacy blob.
     if (image.mimeType === 'image/jpeg') ctx.container.artifacts.read(artifact.id);
+    const childData = screenshotChildData(result.data);
     return {
       ...result,
-      data: isRecord(result.data)
-        ? { ...result.data, artifact }
-        : { childResult: result.data, artifact },
+      data: isRecord(childData)
+        ? { ...childData, artifact }
+        : { childResult: childData, artifact },
     };
   } catch (error) {
     return screenshotFailure(result, `Screenshot image validation or artifact persistence failed: ${String(error)}`);
@@ -390,19 +405,37 @@ const FLOW_ACTIONS = new Set([
   'browser_close',
 ]);
 
-function boundedFlowResult(result: ToolResult): Record<string, unknown> {
+function boundedFlowResult(action: string, result: ToolResult): Record<string, unknown> {
   const content = result.content?.map((block) =>
     block.kind === 'image'
       ? { kind: 'image', mimeType: block.mimeType, bytes: Buffer.byteLength(block.data, 'base64') }
       : block
   );
   const dataText = result.data === undefined ? '' : JSON.stringify(result.data);
+  let data = result.data;
+  if (dataText.length > 100_000) {
+    const truncated = { truncated: true, bytes: Buffer.byteLength(dataText), preview: dataText.slice(0, 20_000) };
+    data = truncated;
+    // These handlers attach a rich image only after validating and persisting
+    // it. Retain their artifact reference even when the accompanying child
+    // diagnostics exceed the existing bound. An unsuccessful comparison may
+    // still have a successfully captured artifact; failed captures do not.
+    if ((action === 'browser_screenshot' || action === 'browser_visual_compare') &&
+        result.content?.some((block) => block.kind === 'image') && isRecord(result.data) && isRecord(result.data.artifact)) {
+      const withArtifact = { ...truncated, artifact: result.data.artifact };
+      if (JSON.stringify(withArtifact).length <= 100_000) {
+        data = withArtifact;
+        if (action === 'browser_visual_compare' && isRecord(result.data.comparison)) {
+          const withComparison = { ...withArtifact, comparison: result.data.comparison };
+          if (JSON.stringify(withComparison).length <= 100_000) data = withComparison;
+        }
+      }
+    }
+  }
   return {
     ok: result.ok,
     ...(result.error ? { error: result.error.slice(0, 4000) } : {}),
-    ...(dataText.length <= 100_000
-      ? { data: result.data }
-      : { data: { truncated: true, bytes: Buffer.byteLength(dataText), preview: dataText.slice(0, 20_000) } }),
+    data,
     ...(content ? { content } : {}),
   };
 }
@@ -450,7 +483,7 @@ async function runBrowserFlow(
       name: raw.name ?? `${action}-${index + 1}`,
       action,
       durationMs: Date.now() - stepStart,
-      result: boundedFlowResult(result),
+      result: boundedFlowResult(action, result),
     };
     evidence.push(item);
     if (!result.ok) {

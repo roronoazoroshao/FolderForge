@@ -180,6 +180,77 @@ describe.skipIf(!supportsBackend)('held workspace root — genuine Linux direct 
   });
 });
 
+describe.skipIf(!supportsBackend)('held workspace root — lexical nested leaf', () => {
+  it('releases every held directory on next read, failure and close without limiting repeat reads', () => {
+    const h = fixture();
+    mkdirSync(join(h.canonicalRoot, 'a', 'b'), { recursive: true });
+    writeFileSync(join(h.canonicalRoot, 'a', 'b', 'file'), 'nested data');
+    const descriptors = () => readdirSync('/proc/self/fd').length;
+    const before = descriptors();
+    const handle = h.open();
+    for (let i = 0; i < 66; i++) {
+      expect(handle.readRelativeLeaf('a/b/file').toString()).toBe('nested data');
+      handle.assertCurrent();
+      expect(descriptors()).toBe(before + 3); // root and two attached directory identities
+    }
+    expect(() => handle.readRelativeLeaf('a/b/missing')).toThrow();
+    expect(descriptors()).toBe(before + 1);
+    expect(handle.readRelativeLeaf('a/b/file').toString()).toBe('nested data');
+    expect(handle.readDirectLeaf('safe.txt').toString()).toBe('original data');
+    expect(descriptors()).toBe(before + 1);
+    handle.close();
+    expect(descriptors()).toBe(before);
+  });
+
+  it('attempts every held directory and root close even if one close reports failure', () => {
+    const h = fixture();
+    mkdirSync(join(h.canonicalRoot, 'a', 'b'), { recursive: true });
+    writeFileSync(join(h.canonicalRoot, 'a', 'b', 'file'), 'nested data');
+    const handle = h.open();
+    expect(handle.readRelativeLeaf('a/b/file').toString()).toBe('nested data');
+    const originalClose = fs.closeSync;
+    let calls = 0;
+    const spy = vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
+      originalClose(fd);
+      if (++calls === 1) throw new Error('injected close failure');
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(() => handle.close()).toThrow('injected close failure');
+      expect(calls).toBe(3); // two directory descriptors and root
+      expect(() => handle.assertCurrent()).toThrow('WORKSPACE_ROOT_HANDLE_CLOSED');
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('rejects absolute, unsafe lexical segments, non-directory intermediates and nonregular leaves', () => {
+    const h = fixture();
+    mkdirSync(join(h.canonicalRoot, 'nested'));
+    execFileSync('mkfifo', [join(h.canonicalRoot, 'nested', 'fifo')]);
+    const handle = h.open();
+    for (const path of ['', '/nested/file', './nested/file', 'nested//file', 'nested/../safe.txt',
+      'nested/file/', 'nested/file\\name', 'nested/file\u0000suffix']) {
+      expect(() => handle.readRelativeLeaf(path)).toThrow('WORKSPACE_ROOT_UNSAFE_LEAF');
+    }
+    expect(() => handle.readRelativeLeaf('safe.txt/file')).toThrow('WORKSPACE_ROOT_UNSAFE_DIRECTORY');
+    expect(() => handle.readRelativeLeaf('nested/fifo')).toThrow('WORKSPACE_ROOT_UNSAFE_LEAF');
+  });
+
+  it('revalidates the complete nested chain against the root after reading', () => {
+    const h = fixture();
+    mkdirSync(join(h.canonicalRoot, 'nested'));
+    writeFileSync(join(h.canonicalRoot, 'nested', 'file'), 'nested data');
+    const handle = h.open();
+    expect(handle.readRelativeLeaf('nested/file').toString()).toBe('nested data');
+    renameSync(join(h.canonicalRoot, 'nested'), join(h.parent, 'moved'));
+    mkdirSync(join(h.canonicalRoot, 'nested'));
+    writeFileSync(join(h.canonicalRoot, 'nested', 'file'), 'replacement data');
+    expect(() => handle.assertCurrent()).toThrow('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  });
+});
+
 it.skipIf(supportsBackend)('fails closed explicitly when the proven Linux backend is unavailable', () => {
   const h = fixture();
   expect(() => h.open()).toThrow('WORKSPACE_ROOT_FD_UNAVAILABLE');

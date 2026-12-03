@@ -420,13 +420,16 @@ is introduced. OAuth/tunnel/standalone paths retain their separate semantics;
 queued SSE, persistent workflows and non-cooperative descendants are not
 covered by this bounded contract.
 
-On Linux x64/arm64, directly addressed regular-leaf managed `file_read` opens
-a verified procfs directory descriptor, denies symlink leaves, validates the
-original inode and workspace attachment around read and awaited authority
-checks, and does not fall back after an FD-path denial. This is not a general
-root sandbox: nested paths, other file operations, startup, subprocesses and
-other platforms still lack this descriptor proof. Same-UID adversaries remain
-outside OS confinement claims; owner-host qualification remains outstanding.
+On Linux x64/arm64, managed `file_read` follows the requested lexical path
+from a verified procfs root descriptor through held, same-device directory
+identities. Symlink components and non-regular or cross-device leaves fail
+closed. The original leaf inode is verified before data I/O; root and held
+intermediate directory attachment are rechecked around the read and after
+awaited authority checks. A denied descriptor read never falls back to a
+pathname reader. This is not a general root sandbox or mount/hardlink policy:
+other file operations, startup, subprocesses and other platforms still lack
+this descriptor proof. Same-UID adversaries remain outside OS confinement
+claims; owner-host qualification remains outstanding.
 
 **Directory-bound scope migration (UA-002):** New scoped grants bind the
 canonical path and directory filesystem fingerprint (device, inode, birth time).

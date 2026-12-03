@@ -32,10 +32,16 @@ export interface GodotRuntimeResult<T> {
 }
 
 interface BridgeResponse {
-  id?: number;
-  ok?: boolean;
+  id: number;
+  ok: boolean;
   data?: unknown;
-  error?: string;
+  error?: unknown;
+}
+
+function isMatchingResponse(value: unknown, id: number): value is BridgeResponse {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const response = value as Record<string, unknown>;
+  return response.id === id && typeof response.ok === 'boolean';
 }
 
 const DEFAULT_HOST = '127.0.0.1';
@@ -53,7 +59,7 @@ export class GodotRuntime {
     this.port = config.runtimePort;
   }
 
-  /** True if a runtime bridge accepts a connection (the game is running). */
+  /** True if a runtime bridge replies to ping with a matching explicit success. */
   async isRunning(): Promise<boolean> {
     const res = await this.send('ping', {}, 2_000);
     return res.ok;
@@ -160,15 +166,20 @@ export class GodotRuntime {
           const line = buffer.slice(0, nl).trim();
           buffer = buffer.slice(nl + 1);
           if (!line) continue;
-          let msg: BridgeResponse;
+          let msg: unknown;
           try {
-            msg = JSON.parse(line) as BridgeResponse;
+            msg = JSON.parse(line);
           } catch {
             continue; // ignore non-JSON noise
           }
-          if (msg.id !== undefined && msg.id !== id) continue;
+          // Only a response with the exact request ID and an explicit boolean
+          // outcome can settle the operation. This is correlation, not authentication.
+          if (!isMatchingResponse(msg, id)) continue;
           if (msg.ok === false) {
-            finish({ ok: false, error: msg.error ?? `Godot runtime op failed: ${op}` });
+            finish({
+              ok: false,
+              error: typeof msg.error === 'string' ? msg.error : `Godot runtime op failed: ${op}`,
+            });
           } else {
             finish({ ok: true, data: msg.data ?? null });
           }

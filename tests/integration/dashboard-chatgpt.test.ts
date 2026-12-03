@@ -256,7 +256,92 @@ describe("ChatGPT dashboard lifecycle", () => {
     const cliSnapshot = refreshChatGptLifecycle(receipt, true, true);
     expect(cliSnapshot.state).toBe(connected.state);
     expect(cliSnapshot.overall).toBe(connected.status);
+    expect(receipt.checks.tokenValidation).toBe("pending_user_login");
+    expect(receipt.checks.mcpInitialize).toBe("pending_user_login");
     expect(connected.summary).toContain("not verified");
+  });
+
+  it.each([1, 2])("does not adopt ambiguous cached handshake checks or current activity from a v%s receipt", async (version) => {
+    const harness = await startHarness();
+    harnesses.push(harness);
+    const receipt = createReadyReceipt(harness.root);
+    receipt.version = version;
+    receipt.status = "connected";
+    receipt.lifecycle!.stage = "CONNECTED";
+    receipt.checks.tokenValidation = "pass";
+    receipt.checks.mcpInitialize = "pass";
+    const activity = {
+      id: "mcp.authenticated_activity",
+      stage: "CONNECTED" as const,
+      status: "pass" as const,
+      checkedAt: receipt.updatedAt,
+      evidence: "historical recorded activity",
+      autoRepair: false,
+    };
+    receipt.lifecycle!.diagnostics = [activity];
+    receipt.lifecycleSnapshot = {
+      state: "CONNECTED",
+      overall: "connected",
+      timeline: [],
+      diagnostics: [activity],
+      actions: [],
+      updatedAt: receipt.updatedAt,
+    };
+    const receiptPath = join(
+      harness.root,
+      ".folderforge",
+      "chatgpt-connection.json",
+    );
+    writeConnectionReceipt(receiptPath, receipt);
+
+    const loaded = readConnectionReceipt(receiptPath);
+    expect(loaded.checks.tokenValidation).toBe("pending_user_login");
+    expect(loaded.checks.mcpInitialize).toBe("pending_user_login");
+    expect(loaded.status).not.toBe("connected");
+    expect(loaded.lifecycle?.stage).not.toBe("CONNECTED");
+    expect(loaded.lifecycle?.diagnostics).not.toContainEqual(activity);
+    expect(loaded.lifecycleSnapshot).toBeUndefined();
+    const dashboard = await (await fetch(`${harness.baseUrl}/chatgpt/status`)).json();
+    expect(dashboard).toMatchObject({
+      state: "READY_TO_COMPLETE_LOGIN",
+      status: "waiting_for_chatgpt",
+    });
+
+    const failure = {
+      id: "oauth.metadata",
+      stage: "OAUTH_METADATA_READY" as const,
+      status: "fail" as const,
+      checkedAt: receipt.updatedAt,
+      evidence: "Endpoint unavailable",
+      errorState: "PUBLIC_ENDPOINT_UNREACHABLE" as const,
+      autoRepair: true,
+    };
+    receipt.status = "error";
+    receipt.lifecycle!.diagnostics = [activity, failure];
+    receipt.lifecycle!.lastError = {
+      code: failure.errorState,
+      message: failure.evidence,
+      at: receipt.updatedAt,
+    };
+    writeConnectionReceipt(receiptPath, receipt);
+    const persistedError = readConnectionReceipt(receiptPath);
+    expect(persistedError.status).toBe("error");
+    expect(persistedError.lifecycle?.diagnostics).toEqual([failure]);
+    expect(persistedError.lifecycle?.lastError).toEqual(receipt.lifecycle.lastError);
+    expect(refreshChatGptLifecycle(persistedError, true, true).state).toBe(failure.errorState);
+
+    // Removing stale evidence must not hide forbidden fields from secret validation.
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        ...receipt,
+        lifecycleSnapshot: {
+          ...receipt.lifecycleSnapshot,
+          accessToken: "forbidden",
+        },
+      }),
+    );
+    expect(() => readConnectionReceipt(receiptPath)).toThrow(/forbidden secret field/);
   });
 
   it("does not carry a previous executor's authenticated traffic or passing checks into a fresh server run", async () => {
@@ -325,10 +410,22 @@ describe("ChatGPT dashboard lifecycle", () => {
     });
     const observation = refreshChatGptLifecycle(receipt, true, true);
     expect(observation.state).toBe("CONNECTED");
+    expect(receipt.checks.tokenValidation).toBe("pending_user_login");
+    expect(receipt.checks.mcpInitialize).toBe("pending_user_login");
+    expect(
+      observation.timeline.find((item) => item.stage === "CONNECTED")?.status,
+    ).toBe("pass");
     const activity = observation.diagnostics.find((item) => item.id === "mcp.authenticated_activity");
     expect(activity?.evidence).toContain("attempt");
     expect(activity?.evidence).toContain("does not prove");
     expect(activity?.evidence).toContain("successful");
+    expect(activity?.evidence).toContain("not a verified token-validation or MCP initialize receipt");
+    receipt.connectivity.kind = "cloudflared-quick";
+    const tunnelStopped = refreshChatGptLifecycle(receipt, true, false);
+    expect(tunnelStopped.state).toBe("TUNNEL_STOPPED");
+    expect(tunnelStopped.timeline.find((item) => item.stage === "CONNECTED")?.status).not.toBe("pass");
+    expect(tunnelStopped.diagnostics.find((item) => item.id === "mcp.authenticated_activity")).toBeUndefined();
+    receipt.connectivity.kind = "stable-url";
     receipt.processes.serverPid = process.pid + 1;
     expect(refreshChatGptLifecycle(receipt, true, true).state).toBe("READY_TO_COMPLETE_LOGIN");
   });
