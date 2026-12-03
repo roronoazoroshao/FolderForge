@@ -294,6 +294,8 @@ function deepMerge<T>(base: T, override: Partial<T>): T {
 export interface LoadConfigOptions {
   configPath?: string;
   projectRoot?: string;
+  /** Private managed-child config bytes already read by the launch handshake. */
+  managedConfigSnapshot?: string;
 }
 
 export function loadConfig(opts: LoadConfigOptions = {}): FolderForgeConfig {
@@ -308,7 +310,17 @@ export function loadConfig(opts: LoadConfigOptions = {}): FolderForgeConfig {
     resolve(projectRoot, '.folderforge/config.yaml'),
   ].filter((p): p is string => Boolean(p));
 
-  for (const p of candidatePaths) {
+  if (opts.managedConfigSnapshot !== undefined) {
+    try {
+      const parsed = parseYaml(opts.managedConfigSnapshot) as Partial<FolderForgeConfig>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid object');
+      cfg = deepMerge(cfg, parsed);
+    } catch {
+      // The managed child never falls back to defaults or another file. The
+      // exact loaded bytes are checked against the controller's generated YAML.
+      throw new Error('FLEET_MANAGED_CONFIG_INVALID');
+    }
+  } else for (const p of candidatePaths) {
     const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
     if (existsSync(abs)) {
       try {
@@ -328,7 +340,9 @@ export function loadConfig(opts: LoadConfigOptions = {}): FolderForgeConfig {
     }
   }
 
-  applyEnvironmentOverrides(cfg);
+  // The private managed launch's generated config, rather than inherited
+  // credential/audit env overrides, is the authority contract.
+  if (opts.managedConfigSnapshot === undefined) applyEnvironmentOverrides(cfg);
   applyHttpAuthDefaults(cfg);
 
   // A pinned but uninstalled shell (e.g. terminal.shell: /bin/zsh without zsh)

@@ -5,6 +5,11 @@ import {
   validateConfig,
 } from "./runtime/config.js";
 import { Container } from "./runtime/container.js";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { FleetIpcClient, FLEET_MANAGED_IPC_FLAG } from "./provisioner/fleet-ipc.js";
+import { deriveManagedChildReady } from "./provisioner/managed-child-config.js";
+import type { ManagedAuthorityGuard } from "./server/managed-authority.js";
 import { stopManagedProcessTrees } from "./runtime/shutdown.js";
 import {
   buildRegistry,
@@ -87,6 +92,7 @@ interface CliArgs {
   oauthResourceDocumentation?: string;
   unsafeOauthHttp?: boolean;
   allowCriticalInDanger?: boolean;
+  fleetManagedIpc?: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -113,6 +119,9 @@ function parseArgs(argv: string[]): CliArgs {
         if (v !== undefined) args.config = v;
         break;
       }
+      case FLEET_MANAGED_IPC_FLAG:
+        args.fleetManagedIpc = true;
+        break;
       case "--stdio":
         args.stdio = true;
         break;
@@ -527,8 +536,24 @@ async function main(): Promise<void> {
   }
 
   const args = parseArgs(argv);
+  const managedClient = args.fleetManagedIpc ? new FleetIpcClient() : undefined;
+  if (managedClient && (!args.config || !args.project)) throw new Error('FLEET_MANAGED_CONFIG_REQUIRED');
+  // Read and parse one immutable snapshot; the parent compares its full hash
+  // with the exact generated configuration before the HTTP listener opens.
+  const managedConfigSnapshot = managedClient ? readFileSync(args.config!, 'utf8') : undefined;
+  const managedConfigSha256 = managedConfigSnapshot !== undefined
+    ? createHash('sha256').update(managedConfigSnapshot).digest('hex') : undefined;
+  if (managedClient) {
+    // Refuse unverified config bytes before any project/runtime initialization
+    // (including adapters, dashboard or sandbox reconciliation).
+    await managedClient.preflight(managedConfigSha256!);
+    if (!args.http || args.stdio || args.dashboard || args.toolsGroups || args.toolsEnable || args.toolsDisable ||
+        args.token || args.apiKeys?.length || args.authMode || args.allowUnauthenticatedTunnel ||
+        process.env.FOLDERFORGE_HTTP_GATEWAY_TOKEN?.trim()) throw new Error('FLEET_MANAGED_PROFILE_MISMATCH');
+  }
 
   const config = loadConfig({
+    ...(managedConfigSnapshot !== undefined ? { managedConfigSnapshot } : {}),
     ...(args.config !== undefined ? { configPath: args.config } : {}),
     ...(args.project !== undefined ? { projectRoot: args.project } : {}),
   });
@@ -663,10 +688,10 @@ async function main(): Promise<void> {
     }
   }
 
-  const container = new Container(config);
+  const container = new Container(config, { managedFleetChild: Boolean(managedClient) });
   // A separate local CLI may revoke a grant while a child remains running.
   // Reconcile against durable host-only state independently of Dashboard UI.
-  const stopHostRevocationMonitor = detectConsentPlatform(process.platform) !== 'unsupported'
+  const stopHostRevocationMonitor = !managedClient && detectConsentPlatform(process.platform) !== 'unsupported'
     ? startTrustedHostRevocationMonitor(container.fleet, (id) => container.audit.record({
         type: 'dashboard_action', summary: `trusted_host_revocation_check ${id}`,
       }), 1000, true)
@@ -718,7 +743,7 @@ async function main(): Promise<void> {
     );
   }
 
-  const makeServer = (principal: ToolPrincipal = STDIO_AGENT_PRINCIPAL) =>
+  const makeServer = (principal: ToolPrincipal = STDIO_AGENT_PRINCIPAL, guard?: ManagedAuthorityGuard) =>
     createMcpServer(registry, {
       name: config.server.name,
       version: VERSION,
@@ -726,6 +751,7 @@ async function main(): Promise<void> {
       principal: withExecutionContext(principal, container.projectRoot()),
       // Adaptive surface: OAuth tools/list hides scope-insufficient tools.
       hideScopeInsufficientTools: effectivePreset === "adaptive",
+      ...(guard ? { managedAuthority: guard } : {}),
       container,
     });
   // A primary server instance for stdio + lifecycle (shutdown). The HTTP
@@ -786,6 +812,40 @@ async function main(): Promise<void> {
     });
   }
 
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info({ signal }, "Shutting down FolderForge");
+    stopHostRevocationMonitor();
+    await Promise.allSettled([
+      ...(sshOperatorRuntime ? [sshOperatorRuntime.close()] : []),
+      stopManagedProcessTrees(container, 1_500),
+      server.close(),
+      container.adapters.stopAllAndWait(1_500),
+      container.browserEmulation.close(),
+    ]);
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  if (managedClient) {
+    process.once("disconnect", () => void shutdown("FLEET_IPC_DISCONNECT"));
+    if (container.workspaceStartupError !== null) throw new Error('FLEET_MANAGED_WORKSPACE_UNAVAILABLE');
+    const ready = deriveManagedChildReady(config, {
+      projectRoot: container.projectRoot(),
+      policyMode: container.policy.getMode(),
+      toolsPreset: effectivePreset,
+      dashboardEnabled,
+      toolOverrides: Boolean(args.toolsGroups || args.toolsEnable || args.toolsDisable ||
+        cfgTools?.enabledGroups || cfgTools?.enabled || cfgTools?.disabled),
+      gatewayGuard: Boolean(httpGatewayToken),
+      configSha256: managedConfigSha256!,
+    });
+    await managedClient.ready(ready);
+    if (!managedClient.isReady() || shuttingDown) throw new Error('FLEET_MANAGED_IPC_UNAVAILABLE');
+  }
+
   // The modern per-request SDK factory must not inherit global legacy
   // workspace_route mutations after boot. Freeze a conservative read-only
   // candidate surface once, then authorize per principal on every request.
@@ -813,12 +873,14 @@ async function main(): Promise<void> {
     await startHttpTransport(makeServer, {
       workspaceBinding: { root: config.workspace.defaultProject, currentRoot: () => container.projectRoot() },
       protocolMode: config.server.mcpProtocol?.mode ?? 'legacy',
-      modernServerFactory: principal => createModernMcpServer(registry, {
+      ...(managedClient ? { managedAuthority: (principal: ToolPrincipal, digest: string) => managedClient.authorize(principal, digest) } : {}),
+      modernServerFactory: (principal, guard) => createModernMcpServer(registry, {
         name: config.server.name,
         version: VERSION,
         principal: withExecutionContext(principal, container.projectRoot()),
         container,
         allowedToolNames: modernAllowedToolNames,
+        ...(guard ? { managedAuthority: guard } : {}),
       }),
 
       host: httpHost,
@@ -864,23 +926,7 @@ async function main(): Promise<void> {
     }
   }
 
-  let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    logger.info({ signal }, "Shutting down FolderForge");
-    stopHostRevocationMonitor();
-    await Promise.allSettled([
-      ...(sshOperatorRuntime ? [sshOperatorRuntime.close()] : []),
-      stopManagedProcessTrees(container, 1_500),
-      server.close(),
-      container.adapters.stopAllAndWait(1_500),
-      container.browserEmulation.close(),
-    ]);
-    process.exit(0);
-  };
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
 }
 
 main().catch((err) => {

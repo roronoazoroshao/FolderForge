@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { AuditLog } from '../../src/audit/audit-log.js';
 import type { ToolPrincipal, ToolResult } from '../../src/core/types.js';
-import { McpTaskManager } from '../../src/server/mcp-task-manager.js';
+import { McpTaskManager, type TaskAuthority } from '../../src/server/mcp-task-manager.js';
 import type { ToolRegistry } from '../../src/tools/registry.js';
 
 const roots: string[] = [];
@@ -23,6 +23,8 @@ function registry(
     args: Record<string, unknown>,
     signal: AbortSignal,
     reportProgress?: (progress: number, total?: number, message?: string) => Promise<void>,
+    assertAuthority?: () => Promise<void>,
+    workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }>,
   ) => Promise<ToolResult>,
 ): ToolRegistry {
   return {
@@ -41,8 +43,8 @@ function registry(
       async (
         _name: string,
         args: Record<string, unknown>,
-        control: { signal: AbortSignal; reportProgress?: (progress: number, total?: number, message?: string) => Promise<void> },
-      ) => call(args, control.signal, control.reportProgress),
+        control: { signal: AbortSignal; reportProgress?: (progress: number, total?: number, message?: string) => Promise<void>; assertAuthority?: () => Promise<void>; workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }> },
+      ) => call(args, control.signal, control.reportProgress, control.assertAuthority, control.workspaceAttachment),
     ),
   } as unknown as ToolRegistry;
 }
@@ -67,6 +69,339 @@ afterEach(() => {
 });
 
 describe('McpTaskManager', () => {
+  it('rejects a stale grant before creating any task record or dispatching', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const sentinel = join(project, 'dispatched');
+    await expect(manager.createToolTask({
+      registry: registry(async () => {
+        writeFileSync(sentinel, 'dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {},
+      authority: { key: 'grant-generation-1', revalidate: () => 'grant-generation-2' },
+    })).rejects.toThrow(/authority/i);
+    expect(existsSync(sentinel)).toBe(false);
+    expect(existsSync(join(project, '.folderforge', 'mcp-tasks'))).toBe(false);
+  });
+
+  it('isolates versioned task ownership from legacy records and a later grant for the same principal', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const oldAuthority: TaskAuthority = {
+      key: 'workspace/grant-1/lease-1/session-1', revalidate: () => oldAuthority.key,
+    };
+    const newAuthority: TaskAuthority = {
+      key: 'workspace/grant-2/lease-2/session-2', revalidate: () => newAuthority.key,
+    };
+    const tools = registry(async () => ({ ok: true, data: { payload: 42 } }));
+    const legacy = await manager.createToolTask({ registry: tools, principal: owner, tool: 'demo', args: {} });
+    await terminal(manager, legacy.taskId);
+    const managed = await manager.createToolTask({
+      registry: tools, principal: owner, tool: 'demo', args: {}, authority: oldAuthority,
+    });
+    await nextTurn();
+
+    expect(() => manager.get(managed.taskId, owner)).toThrow(/not owned/i);
+    const localAdmin: ToolPrincipal = { id: 'admin:local', role: 'admin', authMode: 'stdio' };
+    expect(() => manager.get(managed.taskId, localAdmin)).toThrow(/not owned/i);
+    expect(() => manager.result(managed.taskId, owner)).toThrow(/not owned/i);
+    await expect(manager.cancel(managed.taskId, owner)).rejects.toThrow(/not owned/i);
+    expect(manager.list(owner).tasks.map(t => t.taskId)).toEqual([legacy.taskId]);
+    await expect(manager.getAuthorized(legacy.taskId, owner, oldAuthority)).rejects.toThrow(/not owned/i);
+    await expect(manager.resultAuthorized(legacy.taskId, owner, oldAuthority)).rejects.toThrow(/not owned/i);
+    await expect(manager.cancelAuthorized(legacy.taskId, owner, oldAuthority)).rejects.toThrow(/not owned/i);
+    await expect(manager.getAuthorized(managed.taskId, owner, newAuthority)).rejects.toThrow(/not owned/i);
+    await expect(manager.resultAuthorized(managed.taskId, owner, newAuthority)).rejects.toThrow(/not owned/i);
+    await expect(manager.cancelAuthorized(managed.taskId, owner, newAuthority)).rejects.toThrow(/not owned/i);
+    expect((await manager.listAuthorized(owner, newAuthority)).tasks).toEqual([]);
+    expect((await manager.snapshotAuthorized(owner, oldAuthority)).map(t => t.taskId)).toEqual([managed.taskId]);
+    await expect(manager.resultAuthorized(managed.taskId, owner, oldAuthority)).resolves.toMatchObject({
+      result: { ok: true, data: { payload: 42 } },
+    });
+    await expect(manager.getAuthorized(managed.taskId, stranger, oldAuthority)).rejects.toThrow(/not owned/i);
+
+    const persisted = readFileSync(join(project, '.folderforge', 'mcp-tasks', `${managed.taskId}.json`), 'utf8');
+    expect(persisted).not.toContain(oldAuthority.key);
+    expect(persisted).toMatch(/"authoritySha256": "[a-f0-9]{64}"/);
+    const restarted = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    expect(() => restarted.get(managed.taskId, owner)).toThrow(/not owned/i);
+    await expect(restarted.resultAuthorized(managed.taskId, owner, newAuthority)).rejects.toThrow(/not owned/i);
+    await expect(restarted.resultAuthorized(managed.taskId, owner, oldAuthority)).resolves.toMatchObject({
+      result: { ok: true, data: { payload: 42 } },
+    });
+  });
+
+  it('does not dispatch a queued task after its server-private authority is revoked during notification', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const notifying = new Deferred();
+    const notices: string[] = [];
+    let live = true;
+    const authority: TaskAuthority = {
+      key: 'grant/lease/session', revalidate: () => {
+        if (!live) throw new Error('revoked private broker detail');
+        return authority.key;
+      },
+    };
+    const sentinel = join(project, 'dispatched');
+    const created = await manager.createToolTask({
+      registry: registry(async () => {
+        writeFileSync(sentinel, 'dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, authority,
+      notify: async task => {
+        notices.push(task.status);
+        notifying.release();
+        await gate.promise;
+      },
+    });
+    await notifying.promise;
+    live = false;
+    gate.release();
+    await nextTurn();
+
+    expect(existsSync(sentinel)).toBe(false);
+    expect(notices).toEqual(['working']);
+    await expect(manager.getAuthorized(created.taskId, owner, authority)).rejects.toThrow(/authority/i);
+    const persisted = readFileSync(join(project, '.folderforge', 'mcp-tasks', `${created.taskId}.json`), 'utf8');
+    expect(JSON.parse(persisted)).toMatchObject({ task: { status: 'failed' }, result: { ok: false } });
+    expect(persisted).not.toContain('revoked private broker detail');
+  });
+
+  it.each([false, true])('aborts revoked work and discards late progress/result (handler rejects=%s)', async (rejects) => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const started = new Deferred();
+    let live = true;
+    let signal: AbortSignal | undefined;
+    const authority: TaskAuthority = {
+      key: 'grant/lease/session', revalidate: async () => live ? authority.key : 'different-grant',
+    };
+    const notices: string[] = [];
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, receivedSignal, progress) => {
+        signal = receivedSignal;
+        started.release();
+        await gate.promise;
+        await progress?.(1, 1, 'protected late progress');
+        if (rejects) throw new Error('protected late error');
+        return { ok: true, data: 'protected late result' };
+      }),
+      principal: owner, tool: 'demo', args: {}, authority,
+      notify: async task => { notices.push(task.statusMessage ?? ''); },
+    });
+    await started.promise;
+    live = false;
+    gate.release();
+    await nextTurn();
+
+    expect(signal?.aborted).toBe(true);
+    expect(notices).toEqual(['Running demo']);
+    const persisted = readFileSync(join(project, '.folderforge', 'mcp-tasks', `${created.taskId}.json`), 'utf8');
+    expect(JSON.parse(persisted)).toMatchObject({ task: { status: 'failed' }, result: { ok: false } });
+    expect(persisted).not.toContain('protected late');
+    await expect(manager.resultAuthorized(created.taskId, owner, authority)).rejects.toThrow(/authority/i);
+  });
+
+  it('rechecks cancellation after the queued dispatch authorization RPC resumes', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const revalidating = new Deferred();
+    const key = 'workspace/grant/lease/session';
+    let block = false;
+    const sentinel = join(project, 'dispatched');
+    const created = await manager.createToolTask({
+      registry: registry(async () => {
+        writeFileSync(sentinel, 'dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {},
+      authority: { key, revalidate: async () => {
+        if (block) {
+          revalidating.release();
+          await gate.promise;
+        }
+        return key;
+      } },
+      notify: async () => { block = true; },
+    });
+    await revalidating.promise;
+    const current = { key, revalidate: () => key };
+    await expect(manager.cancelAuthorized(created.taskId, owner, current)).resolves.toMatchObject({ status: 'cancelled' });
+    gate.release();
+    await nextTurn();
+    expect(existsSync(sentinel)).toBe(false);
+    await expect(manager.getAuthorized(created.taskId, owner, current)).resolves.toMatchObject({ status: 'cancelled' });
+  });
+
+  it('rechecks retention after the queued dispatch authorization RPC resumes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const revalidating = new Deferred();
+    const key = 'workspace/grant/lease/session';
+    let block = false;
+    const sentinel = join(project, 'dispatched');
+    const created = await manager.createToolTask({
+      registry: registry(async () => {
+        writeFileSync(sentinel, 'dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, ttl: 60_000,
+      authority: { key, revalidate: async () => {
+        if (block) {
+          revalidating.release();
+          await gate.promise;
+        }
+        return key;
+      } },
+      notify: async () => { block = true; },
+    });
+    await revalidating.promise;
+    vi.setSystemTime(Date.now() + 60_001);
+    gate.release();
+    await nextTurn();
+    expect(existsSync(sentinel)).toBe(false);
+    expect(readdirSync(join(project, '.folderforge', 'mcp-tasks'))).toEqual([]);
+    await expect(manager.getAuthorized(created.taskId, owner, { key, revalidate: () => key })).rejects.toThrow(/not found/i);
+  });
+
+  it('aborts active work on authority denial immediately before a progress notification', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const key = 'workspace/grant/lease/session';
+    const ready = new Deferred();
+    const complete = new Deferred();
+    const progressReturned = new Deferred();
+    const notices: string[] = [];
+    let phase: 'startup' | 'report' | 'notify' = 'startup';
+    let signal: AbortSignal | undefined;
+    const authority = { key, revalidate: () => {
+      if (phase === 'report') { phase = 'notify'; return key; }
+      if (phase === 'notify') throw new Error('revoked');
+      return key;
+    } };
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, receivedSignal, report) => {
+        signal = receivedSignal;
+        ready.release();
+        phase = 'report';
+        await report?.(1, 1, 'not deliverable');
+        progressReturned.release();
+        await complete.promise;
+        return { ok: true, data: 'late result' };
+      }),
+      principal: owner, tool: 'demo', args: {}, authority,
+      notify: async task => { notices.push(task.statusMessage ?? ''); },
+    });
+    await ready.promise;
+    await progressReturned.promise;
+    try {
+      expect(signal?.aborted).toBe(true);
+      expect(notices).toEqual(['Running demo']);
+      const persisted = readFileSync(join(project, '.folderforge', 'mcp-tasks', `${created.taskId}.json`), 'utf8');
+      expect(JSON.parse(persisted)).toMatchObject({ task: { status: 'failed' }, result: { ok: false } });
+      expect(persisted).not.toContain('not deliverable');
+    } finally {
+      complete.release();
+      await nextTurn();
+    }
+  });
+
+  it('propagates task authority into the inner governed tool dispatch control', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const key = 'workspace/grant/lease/session';
+    const gate = new Deferred();
+    const started = new Deferred();
+    let live = true;
+    let signal: AbortSignal | undefined;
+    const sentinel = join(project, 'inner-dispatched');
+    const authority = { key, revalidate: () => live ? key : 'different-grant' };
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, receivedSignal, _progress, assertAuthority) => {
+        signal = receivedSignal;
+        started.release();
+        await gate.promise;
+        // Models the actual registry's post-await check immediately before
+        // performing its governed operation.
+        await assertAuthority?.();
+        writeFileSync(sentinel, 'inner dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, authority,
+    });
+    await started.promise;
+    live = false;
+    gate.release();
+    await nextTurn();
+    expect(existsSync(sentinel)).toBe(false);
+    expect(signal?.aborted).toBe(true);
+    await expect(manager.resultAuthorized(created.taskId, owner, authority)).rejects.toThrow(/authority/i);
+  });
+
+  it('exposes the revalidated workspace attachment only to managed task dispatch, without persisting it', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const key = 'workspace/grant/lease/session';
+    const marker = { canonicalRoot: '/private-fixture-root', workspaceFingerprint: 'fixture-dev:ino:birth' };
+    const observed: unknown[] = [];
+    const tools = registry(async (_args, _signal, _progress, _assert, attachment) => {
+      observed.push(await attachment?.());
+      return { ok: true };
+    });
+    const legacy = await manager.createToolTask({ registry: tools, principal: owner, tool: 'demo', args: {} });
+    await terminal(manager, legacy.taskId);
+    const authority: TaskAuthority = { key, revalidate: () => key, workspaceAttachment: async () => marker };
+    const managed = await manager.createToolTask({ registry: tools, principal: owner, tool: 'demo', args: {}, authority });
+    await vi.waitFor(async () => expect((await manager.getAuthorized(managed.taskId, owner, authority)).status).toBe('completed'));
+    expect(observed).toEqual([undefined, marker]);
+    const persisted = readFileSync(join(project, '.folderforge', 'mcp-tasks', `${managed.taskId}.json`), 'utf8');
+    expect(persisted).not.toContain(marker.canonicalRoot);
+    expect(persisted).not.toContain(marker.workspaceFingerprint);
+  });
+
+  it('does not expose a workspace attachment after the authority is revoked while obtaining it', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const key = 'workspace/grant/lease/session';
+    const started = new Deferred();
+    const gate = new Deferred();
+    let live = true;
+    let signal: AbortSignal | undefined;
+    const sentinel = join(project, 'attachment-used');
+    const authority: TaskAuthority = {
+      key, revalidate: () => live ? key : 'different-grant', workspaceAttachment: async () => {
+        started.release();
+        await gate.promise;
+        return { canonicalRoot: '/stale-attachment', workspaceFingerprint: 'stale-fingerprint' };
+      },
+    };
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, receivedSignal, _progress, _assert, attachment) => {
+        signal = receivedSignal;
+        if (!attachment) throw new Error('no attachment');
+        await attachment();
+        writeFileSync(sentinel, 'used');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, authority,
+    });
+    await started.promise;
+    live = false;
+    gate.release();
+    await nextTurn();
+    expect(existsSync(sentinel)).toBe(false);
+    expect(signal?.aborted).toBe(true);
+    await expect(manager.resultAuthorized(created.taskId, owner, authority)).rejects.toThrow(/authority/i);
+  });
+
   it('persists a redacted bounded result and emits lifecycle notifications', async () => {
     const project = root();
     const notifications: string[] = [];

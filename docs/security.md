@@ -395,6 +395,39 @@ configuration: reconnect under a newly started, reauthorized executor and
 verify the actual runtime. The legacy direct sandbox profile behavior is not
 an OS-isolation claim.
 
+**Managed static Trusted Host launch (UA-002/003):** Normal Fleet token/API-key
+Trusted Host launches require a current persisted owner grant (including legacy
+opt-in configurations), direct Node child with private IPC, and byte-exact
+generated configuration. Before runtime setup, the child proves the actual PID
+and config snapshot digest to the parent; after setup it reports the loaded
+canonical root, policy/preset/authorization profile and full credential digest.
+The parent verifies the launch lease, session, persisted grant generation and
+workspace fingerprint; `runtimeVerified` denotes this startup tuple, not health,
+an immutable discovery inventory, descendant confinement or an external client
+result. Managed config is parsed from that verified snapshot without inherited
+credential/audit overrides; arbitrary edits to generated YAML fail closed. The
+child does not recover, mutate or shut down the controller's Fleet inventory.
+Use the owner-managed configuration path, obtain a fresh valid grant, and
+perform verified stop before rotation/restart. No automatic live-host upgrade.
+
+For managed HTTP, only verified static credentials and server-generated MCP
+session identity enter the private broker. Current grant/lease/session/profile
+and config identity are checked at request and dispatch boundaries, task
+continuations and resource delivery. Revocation/reapproval cannot adopt old
+task/session authority; stale results are suppressed and a mutation already
+started may have an uncertain outcome. No request count or tool inventory cap
+is introduced. OAuth/tunnel/standalone paths retain their separate semantics;
+queued SSE, persistent workflows and non-cooperative descendants are not
+covered by this bounded contract.
+
+On Linux x64/arm64, directly addressed regular-leaf managed `file_read` opens
+a verified procfs directory descriptor, denies symlink leaves, validates the
+original inode and workspace attachment around read and awaited authority
+checks, and does not fall back after an FD-path denial. This is not a general
+root sandbox: nested paths, other file operations, startup, subprocesses and
+other platforms still lack this descriptor proof. Same-UID adversaries remain
+outside OS confinement claims; owner-host qualification remains outstanding.
+
 **Directory-bound scope migration (UA-002):** New scoped grants bind the
 canonical path and directory filesystem fingerprint (device, inode, birth time).
 Recreating another directory at the old pathname cannot inherit a grant.
@@ -406,7 +439,7 @@ cancel/expire old pending intents and obtain fresh owner consent. Before
 upgrading a live host, schedule a maintenance window: the revocation monitor
 may stop children/tunnels whose old grants no longer validate. Do not deploy
 this migration without owner coordination. The explicit legacy startup
-opt-in is unchanged; no per-request authentication binding is claimed here.
+opt-in remains separate; normal managed static launches require the persisted grant and IPC contract above.
 
 **Tool-surface scope migration (P0):** The former fixed `vibe-lite` tool cap
 must not be preserved or replaced. Removing count-based trimming widens the

@@ -1,0 +1,169 @@
+import {
+  closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statfsSync, statSync,
+  type BigIntStats,
+} from 'node:fs';
+import { isAbsolute } from 'node:path';
+
+export interface WorkspaceRootGrant {
+  readonly canonicalRoot: string;
+  readonly workspaceFingerprint: string;
+}
+
+export interface WorkspaceRootHandle {
+  readDirectLeaf(name: string): Buffer;
+  /** Recheck the held identity without rereading after an async broker check. */
+  assertCurrent(): void;
+  close(): void;
+}
+
+// Linux UAPI values on x86-64 and arm64; Node does not export O_PATH.
+// O_PATH|O_NOFOLLOW obtains an identity without opening a device/FIFO for I/O.
+const LINUX_O_PATH = 0o10000000;
+const PROC_SUPER_MAGIC = 0x9fa0;
+// Match the existing file_read per-response payload bound, not a usage quota.
+const TEXT_LIMIT = 2_000_000;
+const PROC_FDS = '/proc/self/fd';
+
+function unavailable(): never {
+  throw new Error('WORKSPACE_ROOT_FD_UNAVAILABLE');
+}
+
+function fingerprint(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+export function supportsWorkspaceRootHandlePlatform(): boolean {
+  return process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch);
+}
+
+function verifyProcfs(): void {
+  if (!supportsWorkspaceRootHandlePlatform() ||
+      !constants.O_DIRECTORY || !constants.O_NOFOLLOW || !constants.O_NONBLOCK) unavailable();
+  try {
+    if (statfsSync(PROC_FDS).type !== PROC_SUPER_MAGIC) unavailable();
+  } catch {
+    unavailable();
+  }
+}
+
+function verifiedProcFd(fd: number, identity: BigIntStats): string {
+  verifyProcfs();
+  const path = `${PROC_FDS}/${fd}`;
+  try {
+    if (fingerprint(statSync(path, { bigint: true })) !== fingerprint(identity)) unavailable();
+  } catch {
+    unavailable();
+  }
+  return path;
+}
+
+function verifyAttachment(root: string, expected: string): void {
+  try {
+    if (isAbsolute(root) && realpathSync.native(root) === root) {
+      const stat = lstatSync(root, { bigint: true });
+      if (stat.isDirectory() && stat.ino > 0n && stat.dev >= 0n && stat.birthtimeNs > 0n &&
+          fingerprint(stat) === expected) return;
+    }
+  } catch {
+    // An inaccessible/missing attachment is not equivalent authority.
+  }
+  throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+}
+
+/**
+ * Bounded Linux direct-leaf read primitive for a server-private persisted grant.
+ *
+ * This is not a nested path resolver, OS sandbox, mount/hardlink policy, or
+ * authorization issuer. Callers must obtain the fingerprint from a persisted
+ * owner grant, revalidate live authority on each callback, and enforce existing
+ * path/secret policy around returned content. Never fall back to a pathname
+ * read when this primitive is required. Do not expose descriptors to callers.
+ */
+export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent: () => void): WorkspaceRootHandle {
+  verifyProcfs();
+  // Snapshot only the exact caller-authorized immutable identity.
+  const { canonicalRoot, workspaceFingerprint } = grant;
+  assertCurrent();
+  verifyAttachment(canonicalRoot, workspaceFingerprint);
+  let rootFd: number;
+  try {
+    rootFd = openSync(canonicalRoot, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch {
+    throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  }
+
+  let activeFd: number | undefined = rootFd;
+  function verifyCurrent(): { fd: number; stat: BigIntStats; procPath: string } {
+    if (activeFd === undefined) throw new Error('WORKSPACE_ROOT_HANDLE_CLOSED');
+    assertCurrent();
+    if (activeFd === undefined) throw new Error('WORKSPACE_ROOT_HANDLE_CLOSED');
+    verifyAttachment(canonicalRoot, workspaceFingerprint);
+    const stat = fstatSync(activeFd, { bigint: true });
+    if (!stat.isDirectory() || fingerprint(stat) !== workspaceFingerprint) {
+      throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    }
+    return { fd: activeFd, stat, procPath: verifiedProcFd(activeFd, stat) };
+  }
+
+  function close(): void {
+    if (activeFd === undefined) return;
+    const fd = activeFd;
+    activeFd = undefined;
+    closeSync(fd);
+  }
+
+  try {
+    verifyCurrent();
+  } catch (error) {
+    close();
+    throw error;
+  }
+
+  return Object.freeze({
+    readDirectLeaf(name: string): Buffer {
+      if (typeof name !== 'string' || !name || name === '.' || name === '..' ||
+          name.includes('/') || name.includes('\\') || name.includes('\0')) {
+        throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+      }
+      const { stat: rootStat, procPath } = verifyCurrent();
+      const leafFd = openSync(`${procPath}/${name}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+      let bytes: Buffer;
+      try {
+        const leafStat = fstatSync(leafFd, { bigint: true });
+        // O_PATH never opens a nonregular entry for I/O; reject *before* reopening.
+        if (!leafStat.isFile() || leafStat.dev !== rootStat.dev) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+        if (leafStat.size > BigInt(TEXT_LIMIT)) throw new Error('WORKSPACE_ROOT_FILE_TOO_LARGE');
+        // The only followed link is an identity-verified procfs descriptor link,
+        // never an untrusted workspace path. A later leaf rename cannot retarget it.
+        const dataFd = openSync(verifiedProcFd(leafFd, leafStat), constants.O_RDONLY | constants.O_NONBLOCK);
+        try {
+          const dataStat = fstatSync(dataFd, { bigint: true });
+          if (!dataStat.isFile() || fingerprint(dataStat) !== fingerprint(leafStat)) {
+            throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          while (total <= TEXT_LIMIT) {
+            // Bound the actual read even if an authorized file grows after fstat.
+            const chunk = Buffer.allocUnsafe(Math.min(65_536, TEXT_LIMIT + 1 - total));
+            const count = readSync(dataFd, chunk, 0, chunk.length, null);
+            if (count === 0) break;
+            total += count;
+            if (total > TEXT_LIMIT) throw new Error('WORKSPACE_ROOT_FILE_TOO_LARGE');
+            chunks.push(chunk.subarray(0, count));
+          }
+          bytes = Buffer.concat(chunks, total);
+        } finally {
+          closeSync(dataFd);
+        }
+      } finally {
+        closeSync(leafFd);
+      }
+      // An authority change or root replacement while reading suppresses delivery.
+      verifyCurrent();
+      return bytes;
+    },
+    assertCurrent: () => { verifyCurrent(); },
+    close,
+  });
+}

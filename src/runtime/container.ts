@@ -7,6 +7,7 @@ import { AuditLog } from '../audit/audit-log.js';
 import { WorkspaceManager } from '../workspace/workspace-manager.js';
 import { ProcessManager } from '../managers/process-manager.js';
 import { FleetManager } from '../provisioner/fleet-manager.js';
+import { WorkspaceContextResolver } from '../workspace/workspace-context.js';
 import { resolve } from 'node:path';
 import { operatorStateOutsideProjects } from '../operator/trusted-host-scope.js';
 import { defaultHostConsentRoot } from '../operator/trusted-host-cli.js';
@@ -72,7 +73,7 @@ export class Container {
    */
   registry: ToolRoutingRegistry | null = null;
 
-  constructor(config: FolderForgeConfig) {
+  constructor(config: FolderForgeConfig, private readonly runtimeOptions: { managedFleetChild?: boolean } = {}) {
     this.config = config;
     this.runtimeSettings = new RuntimeSettings(config.workspace.defaultProject, config);
     this.policy = new PolicyEngine(config);
@@ -108,7 +109,16 @@ export class Container {
       // Only a host-owned startup configuration may authorize Fleet host execution.
       allowTrustedHostExecution: config.terminal.sandbox?.mode === 'process' &&
         config.terminal.sandbox.requireInDanger === false,
+      requireManagedAuthority: true,
+      disabled: runtimeOptions.managedFleetChild === true,
       resolveTrustedHostConsent: () => this.trustedHostConsentService(),
+      spawnManaged: (executable, args, cwd, displayCommand, env) =>
+        this.processes.startIpc(executable, args, cwd, displayCommand, env),
+      authorizeManaged: (launch, digest, principal) => {
+        const consent = this.trustedHostConsentService();
+        if (!consent) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+        return new WorkspaceContextResolver(this.fleet, consent).authorizeManaged(launch, digest, principal);
+      },
       spawn: (command, cwd, env) => this.processes.start(command, cwd, config.terminal.shell, env),
       stopSession: (sessionId) => this.processes.stop(sessionId),
       readSession: (sessionId) => this.processes.read(sessionId).output,
@@ -185,6 +195,7 @@ export class Container {
 
   /** Lazy macOS/Linux on-host consent; agent workspaces cannot access grant state. */
   trustedHostConsentService(): TrustedHostConsentService | null {
+    if (this.runtimeOptions.managedFleetChild) return null;
     if (this.hostConsentService !== undefined) return this.hostConsentService;
     if (detectConsentPlatform(process.platform) === 'unsupported' || typeof process.getuid !== 'function') {
       this.hostConsentService = null;

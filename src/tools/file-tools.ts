@@ -11,10 +11,11 @@ import {
   readdirSync,
   lstatSync,
 } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { defineTool } from './registry.js';
 import type { ToolDefinition } from '../core/types.js';
 import { simpleDiff } from './diff-util.js';
+import { openWorkspaceRootHandle, supportsWorkspaceRootHandlePlatform } from '../workspace/workspace-root-handle.js';
 
 const TEXT_LIMIT = 2_000_000;
 
@@ -147,14 +148,52 @@ export function fileTools(): ToolDefinition[] {
         required: ['path'],
       },
       handler: async (args, ctx) => {
-        const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
-        const st = statSync(abs);
-        if (st.size > TEXT_LIMIT) {
-          return { ok: false, error: `File too large (${st.size} bytes). Use offset/limit chunking.` };
+        const rawPath = String(args.path);
+        const abs = ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
+        // Derive the requested lexical leaf, never the basename of a
+        // canonicalized symlink target. Nested/non-Linux paths retain the
+        // existing logical policy, not a claim of descriptor confinement.
+        const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, rawPath));
+        const attachment = ctx.control?.workspaceAttachment;
+        let buf: Buffer;
+        let size: number;
+        if (attachment && supportsWorkspaceRootHandlePlatform() && leaf && leaf !== '..' &&
+            !isAbsolute(leaf) && !leaf.includes(sep)) {
+          const before = await attachment();
+          const grant = { canonicalRoot: before.canonicalRoot, workspaceFingerprint: before.workspaceFingerprint };
+          if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+          // The broker await can permit other work to advance. Reapply the
+          // ordinary path policy before the descriptor-backed I/O.
+          ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
+          const handle = openWorkspaceRootHandle(grant, () => {
+            if (ctx.container.projectRoot() !== grant.canonicalRoot) {
+              throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+            }
+            if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
+          });
+          try {
+            buf = handle.readDirectLeaf(leaf);
+            size = buf.length;
+            const after = await attachment();
+            if (after.canonicalRoot !== grant.canonicalRoot || after.workspaceFingerprint !== grant.workspaceFingerprint) {
+              throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+            }
+            handle.assertCurrent();
+          } finally {
+            handle.close();
+          }
+          // A failed descriptor or broker check above must never fall back to
+          // the ordinary pathname reader on supported managed direct leaves.
+        } else {
+          const st = statSync(abs);
+          if (st.size > TEXT_LIMIT) {
+            return { ok: false, error: `File too large (${st.size} bytes). Use offset/limit chunking.` };
+          }
+          buf = readFileSync(abs);
+          size = st.size;
         }
-        const buf = readFileSync(abs);
         if (isProbablyBinary(buf)) {
-          return { ok: true, data: { binary: true, size: st.size, path: String(args.path) } };
+          return { ok: true, data: { binary: true, size, path: rawPath } };
         }
         let text = ctx.container.policy.secret.redact(buf.toString('utf8'));
         if (args.offset !== undefined || args.limit !== undefined) {
@@ -163,7 +202,7 @@ export function fileTools(): ToolDefinition[] {
           const count = args.limit !== undefined ? Number(args.limit) : lines.length;
           text = lines.slice(start, start + count).join('\n');
         }
-        return { ok: true, data: { content: text, size: st.size } };
+        return { ok: true, data: { content: text, size } };
       },
     }),
 

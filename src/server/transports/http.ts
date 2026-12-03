@@ -1,5 +1,5 @@
 import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { Server as ModernSdkServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { classifyMcpEra, modernMetadata } from '../protocol/era-router.js';
@@ -11,6 +11,7 @@ import { logger } from '../../core/logger.js';
 import type { HttpAuthMode, OAuthHttpAuthConfig, ToolPrincipal } from '../../core/types.js';
 import { agentPrincipalFromCredential, projectPrincipalId, scopedSessionId } from '../../core/principal.js';
 import { canonicalExistingPath } from '../../core/path-identity.js';
+import type { ManagedAuthorizedRunContext } from '../../workspace/workspace-context.js';
 import {
   buildBearerChallenge,
   createOAuthRuntime,
@@ -24,17 +25,29 @@ export interface HttpGatewayGuard {
   token: string;
 }
 
+/** Server-private managed launch authorization. Never accepts caller-supplied
+ * credential digests or Fleet/session identities. The guard captures only a
+ * verified digest and a server-generated principal/session. */
+export type ManagedHttpAuthorityGuard = () => Promise<ManagedAuthorizedRunContext>;
+interface ManagedAuthorityScope {
+  guard: ManagedHttpAuthorityGuard;
+  close: () => void;
+}
+
 export interface HttpTransportOptions {
   host: string;
   port: number;
   /** Path that carries the MCP JSON-RPC stream. Defaults to `/mcp`. */
   path?: string;
   protocolMode?: ProtocolMode;
-  modernServerFactory?: (principal: ToolPrincipal) => ModernSdkServer;
+  modernServerFactory?: (principal: ToolPrincipal, guard?: ManagedHttpAuthorityGuard) => ModernSdkServer;
   /** Production listeners pin token/OAuth authority to their configured
    * project, not the process-wide mutable workspace selector.
    * Omit only for standalone MCP fixtures without a FolderForge workspace. */
   workspaceBinding?: { root: string; currentRoot: () => string };
+  /** For managed static-credential children only, resolve the live owner grant
+   * through the private parent broker. Called after actual HTTP authentication. */
+  managedAuthority?: (principal: ToolPrincipal, verifiedCredentialSha256: string) => Promise<ManagedAuthorizedRunContext>;
   /** Explicit auth mode. Omit to preserve legacy inference. */
   authMode?: HttpAuthMode;
   /** OAuth resource-server configuration when `authMode=oauth`. */
@@ -178,6 +191,47 @@ interface HttpMcpSession {
   transport: StreamableHTTPServerTransport;
   lastUsedAt: number;
   activeRequests: number;
+  verifiedCredentialSha256?: string;
+  managedAuthority?: ManagedAuthorityScope;
+}
+
+// An operation ID is minted per authorization, not part of durable authority.
+// The logical Fleet capsule ID must never be assigned to the ToolPrincipal's
+// Workspace Capsule field: they are distinct authorization domains.
+function managedAuthorityIdentity(context: ManagedAuthorizedRunContext, principal: ToolPrincipal, root: string): string {
+  if (context.authority !== 'managed-launch' || context.executionMode !== 'trusted-host' ||
+      context.principalId !== principal.id || context.sessionId !== principal.sessionId ||
+      context.canonicalRoot !== root || principal.projectId !== projectPrincipalId(root) ||
+      typeof context.workspaceFingerprint !== 'string' || !/^\d+:\d+:\d+$/.test(context.workspaceFingerprint) ||
+      ![context.workspaceId, context.grantId, context.leaseId, context.executorSessionId,
+        context.toolsPreset, context.policyMode, context.operationId].every(value => typeof value === 'string' && value.length > 0) ||
+      !Number.isSafeInteger(context.grantRevision) || context.grantRevision < 0 ||
+      !Number.isSafeInteger(context.executorPid) || context.executorPid <= 0 ||
+      !context.effectiveLimits || typeof context.effectiveLimits !== 'object' || Array.isArray(context.effectiveLimits) ||
+      Object.keys(context.effectiveLimits).length !== 0 ||
+      !['token', 'api-key'].includes(context.authMode) ||
+      context.capsuleId !== `fleet:${context.workspaceId}:${context.leaseId}`) {
+    throw new Error('WORKSPACE_MANAGED_AUTHORITY_REQUIRED_OR_STALE');
+  }
+  return JSON.stringify([
+    context.workspaceId, context.canonicalRoot, context.workspaceFingerprint, context.grantId, context.grantRevision,
+    context.leaseId, context.executorSessionId, context.executorPid, context.capsuleId,
+    context.authMode, context.toolsPreset, context.policyMode, context.principalId, context.sessionId,
+  ]);
+}
+
+// Only the known, validated authority fields cross into the business handler.
+// A broker reply is an IPC copy; freeze this snapshot before handing it out.
+function snapshotManagedAuthority(context: ManagedAuthorizedRunContext): ManagedAuthorizedRunContext {
+  return Object.freeze({
+    authority: context.authority, executionMode: context.executionMode,
+    workspaceId: context.workspaceId, canonicalRoot: context.canonicalRoot,
+    workspaceFingerprint: context.workspaceFingerprint, grantId: context.grantId, grantRevision: context.grantRevision,
+    leaseId: context.leaseId, executorSessionId: context.executorSessionId, executorPid: context.executorPid,
+    capsuleId: context.capsuleId, authMode: context.authMode, toolsPreset: context.toolsPreset, policyMode: context.policyMode,
+    principalId: context.principalId, sessionId: context.sessionId, operationId: context.operationId,
+    effectiveLimits: Object.freeze({}),
+  });
 }
 
 /**
@@ -267,7 +321,7 @@ function oauthChallenge(
 
 /** Bind the MCP server to a hardened Streamable HTTP transport with durable sessions. */
 export async function startHttpTransport(
-  makeMcpServer: (principal: ToolPrincipal) => Server,
+  makeMcpServer: (principal: ToolPrincipal, guard?: ManagedHttpAuthorityGuard) => Server,
   opts: HttpTransportOptions
 ): Promise<HttpServer> {
   const mcpPath = opts.path ?? '/mcp';
@@ -278,6 +332,10 @@ export async function startHttpTransport(
     credentials.length > 0 || Boolean(opts.requireAuth) || !isLoopbackHost(opts.host);
   const authMode: HttpAuthMode =
     opts.authMode ?? (opts.oauth ? 'oauth' : legacyRequiresAuth ? 'token' : 'none');
+  const managedAuthority = opts.managedAuthority;
+  if (managedAuthority && (authMode !== 'token' || !opts.workspaceBinding)) {
+    throw new Error('HTTP managed authority requires static credential auth and a bound workspace');
+  }
 
   if (authMode === 'none' && !isLoopbackHost(opts.host)) {
     throw new Error('HTTP auth mode none is only allowed on a loopback bind');
@@ -365,6 +423,54 @@ export async function startHttpTransport(
     return false;
   };
 
+  const denyManagedAuthority = (res: ServerResponse): void => writeJson(res, 403, {
+    jsonrpc: '2.0', id: null,
+    error: { code: -32000, message: 'WORKSPACE_MANAGED_AUTHORITY_REQUIRED_OR_STALE' },
+  });
+
+  // Pin the first privately attested tuple and compare on every subsequent
+  // guard call. A grant/profile/lease transition requires a new MCP session.
+  // This guard can also be used at handler/deferred dispatch boundaries.
+  const createManagedGuard = (
+    principal: ToolPrincipal, credentialSha256: string | undefined,
+  ): ManagedAuthorityScope | undefined => {
+    if (!managedAuthority) return undefined;
+    const captured = Object.freeze({ ...principal });
+    let pinned: string | undefined;
+    let active = true;
+    const guard: ManagedHttpAuthorityGuard = async () => {
+      try {
+        if (!active || captured.authMode !== 'token' || captured.role !== 'agent' || !captured.sessionId ||
+            credentialSha256 === undefined || !/^[0-9a-f]{64}$/.test(credentialSha256) ||
+            captured.id !== `credential:${credentialSha256.slice(0, 24)}` || boundRoot === undefined) {
+          throw new Error('Invalid managed request');
+        }
+        const context = await managedAuthority(captured, credentialSha256);
+        const current = managedAuthorityIdentity(context, captured, boundRoot);
+        if (!active || canonicalExistingPath(workspaceBinding!.currentRoot()) !== boundRoot ||
+            (pinned !== undefined && current !== pinned)) throw new Error('Managed context changed');
+        pinned = current;
+        return snapshotManagedAuthority(context);
+      } catch {
+        // Do not expose broker/state/configuration details to the HTTP caller
+        // or to a handler which forwards the resulting error to that caller.
+        throw new Error('WORKSPACE_MANAGED_AUTHORITY_REQUIRED_OR_STALE');
+      }
+    };
+    return { guard, close: () => { active = false; } };
+  };
+  const requireManagedAuthority = async (res: ServerResponse, guard: ManagedHttpAuthorityGuard | undefined): Promise<boolean> => {
+    if (!managedAuthority) return true;
+    try {
+      if (!guard) throw new Error('Missing managed guard');
+      await guard();
+      return true;
+    } catch {
+      denyManagedAuthority(res);
+      return false;
+    }
+  };
+
   const oauthRuntime = authMode === 'oauth' ? await createOAuthRuntime(opts.oauth!) : undefined;
   const instanceId = `http_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
   const startedAt = new Date().toISOString();
@@ -378,6 +484,7 @@ export async function startHttpTransport(
     const session = sessions.get(id);
     if (!session) return;
     sessions.delete(id);
+    session.managedAuthority?.close();
     await Promise.allSettled([session.transport.close(), session.server.close()]);
     logger.info({ instanceId, sessionId: id, reason }, 'MCP HTTP session closed');
   };
@@ -393,14 +500,27 @@ export async function startHttpTransport(
   sweeper.unref();
 
   const createStatefulSession = async (
-    principal: ToolPrincipal
-  ): Promise<HttpMcpSession> => {
+    principal: ToolPrincipal,
+    res: ServerResponse,
+    credentialSha256?: string,
+  ): Promise<HttpMcpSession | undefined> => {
     const id = randomUUID();
     const sessionPrincipal: ToolPrincipal = {
       ...principal,
       sessionId: scopedSessionId(principal.id, id),
     };
-    const server = makeMcpServer(sessionPrincipal);
+    const managedScope = createManagedGuard(sessionPrincipal, credentialSha256);
+    if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) {
+      managedScope?.close();
+      return undefined;
+    }
+    let server: Server;
+    try {
+      server = makeMcpServer(sessionPrincipal, managedScope?.guard);
+    } catch (error) {
+      managedScope?.close();
+      throw error;
+    }
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => id,
       onsessionclosed: () => {
@@ -414,6 +534,7 @@ export async function startHttpTransport(
       transport,
       lastUsedAt: Date.now(),
       activeRequests: 0,
+      ...(managedScope ? { managedAuthority: managedScope, verifiedCredentialSha256: credentialSha256! } : {}),
     };
     sessions.set(id, session);
     try {
@@ -421,6 +542,7 @@ export async function startHttpTransport(
       return session;
     } catch (error) {
       sessions.delete(id);
+      managedScope?.close();
       await Promise.allSettled([transport.close(), server.close()]);
       throw error;
     }
@@ -430,16 +552,28 @@ export async function startHttpTransport(
     req: IncomingMessage,
     res: ServerResponse,
     principal: ToolPrincipal,
-    parsedBody?: unknown
+    parsedBody?: unknown,
+    credentialSha256?: string,
   ): Promise<void> => {
-    const server = makeMcpServer(principal);
-    const transport = new StreamableHTTPServerTransport({});
+    // Legacy stateless and modern requests have no client-supplied session
+    // authority. Mint a unique scoped session for this one HTTP exchange.
+    const requestPrincipal = managedAuthority ? { ...principal, sessionId: scopedSessionId(principal.id) } : principal;
+    const managedScope = createManagedGuard(requestPrincipal, credentialSha256);
+    if (managedScope) res.once('close', managedScope.close);
     try {
-      await server.connect(transport as Transport);
-      if (!requireBoundProject(res)) return;
-      await transport.handleRequest(req, res, parsedBody);
+      if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) return;
+      const server = makeMcpServer(requestPrincipal, managedScope?.guard);
+      const transport = new StreamableHTTPServerTransport({});
+      try {
+        await server.connect(transport as Transport);
+        if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) return;
+        await transport.handleRequest(req, res, parsedBody);
+      } finally {
+        managedScope?.close();
+        await Promise.allSettled([transport.close(), server.close()]);
+      }
     } finally {
-      await Promise.allSettled([transport.close(), server.close()]);
+      managedScope?.close();
     }
   };
 
@@ -448,6 +582,7 @@ export async function startHttpTransport(
     res: ServerResponse,
     principal: ToolPrincipal,
     body: unknown,
+    credentialSha256?: string,
   ): Promise<void> => {
     if (!opts.modernServerFactory) {
       writeJson(res, 500, { error: 'Modern MCP adapter is not configured' });
@@ -462,37 +597,48 @@ export async function startHttpTransport(
       });
       return;
     }
-    const modernHandler = createMcpHandler(
-      () => opts.modernServerFactory!(principal), { legacy: 'reject' },
-    );
+    const requestPrincipal = managedAuthority ? { ...principal, sessionId: scopedSessionId(principal.id) } : principal;
+    const managedScope = createManagedGuard(requestPrincipal, credentialSha256);
     const abort = new AbortController();
-    res.on('close', () => abort.abort());
-    const headers = new Headers();
-    for (const [name, value] of Object.entries(req.headers)) {
-      if (typeof value === 'string') headers.set(name, value);
-    }
-    const webReq = new Request('http://folderforge.invalid' + (req.url ?? '/mcp'), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: abort.signal,
+    res.on('close', () => {
+      managedScope?.close();
+      abort.abort();
     });
-    if (!requireBoundProject(res)) return;
-    const webRes = await modernHandler.fetch(webReq, { parsedBody: body });
-    res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
-    if (webRes.body) {
-      for await (const chunk of webRes.body) {
-        if (abort.signal.aborted) break;
-        res.write(chunk);
+    try {
+      if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) return;
+      const modernHandler = createMcpHandler(
+        () => opts.modernServerFactory!(requestPrincipal, managedScope?.guard), { legacy: 'reject' },
+      );
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (typeof value === 'string') headers.set(name, value);
       }
+      const webReq = new Request('http://folderforge.invalid' + (req.url ?? '/mcp'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: abort.signal,
+      });
+      if (!requireBoundProject(res)) return;
+      const webRes = await modernHandler.fetch(webReq, { parsedBody: body });
+      res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
+      if (webRes.body) {
+        for await (const chunk of webRes.body) {
+          if (abort.signal.aborted) break;
+          res.write(chunk);
+        }
+      }
+      if (!res.writableEnded) res.end();
+    } finally {
+      managedScope?.close();
     }
-    if (!res.writableEnded) res.end();
   };
 
   const handleMcp = async (
     req: IncomingMessage,
     res: ServerResponse,
-    verifiedPrincipal: ToolPrincipal
+    verifiedPrincipal: ToolPrincipal,
+    credentialSha256?: string,
   ): Promise<void> => {
     if (!requireBoundProject(res)) return;
     const principal = boundProjectId === undefined
@@ -501,7 +647,8 @@ export async function startHttpTransport(
     const requestedSessionId = sessionHeader(req);
     if (requestedSessionId) {
       const session = sessions.get(requestedSessionId);
-      if (!session || session.authorizationContext !== authorizationContext(principal)) {
+      if (!session || session.authorizationContext !== authorizationContext(principal) ||
+          (managedAuthority && session.verifiedCredentialSha256 !== credentialSha256)) {
         writeJson(res, 404, {
           jsonrpc: '2.0',
           id: null,
@@ -563,7 +710,13 @@ export async function startHttpTransport(
           }
         }
       }
-      if (!requireBoundProject(res)) return;
+      if (!await requireManagedAuthority(res, session.managedAuthority?.guard) || !requireBoundProject(res)) return;
+      // A close or idle sweeper could remove the session during the broker
+      // await. Never dispatch a removed session even if its grant is live.
+      if (sessions.get(session.id) !== session) {
+        writeJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'MCP session not found or no longer valid' } });
+        return;
+      }
 
       session.activeRequests += 1;
       try {
@@ -576,7 +729,7 @@ export async function startHttpTransport(
     }
 
     if (req.method !== 'POST') {
-      await handleStateless(req, res, principal);
+      await handleStateless(req, res, principal, undefined, credentialSha256);
       return;
     }
 
@@ -618,18 +771,19 @@ export async function startHttpTransport(
         return;
       }
       if (decision.era === 'modern') {
-        await handleModernMcp(req, res, principal, parsedBody);
+        await handleModernMcp(req, res, principal, parsedBody, credentialSha256);
         return;
       }
     }
 
     if (!isInitializeRequest(parsedBody)) {
-      await handleStateless(req, res, principal, parsedBody);
+      await handleStateless(req, res, principal, parsedBody, credentialSha256);
       return;
     }
 
-    const session = await createStatefulSession(principal);
-    if (!requireBoundProject(res)) {
+    const session = await createStatefulSession(principal, res, credentialSha256);
+    if (!session) return;
+    if (!await requireManagedAuthority(res, session.managedAuthority?.guard) || !requireBoundProject(res)) {
       await closeSession(session.id, 'project_scope_changed');
       return;
     }
@@ -796,7 +950,9 @@ export async function startHttpTransport(
         }
         // Headers on an auth-none endpoint are not credentials: never promote
         // an unverified caller to a static-token principal.
-        await handleMcp(req, res, agentPrincipalFromCredential(authMode === 'token' ? provided : undefined));
+        const verifiedCredential = authMode === 'token' ? provided : undefined;
+        await handleMcp(req, res, agentPrincipalFromCredential(verifiedCredential),
+          managedAuthority && verifiedCredential ? createHash('sha256').update(verifiedCredential).digest('hex') : undefined);
         return;
       }
 

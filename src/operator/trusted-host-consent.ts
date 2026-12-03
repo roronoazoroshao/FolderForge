@@ -15,6 +15,7 @@ export interface OperatorPrincipal {
 export type WorkspaceGrantContext = Readonly<{
   workspaceId: string;
   canonicalRoot: string;
+  workspaceFingerprint: string;
   grantId: string;
   grantRevision: number;
 }>;
@@ -195,10 +196,11 @@ export class TrustedHostConsentService {
   resolveWorkspaceGrant(instanceId: string, tuple: FleetProfileTuple, fresh = false): WorkspaceGrantContext {
     const identity = this.identityFor(instanceId, false, fresh);
     const grant = this.deps.store.readGrantByScope(scopeDigest(tuple, identity));
-    if (!grant || grant.instanceId !== identity.instanceId) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+    if (!grant || grant.instanceId !== identity.instanceId || !grant.identity.workspaceFingerprint) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
     return Object.freeze({
       workspaceId: grant.instanceId,
       canonicalRoot: grant.identity.workspaceRealpath,
+      workspaceFingerprint: grant.identity.workspaceFingerprint,
       grantId: grant.requestId,
       grantRevision: grant.identity.revocationGeneration,
     });

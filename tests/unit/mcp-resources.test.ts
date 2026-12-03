@@ -21,6 +21,7 @@ describe('McpResourceSubscriptions', () => {
       has: (uri: string) => uri === 'folderforge://test',
       fingerprint: async () => fingerprint,
       assertProjectContext: () => undefined,
+      assertCurrentAuthority: async () => undefined,
     } as unknown as McpResourceCatalog;
     const subscriptions = new McpResourceSubscriptions(server, catalog, 10);
 
@@ -53,6 +54,7 @@ describe('McpResourceSubscriptions', () => {
       has: (uri: string) => uris.includes(uri),
       fingerprint: async () => fingerprint,
       assertProjectContext: () => undefined,
+      assertCurrentAuthority: async () => undefined,
     } as unknown as McpResourceCatalog;
     const subscriptions = new McpResourceSubscriptions(server, catalog, 10);
     try {
@@ -75,6 +77,7 @@ describe('McpResourceSubscriptions', () => {
       has: () => true,
       fingerprint,
       assertProjectContext: () => undefined,
+      assertCurrentAuthority: async () => undefined,
     } as unknown as McpResourceCatalog;
     const subscriptions = new McpResourceSubscriptions(server, catalog, 10);
     vi.useFakeTimers();
