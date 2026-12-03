@@ -30,12 +30,37 @@ interface Session {
 export class WorkspaceManager {
   private sessions = new Map<string, Session>();
   private current: string | null = null;
+  private currentPins = 0;
   private readonly allowedIdentities: string[];
 
   constructor(allowedDirectories: string[]) {
     this.allowedIdentities = allowedDirectories.map((directory) =>
       canonicalCandidatePath(directory),
     );
+  }
+
+  /** Retain the selected workspace while an authenticated, project-bound
+   * handler is in flight. This is an in-process selection fence, not an OS
+   * directory handle or a limit on concurrent requests. */
+  pinCurrentRoot(identityRoot: string): () => void {
+    const session = this.currentSession();
+    if (!session || session.identityRoot !== identityRoot ||
+        canonicalExistingPath(session.displayRoot) !== identityRoot) {
+      throw new Error('WORKSPACE_PRINCIPAL_SCOPE_MISMATCH');
+    }
+    this.currentPins++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.currentPins--;
+    };
+  }
+
+  private assertCurrentTransition(next: string | null): void {
+    if (this.currentPins !== 0 && next !== this.current) {
+      throw new Error('WORKSPACE_CONTEXT_BUSY: wait for project-bound operations to finish before changing the active workspace');
+    }
   }
 
   private assertAllowed(identityRoot: string): void {
@@ -68,6 +93,7 @@ export class WorkspaceManager {
     }
     const identityRoot = canonicalExistingPath(rootForDisplay);
     this.assertAllowed(identityRoot);
+    this.assertCurrentTransition(identityRoot);
 
     let session = this.sessions.get(identityRoot);
     if (!session) {
@@ -94,6 +120,7 @@ export class WorkspaceManager {
     if (!session) {
       throw new Error(`Workspace not activated: ${displayPath(path)}. Call workspace_activate first.`);
     }
+    this.assertCurrentTransition(session.identityRoot);
     this.current = session.identityRoot;
     logger.info(
       { project: session.info.name, root: session.displayRoot, workspaceIdentity: session.identityRoot },
@@ -106,6 +133,7 @@ export class WorkspaceManager {
   deactivate(path: string): boolean {
     const session = this.sessionFor(path);
     if (!session) return false;
+    if (this.current === session.identityRoot) this.assertCurrentTransition(null);
     const existed = this.sessions.delete(session.identityRoot);
     if (this.current === session.identityRoot) {
       const remaining = [...this.sessions.values()].sort((a, b) => b.activatedAt - a.activatedAt);
@@ -139,6 +167,12 @@ export class WorkspaceManager {
 
   projectRoot(): string | null {
     return this.currentSession()?.displayRoot ?? null;
+  }
+
+  /** Runtime lookups during scoped dispatch must not follow a mutable display alias. */
+  executionRoot(): string | null {
+    const session = this.currentSession();
+    return session ? (this.currentPins !== 0 ? session.identityRoot : session.displayRoot) : null;
   }
 
   getMemory(): MemoryStore {

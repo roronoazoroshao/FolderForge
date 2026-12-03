@@ -138,6 +138,8 @@ export interface GovernanceRuntime {
     allowsContainmentAction(tool: string, principal: ToolPrincipal): boolean;
   };
   projectRoot(): string;
+  /** Real runtime pins the current workspace across async handler execution. */
+  pinProjectRoot?(root: string): () => void;
 }
 
 /**
@@ -467,6 +469,7 @@ export class ToolRegistry {
         ? { ...result, operationId: operationId!, execution }
         : result;
     let executionStarted = false;
+    let releaseProjectRoot: (() => void) | undefined;
 
     // P6 - cancellation: if the client already cancelled before we start (or
     // cancels during the synchronous policy checks below), refuse
@@ -641,6 +644,13 @@ export class ToolRegistry {
         ) {
           return denyScopeMismatch();
         }
+        if (expectedProject !== undefined && this.container.pinProjectRoot) {
+          try {
+            releaseProjectRoot = this.container.pinProjectRoot(projectRoot);
+          } catch {
+            return denyScopeMismatch();
+          }
+        }
         if (capsuleDecision.capsule && this.container.capsules) {
           this.container.capsules.reserve(capsuleDecision.capsule.id, mutates);
         }
@@ -704,6 +714,7 @@ export class ToolRegistry {
         "not_started",
       );
     } finally {
+      releaseProjectRoot?.();
       this.activeCalls.delete(activeCallId);
     }
   }

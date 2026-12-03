@@ -170,6 +170,234 @@ describe('FleetManager', () => {
     expect(fleet.get(instance.id)).toMatchObject({ state: 'running', terminalExecution: 'trusted-host' });
   });
 
+  const authorityUpdates = {
+    preset: (fleet: FleetManager, id: string) => fleet.setToolsPreset(id, 'readonly'),
+    policy: (fleet: FleetManager, id: string) => fleet.setPolicyMode(id, 'safe'),
+    terminal: (fleet: FleetManager, id: string) => fleet.setTerminalExecution(id, 'sandbox-required'),
+    auth: (fleet: FleetManager, id: string) => fleet.setAuth(id, { mode: 'api-key' }),
+    rotation: (fleet: FleetManager, id: string) => fleet.rotateCredential(id),
+  };
+
+  describe.each(['normal', 'tunnel'] as const)('trusted-host %s authority', executor => {
+    it.each(Object.keys(authorityUpdates) as Array<keyof typeof authorityUpdates>)(
+      'rejects %s mutation without changing persisted authority until the active supervisor stops', change => {
+        const { root, project } = fixture();
+        let alive = true;
+        const fleet = new FleetManager(root, {
+          mainJs: HERE, spawn: stubSpawner([]), stopSession: () => {}, isAlive: () => alive,
+          allowTrustedHostExecution: true,
+        });
+        const { instance, token } = fleet.create({ projectPath: project, toolsPreset: 'full', policyMode: 'danger' });
+        if (executor === 'normal') fleet.start(instance.id);
+        else fleet.startOpenAiTunnel(instance.id, { tunnelId: 'tunnel_' + '7'.repeat(32), apiKey: 'fixture-key' });
+        const before = fleet.get(instance.id);
+        const inventory = join(root, '.folderforge', 'fleet.json');
+        const config = join(root, '.folderforge', 'fleet', `${instance.id}.yaml`);
+        const beforeInventory = readFileSync(inventory, 'utf8');
+        const beforeConfig = readFileSync(config, 'utf8');
+
+        expect(() => authorityUpdates[change](fleet, instance.id)).toThrow('FLEET_CHILD_TERMINATION_UNVERIFIED');
+        expect(fleet.get(instance.id)).toEqual(before);
+        expect(readFileSync(inventory, 'utf8')).toBe(beforeInventory);
+        expect(readFileSync(config, 'utf8')).toBe(beforeConfig);
+        expect(beforeConfig).toContain(token);
+
+        // A stop request/acknowledgement is not proof of exit.
+        const stop = () => executor === 'normal' ? fleet.stop(instance.id) : fleet.stopOpenAiTunnel(instance.id);
+        const state = () => executor === 'normal' ? fleet.get(instance.id).state : fleet.get(instance.id).openAiTunnel?.state;
+        stop();
+        expect(state()).toBe('stopping');
+        expect(() => authorityUpdates[change](fleet, instance.id)).toThrow(/STOP_UNVERIFIED|TERMINATION_UNVERIFIED/);
+        expect(readFileSync(config, 'utf8')).toBe(beforeConfig);
+
+        alive = false;
+        stop();
+        expect(state()).toBe('stopped');
+        expect(() => authorityUpdates[change](fleet, instance.id)).not.toThrow();
+        if (change === 'rotation' || change === 'auth') {
+          expect(fleet.get(instance.id).tokenSha256).not.toBe(before.tokenSha256);
+          expect(readFileSync(config, 'utf8')).not.toContain(token);
+        }
+      },
+    );
+
+    it('retains the authority of an orphaned executor after a control-plane restart', () => {
+      const { root, project } = fixture();
+      const fleet = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]), allowTrustedHostExecution: true });
+      const { instance } = fleet.create({ projectPath: project, toolsPreset: 'full' });
+      const tunnelId = 'tunnel_' + '8'.repeat(32);
+      if (executor === 'normal') fleet.start(instance.id);
+      else fleet.startOpenAiTunnel(instance.id, { tunnelId, apiKey: 'fixture-key' });
+      const config = join(root, '.folderforge', 'fleet', `${instance.id}.yaml`);
+      const persisted = readFileSync(join(root, '.folderforge', 'fleet.json'), 'utf8');
+      const recovered = new FleetManager(root, {
+        allowTrustedHostExecution: true, isAlive: () => true,
+        cmdlineOf: () => executor === 'normal' ? `node ${HERE} --project ${project} --config ${config}` :
+          `node ${HERE} --project ${project} --openai-tunnel ${tunnelId}`,
+      });
+      expect(() => recovered.setTerminalExecution(instance.id, 'sandbox-required')).toThrow('FLEET_CHILD_TERMINATION_UNVERIFIED');
+      expect(recovered.get(instance.id).terminalExecution).toBe('trusted-host');
+      expect(readFileSync(join(root, '.folderforge', 'fleet.json'), 'utf8')).toBe(persisted);
+    });
+  });
+
+  it('refuses a direct sandbox-to-trusted-host change while the sandbox child is live', () => {
+    const { root, project } = fixture();
+    const fleet = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]), allowTrustedHostExecution: true });
+    const { instance } = fleet.create({ projectPath: project, terminalExecution: 'sandbox-required' });
+    fleet.start(instance.id);
+    expect(() => fleet.setTerminalExecution(instance.id, 'trusted-host')).toThrow('FLEET_CHILD_TERMINATION_UNVERIFIED');
+    expect(fleet.get(instance.id).terminalExecution).toBe('sandbox-required');
+  });
+
+  it('does not settle a revoked trusted-host normal run with no observed PID after restart', async () => {
+    const { root, project } = fixture();
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: () => ({ sessionId: 'no-observed-pid', pid: undefined }),
+      stopSession: () => {}, allowTrustedHostExecution: true,
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    const active = fleet.start(instance.id);
+    expect(fleet.stop(instance.id)).toMatchObject({ state: 'stopping', leaseId: active.leaseId });
+
+    // The owner grant is no longer available and the prior session handle
+    // cannot be acted on after reboot. No PID is not proof of process exit.
+    const reloaded = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]), isAlive: () => false });
+    expect(reloaded.get(instance.id).sessionId).toBeUndefined();
+    expect(reloaded.get(instance.id)).toMatchObject({ state: 'failed', leaseId: active.leaseId });
+    await expect(reloaded.stopForTrustedHostTransition(instance.id)).rejects.toThrow('FLEET_PROFILE_STOP_UNVERIFIED');
+    expect(() => reloaded.setTerminalExecution(instance.id, 'sandbox-required')).toThrow('FLEET_CHILD_TERMINATION_UNVERIFIED');
+    expect(() => reloaded.startOpenAiTunnel(instance.id, {
+      tunnelId: 'tunnel_' + '7'.repeat(32), apiKey: 'fixture-key',
+    })).toThrow(/termination is unverified/);
+    expect(reloaded.reconcileRevokedTrustedHosts()).toContain(instance.id);
+    expect(reloaded.get(instance.id)).toMatchObject({ state: 'stopping', leaseId: active.leaseId });
+    expect(reloaded.stop(instance.id)).toMatchObject({ state: 'stopping', leaseId: active.leaseId });
+    expect(() => reloaded.setTerminalExecution(instance.id, 'sandbox-required')).toThrow('FLEET_CHILD_TERMINATION_UNVERIFIED');
+    expect(() => reloaded.start(instance.id)).toThrow(/termination is unverified/);
+  });
+
+  it('publishes trusted-host normal STOPPING before signaling the supervisor', () => {
+    const { root, project } = fixture();
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    let persistedAtSignal: unknown;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => true, allowTrustedHostExecution: true,
+      stopSession: () => { persistedAtSignal = JSON.parse(readFileSync(statePath, 'utf8')).instances[0]; },
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    const active = fleet.start(instance.id);
+    const pending = fleet.stop(instance.id);
+    expect(persistedAtSignal).toMatchObject({ state: 'stopping', pid: active.pid, leaseId: active.leaseId });
+    expect(pending.state).toBe('stopping');
+    expect(new FleetManager(root, { isAlive: () => true }).get(instance.id)).toMatchObject({
+      state: 'failed', leaseId: active.leaseId, pid: active.pid,
+    });
+  });
+
+  it('preserves normal revocation stop intent across a crash at the signal boundary', () => {
+    const { root, project } = fixture();
+    let approved = true;
+    let recovered: FleetManager | undefined;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => true, allowTrustedHostExecution: true,
+      stopSession: () => {
+        // Even a different command line is not a verified stop receipt for a
+        // supervisor whose revocation termination is still in progress.
+        recovered = new FleetManager(root, { isAlive: () => true, cmdlineOf: () => 'other process' });
+      },
+    });
+    fleet.bindTrustedHostConsent({ assertAuthorized: () => {
+      if (!approved) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+    } } as Parameters<FleetManager['bindTrustedHostConsent']>[0]);
+    const { instance } = fleet.create({ projectPath: project, toolsPreset: 'vibe-lite' });
+    const active = fleet.start(instance.id);
+    approved = false;
+    fleet.reconcileRevokedTrustedHosts();
+    expect(recovered?.get(instance.id)).toMatchObject({
+      state: 'failed', pid: active.pid, leaseId: active.leaseId,
+      lastError: 'REVOKED_EXECUTION_UNCERTAIN_AFTER_RESTART',
+    });
+  });
+
+  it('publishes trusted-host normal STOPPING before reaping an orphan during shutdown', () => {
+    const { root, project } = fixture();
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]), allowTrustedHostExecution: true });
+    const { instance } = boot.create({ projectPath: project });
+    const active = boot.start(instance.id);
+    let alive = true;
+    let persistedAtSignal: unknown;
+    const config = join(root, '.folderforge', 'fleet', `${instance.id}.yaml`);
+    const fleet = new FleetManager(root, {
+      isAlive: () => alive, cmdlineOf: () => `node ${HERE} --project ${project} --config ${config}`,
+      killPidTree: () => {
+        persistedAtSignal = JSON.parse(readFileSync(statePath, 'utf8')).instances[0];
+        alive = false;
+      },
+    });
+    fleet.shutdownAll();
+    expect(persistedAtSignal).toMatchObject({ state: 'stopping', pid: active.pid, leaseId: active.leaseId });
+    expect(fleet.get(instance.id).state).toBe('stopped');
+  });
+
+  it.each([undefined, 4001])('retains a trusted-host session (PID %s) when exit subscription fails after spawn', pid => {
+    const { root, project } = fixture();
+    let spawns = 0;
+    let alive = true;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: () => { spawns++; return { sessionId: 'spawned-session', pid }; },
+      stopSession: () => {}, isAlive: () => alive, allowTrustedHostExecution: true,
+      onExit: () => { throw new Error('exit subscription failed'); },
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    expect(() => fleet.start(instance.id)).toThrow('exit subscription failed');
+    const record = fleet.get(instance.id);
+    expect(record).toMatchObject({ state: 'stopping', sessionId: 'spawned-session' });
+    expect(record.leaseId).toBeTruthy();
+    expect(record.pid).toBe(pid);
+    expect(() => fleet.start(instance.id)).toThrow(/termination is unverified/);
+    expect(spawns).toBe(1);
+    expect(fleet.stop(instance.id)).toMatchObject({ state: 'stopping', leaseId: record.leaseId });
+    alive = false;
+    // A missing PID can never satisfy the PID-absence oracle.
+    expect(fleet.stop(instance.id).state).toBe(pid === undefined ? 'stopping' : 'stopped');
+  });
+
+  it.each(['manual', 'revoked'] as const)('retains the exact normal %s STOPPING fence after failed settlement', reason => {
+    const { root, project } = fixture();
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    let alive = true;
+    let approved = true;
+    let racedState = '';
+    const fleet = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner([]), isAlive: () => alive, allowTrustedHostExecution: true,
+      stopSession: () => {
+        const state = JSON.parse(readFileSync(statePath, 'utf8'));
+        // Simulate an independent writer between stop intent and settlement.
+        // A dead PID alone does not authorize overwriting a changed inventory.
+        state.instances[0].name = 'concurrent writer';
+        racedState = JSON.stringify(state);
+        writeFileSync(statePath, racedState);
+        alive = false;
+      },
+    });
+    fleet.bindTrustedHostConsent({ assertAuthorized: () => {
+      if (!approved) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+    } } as Parameters<FleetManager['bindTrustedHostConsent']>[0]);
+    const { instance } = fleet.create({ projectPath: project, toolsPreset: reason === 'revoked' ? 'vibe-lite' : 'full' });
+    const active = fleet.start(instance.id);
+    approved = false;
+    expect(() => reason === 'manual' ? fleet.stop(instance.id) : fleet.reconcileRevokedTrustedHosts())
+      .toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(fleet.get(instance.id)).toMatchObject({
+      state: 'stopping', sessionId: active.sessionId, pid: active.pid, leaseId: active.leaseId,
+    });
+    expect(readFileSync(statePath, 'utf8')).toBe(racedState);
+  });
+
   it('supervises loss of uncapped vibe-lite owner consent despite legacy host opt-in', () => {
     const { root, project } = fixture();
     const calls: string[] = [];

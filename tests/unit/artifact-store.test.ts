@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -57,6 +57,86 @@ describe('ArtifactStore', () => {
   it('retains the per-object bound where data is loaded in memory', () => {
     const objectBound = new ArtifactStore(root, { maxArtifactBytes: 3 });
     expect(() => objectBound.put(Buffer.from('four'), 'text/plain')).toThrow(/1-3 bytes/);
+  });
+
+  it('validates screenshot PNGs before storing any bytes or reusing a legacy artifact', () => {
+    const store = new ArtifactStore(root);
+    const malformed = Buffer.from('not a PNG');
+    expect(() => store.put(malformed, 'image/png', { requireValidPng: true })).toThrow(/PNG/i);
+    expect(store.stats().count).toBe(0);
+
+    // The generic artifact contract still permits arbitrary bytes, even if a
+    // caller labels them as PNG. A prior generic write cannot certify a screenshot.
+    const legacy = store.put(malformed, 'image/png');
+    expect(() => store.put(malformed, 'image/png', { requireValidPng: true })).toThrow(/PNG/i);
+    expect(store.read(legacy.id).data).toEqual(malformed);
+    expect(store.stats().count).toBe(1);
+  });
+
+  it.each([0, 1])('rejects screenshot PNG at %i bytes available decode memory', (available) => {
+    const store = new ArtifactStore(root);
+    const valid = png(2, 2, [[0, 0, 0, 255]]);
+    const memory = vi.spyOn(process, 'availableMemory').mockReturnValue(available);
+    try {
+      expect(() => store.put(valid, 'image/png', { requireValidPng: true })).toThrow(/memory/i);
+      expect(store.stats().count).toBe(0);
+    } finally {
+      memory.mockRestore();
+    }
+  });
+
+  it('checks the compressed payload bound before screenshot decoding', () => {
+    const bytes = png(2, 2, [[0, 0, 0, 255]]);
+    const store = new ArtifactStore(root, { maxArtifactBytes: bytes.length - 1 });
+    const memory = vi.spyOn(process, 'availableMemory');
+    try {
+      expect(() => store.put(bytes, 'image/png', { requireValidPng: true })).toThrow(/bytes/i);
+      expect(memory).not.toHaveBeenCalled();
+      expect(store.stats().count).toBe(0);
+    } finally {
+      memory.mockRestore();
+    }
+  });
+
+  it('preflights oversized PNG dimensions before allocating decode buffers', () => {
+    const bytes = png(2, 2, [[0, 0, 0, 255]]);
+    bytes.writeUInt32BE(0xffffffff, 16);
+    bytes.writeUInt32BE(0xffffffff, 20);
+    const store = new ArtifactStore(root);
+    expect(() => store.put(bytes, 'image/png', { requireValidPng: true })).toThrow(/memory/i);
+    expect(store.stats().count).toBe(0);
+  });
+
+  it('does not certify a deduplicated screenshot when its stored bytes are corrupt', () => {
+    const store = new ArtifactStore(root);
+    const bytes = png(2, 2, [[0, 0, 0, 255]]);
+    const first = store.put(bytes, 'image/png', { requireValidPng: true });
+    writeFileSync(join(store.root, 'objects', first.sha256), 'tampered');
+    expect(() => store.put(bytes, 'image/png', { requireValidPng: true })).toThrow(/integrity mismatch/i);
+  });
+
+  it('rejects screenshot metadata relinked to a different valid artifact address', () => {
+    const store = new ArtifactStore(root);
+    const firstBytes = png(1, 1, [[10, 0, 0, 255]]);
+    const otherBytes = png(1, 1, [[20, 0, 0, 255]]);
+    const first = store.put(firstBytes, 'image/png', { requireValidPng: true });
+    const other = store.put(otherBytes, 'image/png', { requireValidPng: true });
+    writeFileSync(join(store.root, 'metadata', `${first.sha256}.json`), JSON.stringify(other));
+    expect(() => store.put(firstBytes, 'image/png', { requireValidPng: true })).toThrow(/identity mismatch/i);
+    expect(() => store.read(first.id)).toThrow(/identity mismatch/i);
+    expect(store.read(other.id).data).toEqual(otherBytes);
+  });
+
+  it('deduplicates repeated strictly validated screenshots and preserves readable bytes', () => {
+    const store = new ArtifactStore(root);
+    const bytes = png(2, 1, [[10, 20, 30, 255]]);
+    const first = store.put(bytes, 'image/png', { requireValidPng: true });
+    const second = store.put(bytes, 'image/png', { requireValidPng: true });
+
+    expect(second).toEqual(first);
+    expect(first).toMatchObject({ mimeType: 'image/png', width: 2, height: 1 });
+    expect(store.read(first.id).data).toEqual(bytes);
+    expect(store.stats().count).toBe(1);
   });
 
   it('ignores legacy count settings without losing existing artifacts', () => {

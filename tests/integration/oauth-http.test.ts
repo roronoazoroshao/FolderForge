@@ -1,12 +1,16 @@
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT, type KeyLike } from 'jose';
 import type { ToolDefinition, ToolPrincipal, ToolResult } from '../../src/core/types.js';
 import type { ToolRegistry } from '../../src/tools/registry.js';
 import type { Container } from '../../src/runtime/container.js';
 import { createMcpServer } from '../../src/server/mcp-server.js';
-import { startHttpTransport } from '../../src/server/transports/http.js';
+import { startHttpTransport, type HttpTransportOptions } from '../../src/server/transports/http.js';
+import { projectPrincipalId } from '../../src/core/principal.js';
 import { createOAuthRuntime } from '../../src/server/auth/oauth.js';
 
 interface TestKey {
@@ -25,6 +29,7 @@ interface AuthorizationFixture {
 }
 
 const servers: HttpServer[] = [];
+const roots: string[] = [];
 
 afterEach(async () => {
   await Promise.all(
@@ -36,8 +41,7 @@ afterEach(async () => {
         })
     )
   );
-
-
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 async function freePort(): Promise<number> {
@@ -269,7 +273,11 @@ function createRegistryFixture(): {
   return { registry, calls };
 }
 
-async function startOAuthMcp(options?: { key?: TestKey; container?: Container }): Promise<{
+async function startOAuthMcp(options?: {
+  key?: TestKey;
+  container?: Container;
+  workspaceBinding?: HttpTransportOptions['workspaceBinding'];
+}): Promise<{
   key: TestKey;
   auth: AuthorizationFixture;
   resource: string;
@@ -294,6 +302,7 @@ async function startOAuthMcp(options?: { key?: TestKey; container?: Container })
       host: '127.0.0.1',
       port,
       authMode: 'oauth',
+      ...(options?.workspaceBinding ? { workspaceBinding: options.workspaceBinding } : {}),
       oauth: {
         resource,
         issuer: auth.issuer,
@@ -343,6 +352,43 @@ describe('OAuth HTTP MCP protocol', () => {
       `resource_metadata="${fixture.base}/.well-known/oauth-protected-resource/mcp"`
     );
     expect(missing.headers.get('www-authenticate')).toContain('scope="folderforge:read"');
+  });
+
+  it('binds verified OAuth requests to the configured listener root, not the selected root', async () => {
+    const parent = mkdtempSync(join(tmpdir(), 'ff-oauth-project-binding-'));
+    roots.push(parent);
+    const configured = join(parent, 'configured');
+    const other = join(parent, 'other');
+    mkdirSync(configured);
+    mkdirSync(other);
+    let current = other;
+    const fixture = await startOAuthMcp({
+      workspaceBinding: { root: configured, currentRoot: () => current },
+    });
+    const token = await signToken({
+      key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource,
+      scopes: ['folderforge:read'],
+    });
+    const call = (id: number) => rpc(fixture.resource, token, 'tools/call', { name: 'read_test', arguments: {} }, id);
+    // An owner switch before listener startup must not decide the credential's
+    // project; neither a fresh nor a previously authenticated request retargets it.
+    const initiallyDenied = await call(1);
+    expect(initiallyDenied.response.status).toBe(403);
+    expect(JSON.stringify(initiallyDenied.message)).toContain('WORKSPACE_PRINCIPAL_SCOPE_MISMATCH');
+    expect(fixture.calls).toHaveLength(0);
+
+    current = configured;
+    const allowed = await call(2);
+    expect(allowed.response.status).toBe(200);
+    expect((allowed.message.result as { isError?: boolean }).isError).not.toBe(true);
+    expect(fixture.calls[0]?.principal).toMatchObject({
+      authMode: 'oauth', projectId: projectPrincipalId(configured),
+    });
+    current = other;
+    const denied = await call(3);
+    expect(denied.response.status).toBe(403);
+    expect(JSON.stringify(denied.message)).toContain('WORKSPACE_PRINCIPAL_SCOPE_MISMATCH');
+    expect(fixture.calls).toHaveLength(1);
   });
 
   it('advertises per-tool OAuth scopes and enforces write scope before execution', async () => {

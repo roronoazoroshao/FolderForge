@@ -72,6 +72,49 @@ function imageDimensions(mimeType: string, data: Buffer): { width?: number; heig
   }
 }
 
+/**
+ * Playwright produces non-interlaced PNG screenshots. Preflight their IHDR
+ * and chunk framing before the decoder can allocate image-sized buffers.
+ * This is per-payload memory safety, not an aggregate artifact or usage limit.
+ */
+function strictScreenshotPngDimensions(data: Buffer): { width: number; height: number } {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (data.length < 33 || !data.subarray(0, 8).equals(signature) ||
+    data.readUInt32BE(8) !== 13 || data.toString('ascii', 12, 16) !== 'IHDR') {
+    throw new Error('Invalid screenshot PNG header.');
+  }
+  const width = data.readUInt32BE(16);
+  const height = data.readUInt32BE(20);
+  if (width === 0 || height === 0 || data[28] !== 0) {
+    throw new Error('Screenshot PNG requires nonzero dimensions and non-interlaced encoding.');
+  }
+  // pngjs's non-interlaced inflate bounds output by the scanline size; the
+  // interlaced path has an unbounded inflate and is not a Playwright screenshot.
+  // Reserve headroom for decoded, unfiltered, bitmap and intermediate buffers.
+  const estimatedPeakBytes = width * height * 64 + height * 4 + data.length * 4;
+  const availableMemory = process.availableMemory();
+  if (!Number.isFinite(availableMemory) || availableMemory <= 0 ||
+    !Number.isSafeInteger(estimatedPeakBytes) || width * 64 >= 0x7fffffff ||
+    estimatedPeakBytes > availableMemory / 4) {
+    throw new Error('Screenshot PNG exceeds available decode memory.');
+  }
+  let offset = 8;
+  while (offset + 12 <= data.length) {
+    const length = data.readUInt32BE(offset);
+    const type = data.toString('ascii', offset + 4, offset + 8);
+    const end = offset + 12 + length;
+    if (end > data.length || (offset !== 8 && type === 'IHDR')) break;
+    if (type === 'IEND') {
+      if (length !== 0 || end !== data.length) break;
+      const parsed = PNG.sync.read(data, { skipRescale: true });
+      if (parsed.width !== width || parsed.height !== height) break;
+      return { width, height };
+    }
+    offset = end;
+  }
+  throw new Error('Invalid screenshot PNG chunk framing.');
+}
+
 export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
   readonly root: string;
   private readonly objectsDir: string;
@@ -92,7 +135,7 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
   put(
     data: Buffer,
     mimeType: string,
-    details: { sourceTool?: string; label?: string } = {}
+    details: { sourceTool?: string; label?: string; requireValidPng?: boolean } = {}
   ): ArtifactMetadata {
     if (!Buffer.isBuffer(data)) throw new Error('Artifact data must be a Buffer.');
     if (data.byteLength < 1 || data.byteLength > this.maxArtifactBytes) {
@@ -103,14 +146,27 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
       throw new Error('Artifact mimeType is invalid.');
     }
 
+    // Strict screenshot validation follows the existing compressed-byte
+    // bound and precedes both artifact creation and legacy deduplication.
+    if (details.requireValidPng && normalizedMime !== 'image/png') {
+      throw new Error('Strict screenshot PNG validation requires image/png.');
+    }
+    const validatedDimensions = details.requireValidPng ? strictScreenshotPngDimensions(data) : undefined;
     const sha256 = createHash('sha256').update(data).digest('hex');
     const id = `art_${sha256}`;
     const existing = this.tryMetadata(id);
-    if (existing) return existing;
+    if (existing) {
+      if (validatedDimensions && (existing.mimeType !== 'image/png' ||
+        existing.width !== validatedDimensions.width || existing.height !== validatedDimensions.height)) {
+        throw new Error('Existing artifact metadata does not describe the validated screenshot PNG.');
+      }
+      if (validatedDimensions) this.read(id);
+      return existing;
+    }
 
     mkdirSync(this.objectsDir, { recursive: true, mode: 0o700 });
     mkdirSync(this.metadataDir, { recursive: true, mode: 0o700 });
-    const dimensions = imageDimensions(normalizedMime, data);
+    const dimensions = validatedDimensions ?? imageDimensions(normalizedMime, data);
     const metadata: ArtifactMetadata = {
       id,
       sha256,
@@ -149,8 +205,7 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
   }
 
   metadata(id: string): ArtifactMetadata {
-    const sha = this.parseId(id);
-    const metadata = this.readMetadataFile(this.metadataPath(sha));
+    const metadata = this.tryMetadata(id);
     if (!metadata) throw new Error(`Artifact not found: ${id}`);
     return metadata;
   }
@@ -273,11 +328,10 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
   }
 
   private tryMetadata(id: string): ArtifactMetadata | null {
-    try {
-      return this.metadata(id);
-    } catch {
-      return null;
-    }
+    const sha = this.parseId(id);
+    const metadata = this.readMetadataFile(this.metadataPath(sha));
+    if (metadata && metadata.id !== id) throw new Error(`Artifact metadata identity mismatch: ${id}`);
+    return metadata;
   }
 
   private readMetadataFile(path: string): ArtifactMetadata | null {

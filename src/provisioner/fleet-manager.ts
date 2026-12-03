@@ -211,6 +211,10 @@ function tunnelMayBeExecuting(tunnel: FleetOpenAiTunnel | undefined): boolean {
   );
 }
 
+function normalStopUnverified(record: FleetInstance): boolean {
+  return /STOP_UNVERIFIED|STOP_UNCERTAIN|EXECUTION_UNCERTAIN/.test(record.lastError ?? '');
+}
+
 interface PersistedFleetState {
   schemaVersion: 1;
   instances: FleetInstance[];
@@ -532,6 +536,18 @@ export class FleetManager {
       record.toolsPreset === 'vibe-lite';
   }
 
+  /** Desired configuration must not hide a still-running host-capable child
+   * from grant supervision or pretend that its credentials were rotated. */
+  private assertHostAuthorityQuiescent(record: FleetInstance, next = record.terminalExecution): void {
+    if (record.terminalExecution !== 'trusted-host' && next !== 'trusted-host') return;
+    if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping' ||
+        record.pid !== undefined || record.sessionId !== undefined || record.leaseId !== undefined ||
+        normalStopUnverified(record) || tunnelMayBeExecuting(record.openAiTunnel) ||
+        record.openAiTunnel?.leaseId !== undefined) {
+      throw new Error('FLEET_CHILD_TERMINATION_UNVERIFIED');
+    }
+  }
+
   /** Detect revoked on-host grants and supervise previously running children. */
   reconcileRevokedTrustedHosts(): string[] {
     const candidates = this.instances.filter((item) =>
@@ -598,19 +614,12 @@ export class FleetManager {
         }
       }
       affected.push(record.id);
-      if ((record.pid !== undefined && this.isAliveFn(record.pid)) ||
-          (record.pid === undefined && record.sessionId !== undefined)) {
+      if (record.pid === undefined || this.isAliveFn(record.pid)) {
         record.lastError = 'REVOKED_EXECUTION_UNCERTAIN';
         this.persist();
         continue;
       }
-      record.state = 'stopped';
-      record.lastError = 'TRUSTED_HOST_REVOKED_VERIFIED_STOP';
-      delete record.pid;
-      delete record.sessionId;
-      delete record.leaseId;
-      this.touch(record);
-      this.persist();
+      this.settleInstanceStopped(record, 'TRUSTED_HOST_REVOKED_VERIFIED_STOP');
     }
     return affected;
   }
@@ -632,7 +641,7 @@ export class FleetManager {
   updateProfileAtomically(id: string, tuple: FleetProfileTuple, consent: TrustedHostConsentService): FleetInstance {
     const record = this.mutable(id);
     if (record.pid !== undefined || record.sessionId !== undefined ||
-        record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED')) {
+        record.leaseId !== undefined || normalStopUnverified(record)) {
       throw new Error('FLEET_CHILD_TERMINATION_UNVERIFIED');
     }
     if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping' ||
@@ -666,7 +675,7 @@ export class FleetManager {
     const record = this.mutable(id);
     if (record.authMode !== 'none') throw new Error('FLEET_AUTH_ALREADY_CONFIGURED');
     if (record.pid !== undefined || record.sessionId !== undefined ||
-        record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED')) {
+        record.leaseId !== undefined || normalStopUnverified(record)) {
       throw new Error('FLEET_CHILD_TERMINATION_UNVERIFIED');
     }
     if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping' ||
@@ -870,7 +879,7 @@ export class FleetManager {
       throw new Error('FLEET_INSTANCE_STOPPING');
     }
     if (record.terminalExecution === 'trusted-host' &&
-        (record.state === 'stopping' || record.lastError?.includes('STOP_UNCERTAIN'))) {
+        (record.state === 'stopping' || normalStopUnverified(record))) {
       throw new Error(`Instance ${id} cannot start while execution termination is unverified.`);
     }
     this.assertSpawnReady();
@@ -906,8 +915,13 @@ export class FleetManager {
         this.onExitFn(session.sessionId, () => this.handleExit(id, session.sessionId, leaseId));
       }
     } catch (error) {
-      record.state = 'failed';
-      record.lastError = error instanceof Error ? error.message : String(error);
+      // A subscription failure after spawn does not prove that the host
+      // supervisor exited. Preserve the lease/session even if no PID was
+      // returned, and fence new starts until its termination is observed.
+      const hostSpawned = record.terminalExecution === 'trusted-host' && record.sessionId !== undefined;
+      record.state = hostSpawned ? 'stopping' : 'failed';
+      record.lastError = hostSpawned ? 'TRUSTED_HOST_STOP_UNCERTAIN' :
+        (error instanceof Error ? error.message : String(error));
       this.persist();
       throw error;
     }
@@ -922,6 +936,18 @@ export class FleetManager {
     // verified transition, even if a second browser clicks Stop.
     if (record.state === 'stopping' &&
         record.lastError?.startsWith('FLEET_PROFILE_STOP_')) return cloneInstance(record);
+    if (record.lastError?.startsWith(RESTART_STOP_UNVERIFIED) && record.pid === undefined) return cloneInstance(record);
+    if (record.terminalExecution === 'trusted-host' && record.state !== 'stopped' &&
+        (record.state === 'running' || record.state === 'starting' || record.state === 'stopping' ||
+          record.pid !== undefined || record.sessionId !== undefined || record.leaseId !== undefined ||
+          normalStopUnverified(record))) {
+      // Fence the old authority durably before any signal, including orphan
+      // recovery. Crash/reload must never normalize an ambiguous stop to safe.
+      record.state = 'stopping';
+      record.lastError = 'TRUSTED_HOST_STOP_UNCERTAIN';
+      this.touch(record);
+      this.persist();
+    }
     // No live session but a recorded pid: an orphan from a previous plane
     // life — reap it (fingerprint-gated, best-effort) before converging.
     if (record.sessionId === undefined && record.state !== 'stopped') {
@@ -954,20 +980,35 @@ export class FleetManager {
       return cloneInstance(record);
     }
     if (record.terminalExecution === 'trusted-host' && record.pid === undefined &&
-        record.sessionId !== undefined) {
+        (record.sessionId !== undefined || record.leaseId !== undefined || normalStopUnverified(record))) {
       record.state = 'stopping';
       record.lastError = 'TRUSTED_HOST_STOP_UNCERTAIN';
       this.touch(record);
       this.persist();
       return cloneInstance(record);
     }
+    this.settleInstanceStopped(record, normalStopUnverified(record) ? undefined : record.lastError);
+    return cloneInstance(record);
+  }
+
+  private settleInstanceStopped(record: FleetInstance, lastError: string | undefined): void {
+    const before = { ...record };
     record.state = 'stopped';
     delete record.sessionId;
     delete record.pid;
     delete record.leaseId;
+    if (lastError === undefined) delete record.lastError;
+    else record.lastError = lastError;
     this.touch(record);
-    this.persist();
-    return cloneInstance(record);
+    try {
+      this.persist();
+    } catch (error) {
+      // An observed PID exit is not authority to overwrite a concurrently
+      // changed registry. Keep the exact cached stop fence for recovery.
+      Object.assign(record, before);
+      if (before.lastError === undefined) delete record.lastError;
+      throw error;
+    }
   }
 
   /**
@@ -1003,7 +1044,7 @@ export class FleetManager {
           throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
         }
         if (record.pid === undefined && (record.sessionId !== undefined ||
-            record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED'))) {
+            record.leaseId !== undefined || normalStopUnverified(record))) {
           throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
         }
         if (record.pid !== undefined || record.state === 'stopping' ||
@@ -1095,6 +1136,7 @@ export class FleetManager {
   ): { instance: FleetInstance; token?: string; apiKey?: string; restartRequired: boolean } {
     const record = this.mutable(id);
     if (tunnelStopUnverified(record.openAiTunnel)) throw new Error(TUNNEL_STOP_UNVERIFIED);
+    this.assertHostAuthorityQuiescent(record);
     if (!(FLEET_AUTH_MODES as readonly string[]).includes(input.mode)) {
       throw new Error(`Unknown auth mode: ${input.mode} (allowed: ${FLEET_AUTH_MODES.join(', ')})`);
     }
@@ -1175,6 +1217,10 @@ export class FleetManager {
     const record = this.mutable(id);
     if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping') {
       throw new Error(`Stop instance ${id} before starting its OpenAI tunnel supervisor.`);
+    }
+    if (record.terminalExecution === 'trusted-host' &&
+        (record.pid !== undefined || record.sessionId !== undefined || record.leaseId !== undefined || normalStopUnverified(record))) {
+      throw new Error(`Instance ${id} cannot start its OpenAI tunnel while execution termination is unverified.`);
     }
     if (record.openAiTunnel?.state === 'running' || record.openAiTunnel?.state === 'starting') {
       throw new Error(`OpenAI tunnel for ${id} is already ${record.openAiTunnel.state}.`);
@@ -1352,7 +1398,6 @@ export class FleetManager {
     try {
       this.withDeletionInventoryLock(() => {
         for (const record of this.instances) {
-          this.reapRecordedInstanceOrphan(record);
           try {
             this.stop(record.id);
           } catch {
@@ -1533,6 +1578,7 @@ export class FleetManager {
           (record.toolsPreset === 'vibe-lite' || preset === 'vibe-lite')) {
         throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
       }
+      if (record.toolsPreset !== preset) this.assertHostAuthorityQuiescent(record);
       record.toolsPreset = preset;
       this.touch(record);
       this.persist();
@@ -1551,6 +1597,7 @@ export class FleetManager {
           record.policyMode !== mode) {
         throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
       }
+      if (record.policyMode !== mode) this.assertHostAuthorityQuiescent(record);
       record.policyMode = mode;
       // Strip the retired escape hatch whenever the record is touched.
       delete record.allowCriticalInDanger;
@@ -1581,6 +1628,7 @@ export class FleetManager {
         // monitor by changing only the desired profile.
         throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
       }
+      if (record.terminalExecution !== profile) this.assertHostAuthorityQuiescent(record, profile);
       if (profile === 'trusted-host' && !this.allowTrustedHostExecution) {
         throw new Error('Trusted host execution requires operator startup opt-in: terminal.sandbox.mode=process and requireInDanger=false.');
       }
@@ -1987,6 +2035,7 @@ export class FleetManager {
       const revokedUncertain = instance.terminalExecution === 'trusted-host' &&
         instance.state === 'stopping' &&
         (instance.lastError === 'REVOKED_EXECUTION_UNCERTAIN' ||
+          instance.lastError === 'TRUSTED_HOST_REVOKED_STOP_PENDING' ||
           instance.lastError === 'TRUSTED_HOST_STOP_UNCERTAIN');
       const transitionUncertain = (instance.state === 'stopping' &&
         (instance.lastError === 'FLEET_PROFILE_STOP_UNVERIFIED' ||

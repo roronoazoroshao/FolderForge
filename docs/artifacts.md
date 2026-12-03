@@ -19,7 +19,13 @@ The public tools are:
 - `artifact_put`, `artifact_list`, `artifact_get`, and `artifact_delete`;
 - `artifact_compare` for deterministic PNG pixel comparison;
 - `browser_screenshot`, which now preserves the MCP image block and also returns
-  content-addressed artifact metadata;
+  content-addressed artifact metadata. A missing or invalid image block fails
+  the screenshot rather than treating a child-reported path as usable image
+  evidence. A Playwright PNG screenshot is decoded only after checking the
+  existing single-artifact payload bound, non-interlaced framing and actual
+  available decode memory; JPEG framing (not entropy/pixel decoding) is
+  validated. These checks are not proof that an external client rendered the
+  returned image;
 - `browser_visual_compare`, which captures a PNG, compares it to a baseline, and
   can store a red diff artifact;
 - `browser_accessibility_audit`, which runs a fixed read-only DOM audit.

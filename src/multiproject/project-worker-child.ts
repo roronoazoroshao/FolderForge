@@ -62,6 +62,7 @@ process.on("message", (data: unknown) => {
       });
     const allowedToolNames = new Set(registry.listAgentActive().map((tool) => tool.name));
     server = await startHttpTransport(makeServer, {
+      workspaceBinding: { root: message.projectRoot, currentRoot: () => localContainer.projectRoot() },
       host: "127.0.0.1", port: 0, path: "/mcp",
       protocolMode: "dual", authMode: "token", token: message.token,
       requireAuth: true, corsOrigins: [],

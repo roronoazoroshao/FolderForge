@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PNG } from 'pngjs';
@@ -19,6 +19,13 @@ function png(red: number): Buffer {
   image.data[3] = 255;
   return PNG.sync.write(image);
 }
+
+// Baseline and progressive 2×2 grayscale JPEG fixtures. These verify JPEG
+// result handling; they are not a captured browser screenshot.
+const jpegFixtures = [
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AGV//9k=',
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wgALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/aAAgBAQAAAAE//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oACAEBAAAAEP8A/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=',
+];
 
 function context(
   root: string,
@@ -67,6 +74,85 @@ describe('browser artifact, visual, and accessibility quality tools', () => {
     });
     expect(ctx.container.artifacts.stats()).toMatchObject({ count: 1, bytes: bytes.length });
     expect(callTool).toHaveBeenCalledWith('browser_take_screenshot', { fullPage: true });
+  });
+
+  it.each(jpegFixtures.map((data, index) => [index === 0 ? 'baseline' : 'progressive', data]))(
+    'persists a complete %s JPEG image using the existing format option',
+    async (_label, data) => {
+      const callTool = vi.fn(async () => ({
+        content: [{ type: 'image', mimeType: 'image/jpeg', data }],
+      }));
+      const ctx = context(root, callTool);
+      const result = await tools.get('browser_screenshot')!.handler({ type: 'jpeg' }, ctx);
+      expect(result.ok).toBe(true);
+      expect(result.content).toEqual([{ kind: 'image', mimeType: 'image/jpeg', data }]);
+      expect(result.data).toMatchObject({ artifact: { mimeType: 'image/jpeg' } });
+      expect(callTool).toHaveBeenCalledWith('browser_take_screenshot', { type: 'jpeg' });
+    }
+  );
+
+  it('does not certify a JPEG screenshot whose deduplicated artifact is corrupt', async () => {
+    const data = jpegFixtures[0]!;
+    const ctx = context(root, async () => ({
+      content: [{ type: 'image', mimeType: 'image/jpeg', data }],
+    }));
+    const screenshot = tools.get('browser_screenshot')!;
+    const first = await screenshot.handler({ type: 'jpeg' }, ctx);
+    expect(first.ok).toBe(true);
+    const artifact = ctx.container.artifacts.list()[0]!;
+    writeFileSync(join(ctx.container.artifacts.root, 'objects', artifact.sha256), 'tampered');
+    expect(await screenshot.handler({ type: 'jpeg' }, ctx)).toMatchObject({
+      ok: false, error: expect.stringContaining('integrity mismatch'),
+    });
+  });
+
+  it('rejects path-only screenshot responses without claiming usable image evidence', async () => {
+    const ctx = context(root, async () => ({
+      content: [{ type: 'text', text: 'Saved screenshot to screenshot.png' }],
+    }));
+
+    const result = await tools.get('browser_screenshot')!.handler({}, ctx);
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('image'),
+      content: [{ kind: 'text', text: 'Saved screenshot to screenshot.png' }],
+    });
+    expect(ctx.container.artifacts.stats().count).toBe(0);
+  });
+
+  it.each([
+    ['non-canonical base64', 'image/png', png(10).toString('base64') + '!!!'],
+    ['invalid PNG bytes', 'image/png', Buffer.from('not a PNG').toString('base64')],
+    ['invalid JPEG bytes', 'image/jpeg', Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64')],
+    ['truncated JPEG', 'image/jpeg', Buffer.from(jpegFixtures[0], 'base64').subarray(0, -1).toString('base64')],
+    ['unsupported media type', 'application/octet-stream', png(10).toString('base64')],
+  ])('rejects %s as screenshot evidence', async (_label, mimeType, data) => {
+    const ctx = context(root, async () => ({
+      content: [{ type: 'image', mimeType, data }],
+    }));
+
+    const result = await tools.get('browser_screenshot')!.handler({}, ctx);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('image') });
+    expect(result.content?.some((block) => block.kind === 'image') ?? false).toBe(false);
+    expect(ctx.container.artifacts.stats().count).toBe(0);
+  });
+
+  it('rejects unexpected multiple screenshot image blocks without promoting malformed content', async () => {
+    const ctx = context(root, async () => ({
+      content: [
+        { type: 'text', text: 'Screenshot diagnostics' },
+        { type: 'image', mimeType: 'image/png', data: png(10).toString('base64') },
+        { type: 'image', mimeType: 'image/png', data: 'bogus' },
+      ],
+    }));
+
+    const result = await tools.get('browser_screenshot')!.handler({}, ctx);
+    expect(result).toMatchObject({
+      ok: false,
+      content: [{ kind: 'text', text: 'Screenshot diagnostics' }],
+      data: { content: [{ type: 'text', text: 'Screenshot diagnostics' }] },
+    });
+    expect(ctx.container.artifacts.stats().count).toBe(0);
   });
 
   it('captures and compares a visual artifact with deterministic pixel metrics', async () => {

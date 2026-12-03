@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PathPolicy } from '../../src/policy/path-policy.js';
@@ -98,6 +98,68 @@ describe('PathPolicy', () => {
     } finally {
       rmSync(link, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('rejects writing through a dangling link to a new file outside the workspace', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'ff dangling target-'));
+    const target = join(outside, 'new.txt');
+    const link = join(root, 'dangling-file-link');
+    try {
+      symlinkSync(target, link, 'file');
+      const policy = new PathPolicy([root], denied);
+      expect(() => writeFileSync(policy.resolveSafe(link, root), 'unsafe\n')).toThrow(PathEscapeError);
+      expect(existsSync(target)).toBe(false);
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a missing descendant through a dangling directory link or junction', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'ff dangling ancestor-'));
+    const target = join(outside, 'removed-dir');
+    const link = join(root, 'dangling-directory-link');
+    try {
+      mkdirSync(target);
+      symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+      rmSync(target, { recursive: true });
+      const policy = new PathPolicy([root], denied);
+      expect(() => policy.resolveSafe(join(link, 'new.txt'), root)).toThrow(PathEscapeError);
+    } finally {
+      rmSync(link, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an allowed-looking alias to a denied directory inside the workspace', () => {
+    const target = join(root, 'node_modules');
+    const link = join(root, 'dependency-alias');
+    try {
+      mkdirSync(target);
+      writeFileSync(join(target, 'secret.txt'), 'protected\n');
+      symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+      const policy = new PathPolicy([root], denied);
+      expect(() => policy.resolveSafe(join(link, 'secret.txt'), root)).toThrow(PathEscapeError);
+      expect(() => policy.resolveSafe(join(link, 'new.txt'), root)).toThrow(PathEscapeError);
+    } finally {
+      rmSync(link, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an alias to a protected credential directory inside the workspace', () => {
+    const target = join(root, '.ssh');
+    const link = join(root, 'key-alias');
+    try {
+      mkdirSync(target);
+      writeFileSync(join(target, 'key.txt'), 'protected\n');
+      symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+      const policy = new PathPolicy([root], []);
+      expect(() => policy.resolveSafe(join(link, 'key.txt'), root)).toThrow(PathEscapeError);
+    } finally {
+      rmSync(link, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
     }
   });
 });

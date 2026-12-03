@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import {
   basename,
   dirname,
@@ -28,7 +28,10 @@ export function canonicalCandidatePath(input: string): string {
   let probe = absolute;
   const suffix: string[] = [];
 
-  while (!existsSync(probe)) {
+  // A dangling link is an existing filesystem entry even though existsSync
+  // reports false. Never treat it (or inaccessible/invalid ancestors) as an
+  // ordinary missing suffix: a later write could follow it outside the root.
+  while (!lstatSync(probe, { throwIfNoEntry: false })) {
     const parent = dirname(probe);
     if (parent === probe) {
       throw new Error(`PATH_CANONICALIZATION_FAILED: no existing ancestor for ${absolute}`);

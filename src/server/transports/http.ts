@@ -9,7 +9,8 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { logger } from '../../core/logger.js';
 import type { HttpAuthMode, OAuthHttpAuthConfig, ToolPrincipal } from '../../core/types.js';
-import { agentPrincipalFromCredential, scopedSessionId } from '../../core/principal.js';
+import { agentPrincipalFromCredential, projectPrincipalId, scopedSessionId } from '../../core/principal.js';
+import { canonicalExistingPath } from '../../core/path-identity.js';
 import {
   buildBearerChallenge,
   createOAuthRuntime,
@@ -30,6 +31,10 @@ export interface HttpTransportOptions {
   path?: string;
   protocolMode?: ProtocolMode;
   modernServerFactory?: (principal: ToolPrincipal) => ModernSdkServer;
+  /** Production listeners pin token/OAuth authority to their configured
+   * project, not the process-wide mutable workspace selector.
+   * Omit only for standalone MCP fixtures without a FolderForge workspace. */
+  workspaceBinding?: { root: string; currentRoot: () => string };
   /** Explicit auth mode. Omit to preserve legacy inference. */
   authMode?: HttpAuthMode;
   /** OAuth resource-server configuration when `authMode=oauth`. */
@@ -334,6 +339,32 @@ export async function startHttpTransport(
     if (!gatewayGuard.token) throw new Error('HTTP gateway guard token must not be empty');
   }
 
+  // Bind the project before asynchronous startup or SDK session creation. The
+  // authenticated principal is derived from credentials, never request data.
+  // Auth-none/stdio retain the local multi-project behavior.
+  const workspaceBinding = opts.workspaceBinding;
+  const boundRoot = authMode !== 'none' && workspaceBinding
+    ? canonicalExistingPath(workspaceBinding.root)
+    : undefined;
+  const boundProjectId = boundRoot === undefined ? undefined : projectPrincipalId(boundRoot);
+  const requireBoundProject = (res: ServerResponse): boolean => {
+    if (boundRoot === undefined) return true;
+    try {
+      if (canonicalExistingPath(workspaceBinding!.currentRoot()) === boundRoot) return true;
+    } catch {
+      // Missing or unresolvable workspace fails closed, never rebinds.
+    }
+    writeJson(res, 403, {
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32000,
+        message: 'WORKSPACE_PRINCIPAL_SCOPE_MISMATCH: active workspace does not match this authenticated listener. Restore the bound workspace or restart the listener under authorized configuration.',
+      },
+    });
+    return false;
+  };
+
   const oauthRuntime = authMode === 'oauth' ? await createOAuthRuntime(opts.oauth!) : undefined;
   const instanceId = `http_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
   const startedAt = new Date().toISOString();
@@ -405,6 +436,7 @@ export async function startHttpTransport(
     const transport = new StreamableHTTPServerTransport({});
     try {
       await server.connect(transport as Transport);
+      if (!requireBoundProject(res)) return;
       await transport.handleRequest(req, res, parsedBody);
     } finally {
       await Promise.allSettled([transport.close(), server.close()]);
@@ -445,6 +477,7 @@ export async function startHttpTransport(
       body: JSON.stringify(body),
       signal: abort.signal,
     });
+    if (!requireBoundProject(res)) return;
     const webRes = await modernHandler.fetch(webReq, { parsedBody: body });
     res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
     if (webRes.body) {
@@ -459,8 +492,12 @@ export async function startHttpTransport(
   const handleMcp = async (
     req: IncomingMessage,
     res: ServerResponse,
-    principal: ToolPrincipal
+    verifiedPrincipal: ToolPrincipal
   ): Promise<void> => {
+    if (!requireBoundProject(res)) return;
+    const principal = boundProjectId === undefined
+      ? verifiedPrincipal
+      : { ...verifiedPrincipal, projectId: boundProjectId };
     const requestedSessionId = sessionHeader(req);
     if (requestedSessionId) {
       const session = sessions.get(requestedSessionId);
@@ -477,6 +514,11 @@ export async function startHttpTransport(
       // carrying a valid Mcp-Session-Id. Resolve the era before dispatching
       // anything to the legacy SDK, including claims hidden in body _meta.
       let legacySessionBody: unknown;
+      const rejectMixedEra = (): void => writeJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32602, message: 'Modern protocol claims are forbidden in a legacy MCP session' },
+      });
       if (opts.protocolMode === 'dual') {
         const version = req.headers['mcp-protocol-version'];
         const legacyVersion = version === undefined ||
@@ -486,26 +528,27 @@ export async function startHttpTransport(
           req.headers['mcp-method'] !== undefined ||
           req.headers['mcp-name'] !== undefined ||
           Object.keys(req.headers).some(name => name.startsWith('mcp-param-'));
-        const rejectMixedEra = (): void => writeJson(res, 400, {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32602, message: 'Modern protocol claims are forbidden in a legacy MCP session' },
-        });
         if (hasModernHeaders) {
           rejectMixedEra();
           return;
         }
-        if (req.method === 'POST') {
-          try {
-            legacySessionBody = await readJsonBody(req);
-          } catch (error) {
-            writeJson(res, 400, {
-              jsonrpc: '2.0',
-              id: null,
-              error: { code: -32700, message: error instanceof SyntaxError ? 'Invalid JSON request body' : String(error) },
-            });
-            return;
-          }
+      }
+
+      // The SDK would otherwise asynchronously consume a legacy POST body
+      // after our authority check. Inspect it before the final request-bound
+      // root check, as the dual-era route already does.
+      if (req.method === 'POST' && (opts.protocolMode === 'dual' || boundProjectId !== undefined)) {
+        try {
+          legacySessionBody = await readJsonBody(req);
+        } catch (error) {
+          writeJson(res, 400, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: error instanceof SyntaxError ? 'Invalid JSON request body' : String(error) },
+          });
+          return;
+        }
+        if (opts.protocolMode === 'dual') {
           const messages = Array.isArray(legacySessionBody) ? legacySessionBody : [legacySessionBody];
           const claimsModern = messages.some(message => {
             if (!message || typeof message !== 'object' || Array.isArray(message)) return false;
@@ -520,6 +563,7 @@ export async function startHttpTransport(
           }
         }
       }
+      if (!requireBoundProject(res)) return;
 
       session.activeRequests += 1;
       try {
@@ -551,6 +595,7 @@ export async function startHttpTransport(
       return;
     }
 
+    if (!requireBoundProject(res)) return;
     if (opts.protocolMode === 'dual') {
       const rpc = parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
         ? parsedBody as Record<string, unknown> : {};
@@ -584,6 +629,10 @@ export async function startHttpTransport(
     }
 
     const session = await createStatefulSession(principal);
+    if (!requireBoundProject(res)) {
+      await closeSession(session.id, 'project_scope_changed');
+      return;
+    }
     session.activeRequests += 1;
     try {
       await session.transport.handleRequest(req, res, parsedBody);

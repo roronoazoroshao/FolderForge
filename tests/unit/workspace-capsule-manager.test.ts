@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { WorkspaceCapsuleManager } from '../../src/capsule/workspace-capsule-manager.js';
@@ -42,6 +42,26 @@ afterEach(() => {
 });
 
 describe('WorkspaceCapsuleManager', () => {
+  it('denies ambiguous roots for their own principal without denying unrelated authorized principals', () => {
+    const projectRoot = root();
+    const capsules = manager(projectRoot);
+    const staleRoot = join(projectRoot, 'stale-root');
+    const missingRoot = join(projectRoot, 'missing-root');
+    mkdirSync(staleRoot);
+    mkdirSync(missingRoot);
+    const allowedCapsule = capsules.create({ workspaceRoot: projectRoot, principalId: 'principal:agent-a', profile: 'develop' });
+    const staleCapsule = capsules.create({ workspaceRoot: staleRoot, principalId: 'principal:stale', profile: 'develop' });
+    rmSync(staleRoot, { recursive: true });
+    symlinkSync(missingRoot, staleRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    rmSync(missingRoot, { recursive: true });
+
+    const read = { name: 'file_read', risk: 'LOW' as const, mutates: false, args: {} };
+    // An invalid own binding must not fall through to optional unscoped access.
+    expect(capsules.check(principal(projectRoot, { id: staleCapsule.principalId }), projectRoot, read))
+      .toMatchObject({ kind: 'deny', capsule: { id: staleCapsule.id }, reason: expect.stringMatching(/identity cannot be verified/) });
+    expect(capsules.check(principal(projectRoot), projectRoot, read)).toMatchObject({ kind: 'allow', capsule: { id: allowedCapsule.id } });
+  });
+
   it('persists an exact workspace/principal/session binding and reloads it', () => {
     const projectRoot = root();
     const first = manager(projectRoot);
