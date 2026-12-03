@@ -26,6 +26,8 @@ interface PersistedTaskRecord {
   schemaVersion: 1;
   task: Task;
   ownerId: string;
+  /** Non-secret hash of the exact server-authorized grant/launch/session tuple. */
+  authoritySha256?: string;
   tool: string;
   argsSha256: string;
   argsSummary: unknown;
@@ -42,6 +44,16 @@ export interface TaskToolExecutor {
   ): Promise<ToolResult>;
 }
 
+/** Server-private task authority; never construct from request arguments. */
+export interface TaskAuthority {
+  /** Stable canonical non-secret grant/launch/session identity; not a credential or operation ID. */
+  readonly key: string;
+  /** Re-resolve through the live authority broker and return the current canonical key. */
+  revalidate(): string | Promise<string>;
+  /** Optional server-private, current workspace attachment for descriptor-backed operations. */
+  workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }>;
+}
+
 export interface CreateToolTaskOptions {
   registry: TaskToolExecutor;
   principal: ToolPrincipal;
@@ -50,6 +62,27 @@ export interface CreateToolTaskOptions {
   ttl?: number;
   pollInterval?: number;
   notify?: (task: Task) => Promise<void>;
+  authority?: TaskAuthority;
+}
+
+const AUTHORITY_UNAVAILABLE = 'MCP task authority is unavailable or stale.';
+
+function pinAuthority(authority: TaskAuthority): TaskAuthority {
+  const key = authority.key;
+  const revalidate = authority.revalidate.bind(authority);
+  if (typeof key !== 'string' || key.length === 0) throw new Error(AUTHORITY_UNAVAILABLE);
+  const workspaceAttachment = authority.workspaceAttachment?.bind(authority);
+  return Object.freeze({ key, revalidate, ...(workspaceAttachment ? { workspaceAttachment } : {}) });
+}
+
+async function verifyAuthority(authority: TaskAuthority): Promise<string> {
+  try {
+    if (await authority.revalidate() !== authority.key) throw new Error(AUTHORITY_UNAVAILABLE);
+    return createHash('sha256').update('folderforge-task-authority\0').update(authority.key).digest('hex');
+  } catch {
+    // Do not expose or persist broker details, grant material, or credentials.
+    throw new Error(AUTHORITY_UNAVAILABLE);
+  }
 }
 
 function clamp(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -91,6 +124,8 @@ export class McpTaskManager {
   }
 
   async createToolTask(options: CreateToolTaskOptions): Promise<Task> {
+    const authority = options.authority && pinAuthority(options.authority);
+    const authoritySha256 = authority && await verifyAuthority(authority);
     this.cleanupExpired();
     const definition = options.registry.get(options.tool);
     if (!definition || definition.audience !== 'agent') {
@@ -120,6 +155,7 @@ export class McpTaskManager {
       schemaVersion: SCHEMA_VERSION,
       task,
       ownerId: options.principal.id,
+      ...(authoritySha256 ? { authoritySha256 } : {}),
       tool: options.tool,
       argsSha256: createHash('sha256').update(argsText).digest('hex'),
       argsSummary,
@@ -136,7 +172,7 @@ export class McpTaskManager {
 
     const controller = new AbortController();
     this.controllers.set(task.taskId, controller);
-    void this.execute(record, options, controller);
+    void this.execute(record, options, controller, authority);
     return { ...task };
   }
 
@@ -146,10 +182,25 @@ export class McpTaskManager {
     return { ...record.task };
   }
 
+  async getAuthorized(taskId: string, principal: ToolPrincipal, authority: TaskAuthority): Promise<Task> {
+    const authoritySha256 = await verifyAuthority(pinAuthority(authority));
+    this.cleanupExpired();
+    return { ...this.requireOwned(taskId, principal, authoritySha256).task };
+  }
+
   list(principal: ToolPrincipal, cursor?: string): { tasks: Task[]; nextCursor?: string } {
+    return this.listOwned(principal, cursor);
+  }
+
+  async listAuthorized(principal: ToolPrincipal, authority: TaskAuthority, cursor?: string): Promise<{ tasks: Task[]; nextCursor?: string }> {
+    const authoritySha256 = await verifyAuthority(pinAuthority(authority));
+    return this.listOwned(principal, cursor, authoritySha256);
+  }
+
+  private listOwned(principal: ToolPrincipal, cursor?: string, authoritySha256?: string): { tasks: Task[]; nextCursor?: string } {
     this.cleanupExpired();
     const records = [...this.records.values()]
-      .filter((record) => principal.role === 'admin' || record.ownerId === principal.id)
+      .filter((record) => this.isOwned(record, principal, authoritySha256))
       .sort((a, b) => b.task.createdAt.localeCompare(a.task.createdAt));
     let start = 0;
     if (cursor) {
@@ -167,7 +218,17 @@ export class McpTaskManager {
 
   result(taskId: string, principal: ToolPrincipal): { result: ToolResult; hasOutputSchema: boolean } {
     this.cleanupExpired();
-    const record = this.requireOwned(taskId, principal);
+    return this.readResult(this.requireOwned(taskId, principal));
+  }
+
+  async resultAuthorized(taskId: string, principal: ToolPrincipal, authority: TaskAuthority): Promise<{ result: ToolResult; hasOutputSchema: boolean }> {
+    const authoritySha256 = await verifyAuthority(pinAuthority(authority));
+    this.cleanupExpired();
+    return this.readResult(this.requireOwned(taskId, principal, authoritySha256));
+  }
+
+  private readResult(record: PersistedTaskRecord): { result: ToolResult; hasOutputSchema: boolean } {
+    const taskId = record.task.taskId;
     if (!isTerminal(record.task.status)) {
       throw new Error(`Task ${taskId} is not complete (status=${record.task.status}).`);
     }
@@ -182,6 +243,26 @@ export class McpTaskManager {
   ): Promise<Task> {
     this.cleanupExpired();
     const record = this.requireOwned(taskId, principal);
+    return this.cancelOwned(record, notify);
+  }
+
+  async cancelAuthorized(
+    taskId: string,
+    principal: ToolPrincipal,
+    authority: TaskAuthority,
+    notify?: (task: Task) => Promise<void>,
+  ): Promise<Task> {
+    const pinned = pinAuthority(authority);
+    const authoritySha256 = await verifyAuthority(pinned);
+    this.cleanupExpired();
+    const record = this.requireOwned(taskId, principal, authoritySha256);
+    await this.cancelOwned(record, notify, pinned);
+    // Notification delivery may have awaited arbitrary client/network work.
+    return this.getAuthorized(taskId, principal, pinned);
+  }
+
+  private async cancelOwned(record: PersistedTaskRecord, notify?: (task: Task) => Promise<void>, authority?: TaskAuthority): Promise<Task> {
+    const taskId = record.task.taskId;
     if (isTerminal(record.task.status)) {
       throw new McpError(
         ErrorCode.InvalidParams,
@@ -201,7 +282,7 @@ export class McpTaskManager {
       summary: `cancelled ${taskId}`,
       detail: { taskId, ownerId: record.ownerId },
     });
-    await this.safeNotify(notify, record.task);
+    await this.safeNotify(notify, record, authority);
     return { ...record.task };
   }
 
@@ -209,22 +290,49 @@ export class McpTaskManager {
     return this.list(principal).tasks.map((task) => ({ ...task }));
   }
 
+  async snapshotAuthorized(principal: ToolPrincipal, authority: TaskAuthority): Promise<Array<Record<string, unknown>>> {
+    return (await this.listAuthorized(principal, authority)).tasks.map((task) => ({ ...task }));
+  }
+
   private async execute(
     record: PersistedTaskRecord,
     options: CreateToolTaskOptions,
     controller: AbortController,
+    authority?: TaskAuthority,
   ): Promise<void> {
     let lastProgressWrite = 0;
     try {
+      if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
+      if (!this.isActive(record, controller)) return;
       record.task.statusMessage = `Running ${record.tool}`;
       record.task.lastUpdatedAt = new Date().toISOString();
       this.persist(record);
-      await this.safeNotify(options.notify, record.task);
+      await this.safeNotify(options.notify, record, authority);
+      if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
       if (!this.isActive(record, controller)) return;
+      const assertAuthority = authority ? async () => {
+        if (!await this.checkActiveAuthority(record, controller, authority) || !this.isActive(record, controller)) {
+          throw new Error(AUTHORITY_UNAVAILABLE);
+        }
+      } : undefined;
+      const resolveAttachment = authority?.workspaceAttachment;
       const result = await options.registry.callAgent(record.tool, options.args, {
         principal: options.principal,
         signal: controller.signal,
+        ...(assertAuthority ? { assertAuthority } : {}),
+        ...(assertAuthority && resolveAttachment ? { workspaceAttachment: async () => {
+          try {
+            await assertAuthority();
+            const attachment = await resolveAttachment();
+            await assertAuthority();
+            return Object.freeze({ canonicalRoot: attachment.canonicalRoot, workspaceFingerprint: attachment.workspaceFingerprint });
+          } catch {
+            this.denyActiveAuthority(record, controller);
+            throw new Error(AUTHORITY_UNAVAILABLE);
+          }
+        } } : {}),
         reportProgress: async (progress, total, message) => {
+          if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
           if (!this.isActive(record, controller)) return;
           const now = Date.now();
           record.task.statusMessage = this.redact(
@@ -234,11 +342,12 @@ export class McpTaskManager {
           if (now - lastProgressWrite >= 250) {
             lastProgressWrite = now;
             this.persist(record);
-            await this.safeNotify(options.notify, record.task);
+            await this.safeNotify(options.notify, record, authority);
           }
         },
       });
 
+      if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
       if (!this.isActive(record, controller)) return;
       const storedResult = this.boundResult(result);
       record.result = storedResult;
@@ -257,8 +366,9 @@ export class McpTaskManager {
         summary: `${record.task.status} ${record.task.taskId}`,
         detail: { taskId: record.task.taskId, ownerId: record.ownerId },
       });
-      await this.safeNotify(options.notify, record.task);
+      await this.safeNotify(options.notify, record, authority);
     } catch (error) {
+      if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
       if (!this.isActive(record, controller)) return;
       const message = this.redact(error instanceof Error ? error.message : String(error));
       record.result = { ok: false, error: message.slice(0, MAX_STATUS_MESSAGE) };
@@ -273,7 +383,7 @@ export class McpTaskManager {
         summary: `${record.task.status} ${record.task.taskId}`,
         detail: { taskId: record.task.taskId, ownerId: record.ownerId },
       });
-      await this.safeNotify(options.notify, record.task);
+      await this.safeNotify(options.notify, record, authority);
     } finally {
       this.controllers.delete(record.task.taskId);
     }
@@ -305,10 +415,18 @@ export class McpTaskManager {
     }
   }
 
-  private requireOwned(taskId: string, principal: ToolPrincipal): PersistedTaskRecord {
+  private isOwned(record: PersistedTaskRecord, principal: ToolPrincipal, authoritySha256?: string): boolean {
+    // Missing authority denotes an unversioned legacy task. Never let it be
+    // implicitly adopted by a new grant, or expose a managed task on a legacy
+    // endpoint (including an unbound admin caller).
+    return record.authoritySha256 === authoritySha256 &&
+      (principal.role === 'admin' || record.ownerId === principal.id);
+  }
+
+  private requireOwned(taskId: string, principal: ToolPrincipal, authoritySha256?: string): PersistedTaskRecord {
     const record = this.records.get(taskId);
     if (!record) throw new Error(`Task not found: ${taskId}`);
-    if (principal.role !== 'admin' && record.ownerId !== principal.id) {
+    if (!this.isOwned(record, principal, authoritySha256)) {
       throw new Error(`Task ${taskId} is not owned by principal ${principal.id}.`);
     }
     return record;
@@ -316,11 +434,29 @@ export class McpTaskManager {
 
   private async safeNotify(
     notify: ((task: Task) => Promise<void>) | undefined,
-    task: Task,
+    record: PersistedTaskRecord,
+    authority?: TaskAuthority,
   ): Promise<void> {
     if (!notify) return;
+    const snapshot = { ...record.task };
     try {
-      await notify({ ...task });
+      if (authority) {
+        try {
+          if (await verifyAuthority(authority) !== record.authoritySha256) throw new Error(AUTHORITY_UNAVAILABLE);
+        } catch {
+          // A transport failure alone may be harmless, but an authority
+          // failure is not. Abort active work when this checkpoint observes it.
+          const controller = this.controllers.get(snapshot.taskId);
+          if (controller) this.denyActiveAuthority(record, controller);
+          return;
+        }
+        // An asynchronous authorization cannot permit a stale progress event
+        // after a separate continuation cancelled, expired or updated the task.
+        if (this.records.get(snapshot.taskId) !== record || this.expireIfNeeded(record, Date.now()) ||
+            snapshot.status !== record.task.status || snapshot.statusMessage !== record.task.statusMessage ||
+            snapshot.lastUpdatedAt !== record.task.lastUpdatedAt) return;
+      }
+      await notify(snapshot);
     } catch {
       // Tasks are durable and may outlive the connection that created them.
     }
@@ -359,6 +495,44 @@ export class McpTaskManager {
     return !this.expireIfNeeded(record, Date.now());
   }
 
+  /** Broker revalidation is dispatch/result fencing, not forced cancellation of arbitrary host work. */
+  private async checkActiveAuthority(
+    record: PersistedTaskRecord,
+    controller: AbortController,
+    authority: TaskAuthority,
+  ): Promise<boolean> {
+    if (!this.isActive(record, controller)) return false;
+    try {
+      if (await verifyAuthority(authority) !== record.authoritySha256) throw new Error(AUTHORITY_UNAVAILABLE);
+      return true;
+    } catch {
+      this.denyActiveAuthority(record, controller);
+      return false;
+    }
+  }
+
+  private denyActiveAuthority(record: PersistedTaskRecord, controller: AbortController): void {
+    if (!this.isActive(record, controller)) return;
+    // Set the terminal state before aborting: listeners may try to report
+    // late progress synchronously. Retain only a generic denial receipt.
+    record.task.status = 'failed';
+    record.task.statusMessage = AUTHORITY_UNAVAILABLE;
+    record.task.lastUpdatedAt = new Date().toISOString();
+    record.result = { ok: false, error: AUTHORITY_UNAVAILABLE };
+    try {
+      this.persist(record);
+      this.audit.record({
+        type: 'task_event',
+        tool: record.tool,
+        ok: false,
+        summary: `authority denied ${record.task.taskId}`,
+        detail: { taskId: record.task.taskId, ownerId: record.ownerId },
+      });
+    } finally {
+      controller.abort(new Error(AUTHORITY_UNAVAILABLE));
+    }
+  }
+
   private expireIfNeeded(record: PersistedTaskRecord, now: number): boolean {
     if (record.task.ttl === null) return false;
     const updated = Date.parse(record.task.lastUpdatedAt);
@@ -391,6 +565,7 @@ function validateTaskRecord(value: unknown, location: string): PersistedTaskReco
     !record.task ||
     typeof record.task.taskId !== 'string' ||
     typeof record.ownerId !== 'string' ||
+    (record.authoritySha256 !== undefined && (typeof record.authoritySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.authoritySha256))) ||
     typeof record.tool !== 'string' ||
     typeof record.argsSha256 !== 'string' ||
     typeof record.hasOutputSchema !== 'boolean'

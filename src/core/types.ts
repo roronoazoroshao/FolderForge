@@ -452,6 +452,10 @@ export interface ElicitResult {
 export interface ToolCallControl {
   /** Authenticated caller identity supplied by the transport/admin plane. */
   principal?: ToolPrincipal;
+  /** Server-private managed executor authority; never populated from tool arguments. */
+  assertAuthority?: () => Promise<void>;
+  /** Current owner-bound attachment for descriptor-backed reads; private transport control only. */
+  workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }>;
   /** Stable identity for one mutating operation, used for audit and replay protection. */
   operationId?: string;
   /** Abort signal that fires when the client cancels this tool call. */

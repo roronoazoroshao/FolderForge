@@ -1,0 +1,186 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import {
+  lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync,
+  symlinkSync, writeFileSync, readdirSync,
+} from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openWorkspaceRootHandle, type WorkspaceRootHandle } from '../../src/workspace/workspace-root-handle.js';
+
+const supportsBackend = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch);
+const paths: string[] = [];
+const handles: WorkspaceRootHandle[] = [];
+afterEach(() => {
+  for (const handle of handles.splice(0)) handle.close();
+  for (const dir of paths.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture() {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'ff-held-root-')));
+  paths.push(parent);
+  const canonicalRoot = join(parent, 'repo');
+  mkdirSync(canonicalRoot);
+  const stat = lstatSync(canonicalRoot, { bigint: true });
+  // Independently construct the persisted trusted-host identity from actual stat.
+  const grant = { canonicalRoot, workspaceFingerprint: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` };
+  writeFileSync(join(canonicalRoot, 'safe.txt'), 'original data');
+  const open = (assertCurrent: () => void = () => {}) => {
+    const handle = openWorkspaceRootHandle(grant, assertCurrent);
+    handles.push(handle);
+    return handle;
+  };
+  function replace() {
+    renameSync(canonicalRoot, join(parent, 'original'));
+    mkdirSync(canonicalRoot);
+    writeFileSync(join(canonicalRoot, 'safe.txt'), 'replacement data must never be delivered');
+  }
+  return { parent, canonicalRoot, grant, open, replace };
+}
+
+describe.skipIf(!supportsBackend)('held workspace root — genuine Linux direct leaf', () => {
+  it('reads the authorized direct leaf and supports repeated calls without cardinality caps', () => {
+    const h = fixture();
+    const handle = h.open();
+    for (let index = 0; index < 66; index++) {
+      expect(handle.readDirectLeaf('safe.txt').toString()).toBe('original data');
+    }
+    handle.close();
+    handle.close();
+    expect(() => handle.readDirectLeaf('safe.txt')).toThrow('WORKSPACE_ROOT_HANDLE_CLOSED');
+  });
+
+  it('rejects a replacement directory at the original path before opening', () => {
+    const h = fixture();
+    h.replace();
+    expect(() => h.open()).toThrow('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  });
+
+  it('denies a replaced canonical root even though the held descriptor still exists', () => {
+    const h = fixture();
+    const handle = h.open();
+    h.replace();
+    expect(() => handle.readDirectLeaf('safe.txt')).toThrow('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  });
+
+  it('rejects attachment drift during authorization recheck before delivering bytes', () => {
+    const h = fixture();
+    let calls = 0;
+    const handle = h.open(() => {
+      // A legitimate authority hook observes the on-disk revocation/change.
+      // Replace at the post-read boundary, not before the first read check.
+      if (++calls === 4) h.replace();
+    });
+    expect(() => handle.readDirectLeaf('safe.txt')).toThrow('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    expect(lstatSync(join(h.canonicalRoot, 'safe.txt')).isFile()).toBe(true);
+  });
+
+  it('denies before and after reading when the caller reports authority revoked', () => {
+    const h = fixture();
+    let allowed = true;
+    let reads = 0;
+    const handle = h.open(() => {
+      if (!allowed || ++reads === 4) throw new Error('GRANT_REVOKED');
+    });
+    expect(() => handle.readDirectLeaf('safe.txt')).toThrow('GRANT_REVOKED');
+    allowed = false;
+    expect(() => handle.readDirectLeaf('safe.txt')).toThrow('GRANT_REVOKED');
+  });
+
+  it('rejects canonical root aliases instead of treating the realpath as a new attachment', () => {
+    const h = fixture();
+    const alias = join(h.parent, 'alias');
+    symlinkSync(h.canonicalRoot, alias, 'dir');
+    expect(() => openWorkspaceRootHandle({ ...h.grant, canonicalRoot: alias }, () => {}))
+      .toThrow('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  });
+
+  it('rejects symlinks, dangling links, directories and FIFOs without blocking', () => {
+    const h = fixture();
+    const external = join(h.parent, 'outside.txt');
+    writeFileSync(external, 'outside sentinel');
+    symlinkSync(external, join(h.canonicalRoot, 'link'));
+    symlinkSync(join(h.parent, 'missing'), join(h.canonicalRoot, 'dangling'));
+    mkdirSync(join(h.canonicalRoot, 'nested'));
+    execFileSync('mkfifo', [join(h.canonicalRoot, 'pipe')]);
+    const handle = h.open();
+    for (const name of ['link', 'dangling', 'nested', 'pipe']) {
+      expect(() => handle.readDirectLeaf(name)).toThrow('WORKSPACE_ROOT_UNSAFE_LEAF');
+    }
+  });
+
+  it('reads the held regular inode if its leaf name is swapped after identity-open', () => {
+    const h = fixture();
+    const external = join(h.parent, 'outside.txt');
+    writeFileSync(external, 'outside sentinel');
+    const leaf = join(h.canonicalRoot, 'safe.txt');
+    const handle = h.open();
+    const originalOpen = fs.openSync;
+    let replaced = false;
+    // Preserve actual Linux syscalls; inject only the competing rename at the
+    // precise boundary after the leaf descriptor has been obtained.
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+      const fd = originalOpen(path, flags, mode);
+      if (!replaced && typeof path === 'string' && path.endsWith('/safe.txt')) {
+        replaced = true;
+        renameSync(leaf, join(h.canonicalRoot, 'moved.txt'));
+        symlinkSync(external, leaf);
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(handle.readDirectLeaf('safe.txt').toString()).toBe('original data');
+      expect(replaced).toBe(true);
+      expect(lstatSync(leaf).isSymbolicLink()).toBe(true);
+      expect(() => handle.readDirectLeaf('safe.txt')).toThrow('WORKSPACE_ROOT_UNSAFE_LEAF');
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('rejects nested, traversal, absolute, alternate-separator and NUL paths', () => {
+    const h = fixture();
+    const handle = h.open();
+    for (const name of ['', '.', '..', '../outside', 'nested/file', 'nested\\file', '/etc/passwd', 'name\u0000suffix']) {
+      expect(() => handle.readDirectLeaf(name)).toThrow('WORKSPACE_ROOT_UNSAFE_LEAF');
+    }
+  });
+
+  it('holds a finite per-response byte bound, not a number-of-reads quota', () => {
+    const h = fixture();
+    writeFileSync(join(h.canonicalRoot, 'large'), Buffer.alloc(2_000_001));
+    writeFileSync(join(h.canonicalRoot, 'limit'), Buffer.alloc(2_000_000, 'a'));
+    const handle = h.open();
+    expect(() => handle.readDirectLeaf('large')).toThrow('WORKSPACE_ROOT_FILE_TOO_LARGE');
+    expect(handle.readDirectLeaf('limit').length).toBe(2_000_000);
+  });
+
+  it('closes every temporary leaf descriptor and the root descriptor on explicit cleanup and failed open', () => {
+    const h = fixture();
+    const descriptors = () => readdirSync('/proc/self/fd').length;
+    const before = descriptors();
+    for (let i = 0; i < 10; i++) {
+      const handle = h.open();
+      expect(handle.readDirectLeaf('safe.txt').toString()).toBe('original data');
+      expect(() => handle.readDirectLeaf('missing')).toThrow();
+      handle.close();
+    }
+    const after = descriptors();
+    expect(after).toBe(before);
+    // Failure after allocating root descriptor must not leak it.
+    for (let i = 0; i < 10; i++) {
+      let checks = 0;
+      expect(() => h.open(() => { if (++checks === 2) throw new Error('GRANT_REVOKED'); })).toThrow('GRANT_REVOKED');
+    }
+    expect(descriptors()).toBe(before);
+  });
+});
+
+it.skipIf(supportsBackend)('fails closed explicitly when the proven Linux backend is unavailable', () => {
+  const h = fixture();
+  expect(() => h.open()).toThrow('WORKSPACE_ROOT_FD_UNAVAILABLE');
+});

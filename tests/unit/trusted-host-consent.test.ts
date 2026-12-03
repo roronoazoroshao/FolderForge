@@ -227,6 +227,7 @@ describe('trusted host profile consent service', () => {
     expect(resolved).toMatchObject({
       workspaceId: h.instance.id, grantId: persisted.requestId, grantRevision: 0,
       canonicalRoot: persisted.identity.workspaceRealpath,
+      workspaceFingerprint: persisted.identity.workspaceFingerprint,
     });
     expect(Object.isFrozen(resolved)).toBe(true);
     expect(() => h.service.resolveWorkspaceGrant(h.instance.id, { ...tuple, policyMode: 'safe' })).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');

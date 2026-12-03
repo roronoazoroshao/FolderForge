@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { shellCommandArgs, shellSpawnOptions } from '../core/shell.js';
@@ -12,6 +12,11 @@ export interface ProcessSession {
   status: 'running' | 'exited' | 'killed';
   exitCode: number | null;
   startedAt: number;
+}
+
+/** Private direct-child IPC handle; intentionally never included in public process views. */
+export interface IpcProcessSession extends ProcessSession {
+  channel: ChildProcess;
 }
 
 interface InternalSession extends ProcessSession {
@@ -57,6 +62,14 @@ export class ProcessManager {
       true,
       shellSpawnOptions(shell),
     );
+  }
+
+  /** Spawn the actual Node executor (not a shell supervisor) with a private IPC channel. */
+  startIpc(executable: string, args: string[], cwd: string, displayCommand: string, env?: Record<string, string>): IpcProcessSession {
+    const session = this.startArgv(executable, args, cwd, displayCommand, env, true, {
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    });
+    return { ...session, channel: this.require(session.sessionId).child };
   }
 
   startArgv(

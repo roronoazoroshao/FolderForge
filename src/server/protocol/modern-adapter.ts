@@ -4,6 +4,7 @@ import type { ToolRegistry } from '../../tools/registry.js';
 import type { Container } from '../../runtime/container.js';
 import { canReadMcpResource, McpResourceCatalog } from '../mcp-resources.js';
 import { McpPromptCatalog } from '../mcp-prompts.js';
+import { managedTaskAuthority, type ManagedAuthorityGuard } from '../managed-authority.js';
 import { toCallToolResult } from '../mcp-server.js';
 
 /**
@@ -13,15 +14,17 @@ import { toCallToolResult } from '../mcp-server.js';
  */
 export function createModernMcpServer(
   registry: ToolRegistry,
-  info: { name: string; version: string; principal: ToolPrincipal; container?: Container; allowedToolNames?: ReadonlySet<string> },
+  info: { name: string; version: string; principal: ToolPrincipal; container?: Container; allowedToolNames?: ReadonlySet<string>; managedAuthority?: ManagedAuthorityGuard },
 ): Server {
   const { principal } = info;
+  const guard = info.managedAuthority;
+  const assertAuthority = guard ? async () => { await guard(); } : undefined;
   const server = new Server(
     { name: info.name, version: info.version },
     { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
   const resources = info.container
-    ? new McpResourceCatalog(info.container, info.container.mcpTasks, principal)
+    ? new McpResourceCatalog(info.container, info.container.mcpTasks, principal, assertAuthority, guard ? () => managedTaskAuthority(guard) : undefined)
     : undefined;
   const prompts = new McpPromptCatalog();
 
@@ -40,17 +43,19 @@ export function createModernMcpServer(
   ).filter(tool => tool.audience === 'agent' && !tool.mutates &&
     tool.name !== 'workspace_route' && hasScope(false));
 
-  server.setRequestHandler('tools/list', async () => ({
-    tools: visibleTools().map(tool => ({
+  server.setRequestHandler('tools/list', async () => {
+    if (assertAuthority) await assertAuthority();
+    return { tools: visibleTools().map(tool => ({
       name: tool.name,
       description: tool.description,
       inputSchema: { type: 'object' as const, ...tool.inputSchema },
       ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
-    })),
-  }));
+    })) };
+  });
 
   server.setRequestHandler('tools/call', async (request, ctx) => {
+    if (assertAuthority) await assertAuthority();
     const name = request.params.name;
     const args = request.params.arguments ?? {};
     const tool = registry.get(name);
@@ -69,7 +74,9 @@ export function createModernMcpServer(
     const result: ToolResult = await registry.callAgent(name, args, {
       principal,
       signal: ctx.mcpReq.signal,
+      ...(assertAuthority && guard ? { assertAuthority, workspaceAttachment: guard } : {}),
     });
+    if (assertAuthority) await assertAuthority();
     const legacy = toCallToolResult(result, Boolean(tool.outputSchema));
     return {
       ...legacy,
@@ -77,19 +84,23 @@ export function createModernMcpServer(
     };
   });
 
-  server.setRequestHandler('resources/list', async () => ({
-    resources: hasScope(false)
+  server.setRequestHandler('resources/list', async () => {
+    if (assertAuthority) await assertAuthority();
+    return { resources: hasScope(false)
       ? (resources?.list() ?? []).filter(item => canReadMcpResource(principal, item.uri))
-      : [],
-  }));
+      : [] };
+  });
   server.setRequestHandler('resources/read', async request => {
+    if (assertAuthority) await assertAuthority();
     if (!resources || !canReadMcpResource(principal, request.params.uri)) throw new Error('Resource access is unavailable');
     return resources.read(request.params.uri);
   });
-  server.setRequestHandler('prompts/list', async () => ({
-    prompts: hasScope(false) ? prompts.list() : [],
-  }));
+  server.setRequestHandler('prompts/list', async () => {
+    if (assertAuthority) await assertAuthority();
+    return { prompts: hasScope(false) ? prompts.list() : [] };
+  });
   server.setRequestHandler('prompts/get', async request => {
+    if (assertAuthority) await assertAuthority();
     if (!hasScope(false)) throw new Error('Scope denied');
     return prompts.get(request.params.name, request.params.arguments ?? {});
   });

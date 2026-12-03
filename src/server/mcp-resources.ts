@@ -9,7 +9,7 @@ import type { Container } from '../runtime/container.js';
 import type { ToolPrincipal } from '../core/types.js';
 import { canonicalExistingPath } from '../core/path-identity.js';
 import { projectPrincipalId } from '../core/principal.js';
-import type { McpTaskManager } from './mcp-task-manager.js';
+import type { McpTaskManager, TaskAuthority } from './mcp-task-manager.js';
 
 interface ResourceDefinition extends Resource {
   read: () => Promise<unknown> | unknown;
@@ -44,6 +44,8 @@ export class McpResourceCatalog {
     private readonly container: Container,
     private readonly tasks: McpTaskManager,
     private readonly principal: ToolPrincipal,
+    private readonly assertAuthority?: () => Promise<void>,
+    private readonly taskAuthority?: () => Promise<TaskAuthority>,
   ) {
     this.register({
       uri: 'folderforge://workspace/status',
@@ -122,7 +124,7 @@ export class McpResourceCatalog {
       description: 'Tasks owned by the authenticated MCP principal.',
       mimeType: 'application/json',
       annotations: { audience: ['assistant'], priority: 0.9 },
-      read: () => this.tasks.snapshot(this.principal),
+      read: async () => this.taskAuthority ? this.tasks.snapshotAuthorized(this.principal, await this.taskAuthority()) : this.tasks.snapshot(this.principal),
     });
 
     this.register({
@@ -169,10 +171,12 @@ export class McpResourceCatalog {
   async read(uri: string): Promise<ReadResourceResult> {
     const definition = this.definitions.get(uri);
     if (!definition) throw new Error(`Unknown resource URI: ${uri}`);
+    if (this.assertAuthority) await this.assertAuthority();
     const root = this.assertProjectContext();
     const release = root === undefined ? undefined : this.container.pinProjectRoot(root);
     try {
       const value = await definition.read();
+      if (this.assertAuthority) await this.assertAuthority();
       this.assertProjectContext();
       return jsonContent(uri, this.sanitize(value));
     } finally {
@@ -205,6 +209,11 @@ export class McpResourceCatalog {
     return createHash('sha256').update(JSON.stringify(result.contents)).digest('hex');
   }
 
+  async assertCurrentAuthority(): Promise<void> {
+    if (this.assertAuthority) await this.assertAuthority();
+    this.assertProjectContext();
+  }
+
   private register(definition: ResourceDefinition): void {
     if (this.definitions.has(definition.uri)) {
       throw new Error(`Duplicate resource URI: ${definition.uri}`);
@@ -230,7 +239,8 @@ export class McpResourceSubscriptions {
     if (!this.catalog.has(uri)) throw new Error(`Unknown resource URI: ${uri}`);
     const fingerprint = await this.catalog.fingerprint(uri);
     if (this.disposed) throw new Error('MCP resource subscription session is closed.');
-    this.catalog.assertProjectContext();
+    await this.catalog.assertCurrentAuthority();
+    if (this.disposed) throw new Error('MCP resource subscription session is closed.');
     this.subscribed.set(uri, fingerprint);
     this.start();
   }
@@ -268,7 +278,8 @@ export class McpResourceSubscriptions {
           if (next === previous || this.subscribed.get(uri) !== previous) continue;
           // A finite fingerprint read released its project pin. Revalidate
           // before notifying the session; an idle SSE stream never holds a pin.
-          this.catalog.assertProjectContext();
+          await this.catalog.assertCurrentAuthority();
+          if (this.disposed || this.subscribed.get(uri) !== previous) continue;
           this.subscribed.set(uri, next);
           await this.server.sendResourceUpdated({ uri });
         } catch {

@@ -34,6 +34,7 @@ import { McpPromptCatalog } from './mcp-prompts.js';
 import { canReadMcpResource, McpResourceCatalog, McpResourceSubscriptions } from './mcp-resources.js';
 import { GATEWAY_CALL_TOOL } from '../tools/adaptive-surface.js';
 import { TASK_PRESETS } from '../tools/task-presets.js';
+import { managedTaskAuthority, type ManagedAuthorityGuard } from './managed-authority.js';
 
 const MAX_MUTATION_REPLAY_ENTRIES = 256;
 
@@ -101,6 +102,8 @@ export interface McpServerInfo {
   hideScopeInsufficientTools?: boolean;
   /** Shared runtime state for resources, prompts, and durable MCP tasks. */
   container?: Container;
+  /** Private authenticated managed-child request guard. */
+  managedAuthority?: ManagedAuthorityGuard;
 }
 
 /**
@@ -133,6 +136,9 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
   const principal: ToolPrincipal = info.principal ?? { id: 'agent:mcp', role: 'agent' };
   const hideScopeInsufficient = info.hideScopeInsufficientTools === true;
   const advancedProtocol = info.container !== undefined;
+  const guard = info.managedAuthority;
+  const assertAuthority = guard ? async () => { await guard(); } : undefined;
+  const taskAuthority = guard ? () => managedTaskAuthority(guard) : undefined;
   const mutationReplay = new Map<string, MutationReplayEntry>();
   const pruneMutationReplay = (): void => {
     while (mutationReplay.size > MAX_MUTATION_REPLAY_ENTRIES) {
@@ -174,14 +180,14 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
 
   const prompts = advancedProtocol ? new McpPromptCatalog() : undefined;
   const resources = info.container
-    ? new McpResourceCatalog(info.container, info.container.mcpTasks, principal)
+    ? new McpResourceCatalog(info.container, info.container.mcpTasks, principal, assertAuthority, taskAuthority)
     : undefined;
   const subscriptions = resources
     ? new McpResourceSubscriptions(server, resources)
     : undefined;
   const disposeToolListChanged =
     listChangedRegistry.onListChanged?.(() => {
-      void server.sendToolListChanged().catch((error: unknown) => {
+      void (async () => { if (assertAuthority) await assertAuthority(); await server.sendToolListChanged(); })().catch((error: unknown) => {
         logger.warn(
           { err: error instanceof Error ? error.message : String(error) },
           'Failed to notify MCP client that the tool list changed',
@@ -189,6 +195,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       });
     }) ?? (() => undefined);
   const notifyTask = async (task: Task): Promise<void> => {
+    if (assertAuthority) await assertAuthority();
     await server.notification({
       method: 'notifications/tasks/status',
       params: task,
@@ -197,10 +204,12 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
 
   if (resources && prompts && info.container) {
     server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
       return { resources: resources.list().filter(resource => canReadMcpResource(principal, resource.uri)) };
     });
     server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
       if (!canReadMcpResource(principal, request.params.uri)) {
         throw new Error('Resource access is unavailable');
@@ -208,6 +217,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       return resources.read(request.params.uri);
     });
     server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
       if (!canReadMcpResource(principal, request.params.uri)) {
         throw new Error('Resource access is unavailable');
@@ -216,6 +226,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       return {};
     });
     server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
       if (!canReadMcpResource(principal, request.params.uri)) {
         throw new Error('Resource access is unavailable');
@@ -224,28 +235,34 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       return {};
     });
     server.setRequestHandler(ListPromptsRequestSchema, async () => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
       return { prompts: prompts.list() };
     });
     server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
       return prompts.get(request.params.name, request.params.arguments ?? {});
     });
     server.setRequestHandler(GetTaskRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
-      return info.container!.mcpTasks.get(request.params.taskId, principal);
+      return taskAuthority ? info.container!.mcpTasks.getAuthorized(request.params.taskId, principal, await taskAuthority()) : info.container!.mcpTasks.get(request.params.taskId, principal);
     });
     server.setRequestHandler(ListTasksRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
-      return info.container!.mcpTasks.list(principal, request.params?.cursor);
+      return taskAuthority ? info.container!.mcpTasks.listAuthorized(principal, await taskAuthority(), request.params?.cursor) : info.container!.mcpTasks.list(principal, request.params?.cursor);
     });
     server.setRequestHandler(CancelTaskRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, true);
-      return info.container!.mcpTasks.cancel(request.params.taskId, principal, notifyTask);
+      return taskAuthority ? info.container!.mcpTasks.cancelAuthorized(request.params.taskId, principal, await taskAuthority(), notifyTask) : info.container!.mcpTasks.cancel(request.params.taskId, principal, notifyTask);
     });
     server.setRequestHandler(GetTaskPayloadRequestSchema, async (request) => {
+      if (assertAuthority) await assertAuthority();
       assertScope(principal, false);
-      const stored = info.container!.mcpTasks.result(request.params.taskId, principal);
+      const stored = taskAuthority ? await info.container!.mcpTasks.resultAuthorized(request.params.taskId, principal, await taskAuthority()) : info.container!.mcpTasks.result(request.params.taskId, principal);
       const result = toCallToolResult(stored.result, stored.hasOutputSchema);
       return {
         ...result,
@@ -258,6 +275,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
   }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
+    if (assertAuthority) await assertAuthority();
     // Adaptive surface: for OAuth principals, hide tools whose required scopes
     // are absent (webcodex-style scope-filtered listing). The call path stays
     // the authoritative gate; the listing is a routing hint. Scope-hiding also
@@ -320,6 +338,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    if (assertAuthority) await assertAuthority();
     const { name, arguments: args } = request.params;
 
     // Wire MCP protocol features into the tool pipeline via a per-call control
@@ -336,9 +355,11 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
     const elicit: ToolCallControl['elicitInput'] = server.getClientCapabilities()
       ?.elicitation
       ? async (params: ElicitRequestParams): Promise<ElicitResult> => {
+          if (assertAuthority) await assertAuthority();
           const r = await server.elicitInput(
             params as Parameters<typeof server.elicitInput>[0]
           );
+          if (assertAuthority) await assertAuthority();
           const action = r.action as ElicitResult['action'];
           return r.content !== undefined ? { action, content: r.content } : { action };
         }
@@ -350,6 +371,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       progressToken === undefined
         ? undefined
         : async (progress, total, message) => {
+            if (assertAuthority) await assertAuthority();
             await extra.sendNotification({
               method: 'notifications/progress',
               params: { progressToken, progress, total, message },
@@ -361,6 +383,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
     // `undefined` explicitly, so we omit absent capabilities entirely.
     const control: ToolCallControl = {
       principal,
+      ...(assertAuthority && guard ? { assertAuthority, workspaceAttachment: guard } : {}),
       // P6 - cancellation: the SDK aborts `extra.signal` on a notifications/
       // cancelled for this request id. Handlers long-poll against it the same
       // way ProcessManager.readUntil waits on its own waiters.
@@ -413,6 +436,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
           ? { ttl: request.params.task.ttl }
           : {}),
         notify: notifyTask,
+        ...(taskAuthority ? { authority: await taskAuthority() } : {}),
       });
       return { task };
     }
@@ -420,6 +444,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
     const effectiveMutates = classification?.mutates ?? tool?.mutates ?? false;
     if (!effectiveMutates) {
       const result = await registry.callAgent(name, callArgs, control);
+      if (assertAuthority) await assertAuthority();
       return toCallToolResult(result, Boolean(tool?.outputSchema));
     }
 
@@ -440,6 +465,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
         );
       }
       const original = await existing.promise;
+      if (assertAuthority) await assertAuthority();
       const replayOperationId = original.operationId ?? existing.operationId;
       const replayed: ToolResult = {
         ...original,
@@ -492,6 +518,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       .catch(() => undefined);
     pruneMutationReplay();
     const result = await promise;
+    if (assertAuthority) await assertAuthority();
     return toCallToolResult(result, Boolean(tool?.outputSchema));
   });
 

@@ -559,6 +559,17 @@ export class ToolRegistry {
     ): void => {
       this.container.audit.record(event, { required: auditRequired });
     };
+    const checkAuthority = async (): Promise<boolean> => {
+      try { await control?.assertAuthority?.(); return true; } catch { return false; }
+    };
+    const denyAuthority = (): ToolResult => {
+      const reason = executionStarted
+        ? "WORKSPACE_AUTHORITY_STALE: execution may have completed; result withheld. Do not retry automatically."
+        : "WORKSPACE_AUTHORITY_STALE: managed executor authorization is unavailable.";
+      recordAudit({ type: executionStarted ? "tool_error" : "policy_deny", tool: name, risk,
+        summary: reason, detail: identityDetail });
+      return finish({ ok: false, error: reason }, executionStarted ? "outcome_uncertain" : "not_started");
+    };
 
     try {
       recordAudit({
@@ -570,6 +581,7 @@ export class ToolRegistry {
         ),
         detail: identityDetail,
       });
+      if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
       const denyScopeMismatch = (): ToolResult => {
         recordAudit({
           type: "policy_deny",
@@ -636,6 +648,10 @@ export class ToolRegistry {
       }
 
       try {
+        if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
+        if (control?.signal?.aborted) {
+          return finish({ ok: false, error: "Tool call cancelled before execution." }, "not_started");
+        }
         // Point-in-time revalidation immediately before dispatch. This is not
         // an OS directory handle or a whole-request lifetime lease.
         if (
@@ -661,6 +677,7 @@ export class ToolRegistry {
           ...(control !== undefined ? { control } : {}),
           container: this.container,
         });
+        if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
         recordAudit({
           type: result.ok ? "tool_result" : "tool_error",
           tool: name,
@@ -673,6 +690,7 @@ export class ToolRegistry {
         return finish(result, result.execution ?? (result.ok ? "executed" : "failed"));
       } catch (err) {
         if (err instanceof AuditUnavailableError) throw err;
+        if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
         const message =
           err instanceof ApprovalRequiredError
             ? `Approval required: ${err.message} (id=${err.approvalId})`

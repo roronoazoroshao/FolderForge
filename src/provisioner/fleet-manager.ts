@@ -38,7 +38,10 @@ import {
 import { basename, dirname, resolve } from 'node:path';
 import { canonicalCandidatePath, canonicalExistingPath, samePath } from '../core/path-identity.js';
 import { FleetProfileTransaction } from './fleet-profile-transaction.js';
-import type { TrustedHostConsentService } from '../operator/trusted-host-consent.js';
+import { FleetIpcAuthority, FLEET_MANAGED_IPC_FLAG, type FleetAuthorizeManaged } from './fleet-ipc.js';
+import type { ChildProcess } from 'node:child_process';
+import type { ManagedWorkspaceLaunch } from '../workspace/workspace-context.js';
+import type { TrustedHostConsentService, WorkspaceGrantContext } from '../operator/trusted-host-consent.js';
 import type { FleetProfileTuple } from '../operator/trusted-host-scope.js';
 import { fileURLToPath } from 'node:url';
 import { processCommandLine, terminatePidTree } from '../core/process-tree.js';
@@ -137,6 +140,10 @@ export type FleetSpawner = (
   /** Optional per-child env overlay (e.g. a pasted tunnel key); merged over process.env. */
   env?: Record<string, string>,
 ) => FleetSpawnResult;
+/** Controller-owned direct executor launch. The private channel is never public metadata. */
+export type FleetManagedSpawner = (
+  executable: string, args: string[], cwd: string, displayCommand: string, env?: Record<string, string>,
+) => FleetSpawnResult & { channel: ChildProcess };
 export type FleetSessionStopper = (sessionId: string) => unknown;
 export type FleetLogReader = (sessionId: string) => string;
 /** Probe an instance endpoint; resolves true when it answers. */
@@ -155,7 +162,13 @@ export interface FleetHealth {
 }
 
 export interface FleetManagerOptions {
+  /** A managed executor is not a controller, even in its parent's own root. */
+  disabled?: boolean;
   spawn?: FleetSpawner;
+  spawnManaged?: FleetManagedSpawner;
+  /** Runtime enables the private static trusted-host executor authority path. */
+  requireManagedAuthority?: boolean;
+  authorizeManaged?: FleetAuthorizeManaged;
   stopSession?: FleetSessionStopper;
   readSession?: FleetLogReader;
   probe?: FleetHealthProbe;
@@ -419,10 +432,15 @@ export function defaultPidAlive(pid: number): boolean {
 
 export class FleetManager {
   private readonly statePath: string;
+  private readonly disabled: boolean;
   private readonly fleetDir: string;
   private readonly mainJs: string;
   private readonly portRange: FleetManagerOptions['portRange'];
   private readonly spawnFn: FleetSpawner | undefined;
+  private readonly spawnManagedFn: FleetManagedSpawner | undefined;
+  private readonly requireManagedAuthority: boolean;
+  private readonly authorizeManagedFn: FleetAuthorizeManaged | undefined;
+  private readonly managedAuthorities = new Map<string, FleetIpcAuthority>();
   private readonly stopFn: FleetSessionStopper | undefined;
   private readonly readFn: FleetLogReader | undefined;
   private readonly probeFn: FleetHealthProbe;
@@ -446,12 +464,16 @@ export class FleetManager {
   private readonly consentResolver: (() => TrustedHostConsentService | null) | undefined;
 
   constructor(projectRoot: string, options: FleetManagerOptions = {}) {
+    this.disabled = options.disabled === true;
     const stateDir = resolve(projectRoot, '.folderforge');
     this.statePath = resolve(stateDir, 'fleet.json');
     this.fleetDir = resolve(stateDir, 'fleet');
     this.mainJs = options.mainJs ?? resolve(dirname(fileURLToPath(import.meta.url)), '..', 'main.js');
     this.portRange = options.portRange;
     this.spawnFn = options.spawn;
+    this.spawnManagedFn = options.spawnManaged;
+    this.requireManagedAuthority = options.requireManagedAuthority === true;
+    this.authorizeManagedFn = options.authorizeManaged;
     this.stopFn = options.stopSession;
     this.readFn = options.readSession;
     this.probeFn = options.probe ?? defaultEndpointProbe;
@@ -471,11 +493,18 @@ export class FleetManager {
         this.activeProfileAuthorization(id, tuple, digest);
       },
     });
-    this.profileTransaction.recoverBeforeReadOrStart();
-    this.load();
+    if (!this.disabled) {
+      this.profileTransaction.recoverBeforeReadOrStart();
+      this.load();
+    }
+  }
+
+  private assertEnabled(): void {
+    if (this.disabled) throw new Error('FLEET_CONTROL_DISABLED');
   }
 
   list(): FleetInstance[] {
+    if (this.disabled) return [];
     this.recoverPendingProfile();
     return this.instances.map(cloneInstance);
   }
@@ -486,6 +515,7 @@ export class FleetManager {
 
   /** Point-in-time read for a live executor. Never recover a journal or adopt another writer's state. */
   getCurrentForAuthorization(id: string): FleetInstance {
+    this.assertEnabled();
     const folder = dirname(this.statePath);
     // The shared writer lock covers pre-PREPARED work as well as journaled
     // updates and deletion. The reclaim guard also fences lock transitions.
@@ -512,6 +542,7 @@ export class FleetManager {
 
   /** An opt-in service is never inherited from the Dashboard request or parent defaults. */
   bindTrustedHostConsent(service: TrustedHostConsentService): void {
+    this.assertEnabled();
     this.trustedHostConsent = service;
   }
 
@@ -524,8 +555,9 @@ export class FleetManager {
     return {
       persistedProfile: record.terminalExecution ?? 'sandbox-required',
       processState: record.state,
-      // A persisted tuple or in-memory running flag is not evidence of a healthy child.
-      runtimeVerified: false,
+      // Only exact live private-channel READY proof qualifies. Desired configuration
+      // or an old record cannot reconstruct this proof after controller restart.
+      runtimeVerified: this.managedAuthorities.get(id)?.isReady() === true,
     };
   }
 
@@ -534,6 +566,41 @@ export class FleetManager {
   private requiresTrustedHostGrant(record: FleetInstance): boolean {
     return !this.allowTrustedHostExecution || record.workspaceReattached === true ||
       record.toolsPreset === 'vibe-lite';
+  }
+
+  private requiresManagedAuthorityFor(record: FleetInstance): boolean {
+    return this.requireManagedAuthority && record.terminalExecution === 'trusted-host' &&
+      (record.authMode === 'token' || record.authMode === 'api-key');
+  }
+
+  private releaseManagedAuthority(id: string): void {
+    const authority = this.managedAuthorities.get(id);
+    this.managedAuthorities.delete(id);
+    authority?.dispose();
+  }
+
+  private assertManagedLaunchCurrent(launch: ManagedWorkspaceLaunch, consent: TrustedHostConsentService, configSha256: string): void {
+    // Private launch closure supplies the instance and lease, never IPC payload or a request header.
+    const assertRecord = (): void => {
+      const current = this.getCurrentForAuthorization(launch.instanceId);
+      if (current.state !== 'running' || current.leaseId !== launch.leaseId || current.sessionId !== launch.executorSessionId ||
+          current.pid !== launch.pid || current.tokenSha256 !== launch.tokenSha256 || current.authMode !== launch.authMode ||
+          current.terminalExecution !== launch.terminalExecution || current.toolsPreset !== launch.toolsPreset || current.policyMode !== launch.policyMode) {
+        throw new Error('FLEET_MANAGED_LAUNCH_STALE');
+      }
+    };
+    assertRecord();
+    const grant = consent.resolveWorkspaceGrant(launch.instanceId, {
+      toolsPreset: launch.toolsPreset, policyMode: launch.policyMode, terminalExecution: launch.terminalExecution,
+    }, true);
+    if (grant.grantId !== launch.grantId || grant.grantRevision !== launch.grantRevision ||
+        grant.canonicalRoot !== launch.canonicalRoot || grant.workspaceFingerprint !== launch.workspaceFingerprint) {
+      throw new Error('FLEET_MANAGED_LAUNCH_STALE');
+    }
+    if (createHash('sha256').update(readFileSync(this.configPathFor(launch.instanceId))).digest('hex') !== configSha256) {
+      throw new Error('FLEET_MANAGED_LAUNCH_STALE');
+    }
+    assertRecord();
   }
 
   /** Desired configuration must not hide a still-running host-capable child
@@ -551,7 +618,9 @@ export class FleetManager {
   /** Detect revoked on-host grants and supervise previously running children. */
   reconcileRevokedTrustedHosts(): string[] {
     const candidates = this.instances.filter((item) =>
-      this.requiresTrustedHostGrant(item) &&
+      (this.requiresTrustedHostGrant(item) || (this.requiresManagedAuthorityFor(item) &&
+        (item.state === 'running' || item.state === 'starting' || item.state === 'stopping' ||
+          item.pid !== undefined || item.sessionId !== undefined))) &&
       item.terminalExecution === 'trusted-host' &&
       (item.state === 'running' || item.state === 'starting' || item.state === 'stopping' ||
         (item.state === 'failed' && (item.lastError === 'REVOKED_EXECUTION_UNCERTAIN_AFTER_RESTART' ||
@@ -573,6 +642,18 @@ export class FleetManager {
         });
         authorized = consent !== undefined && consent !== null;
       } catch { /* A revoked/invalid grant must fail closed. */ }
+      if (authorized && this.requiresManagedAuthorityFor(record) && record.state === 'running') {
+        try {
+          const authority = this.managedAuthorities.get(record.id);
+          if (!authority) throw new Error('FLEET_MANAGED_IPC_UNAVAILABLE');
+          authority.assertLaunchCurrent();
+        } catch (error) {
+          // A transient cooperating writer denies requests while held; wait
+          // for its settlement rather than race its lock with a stop write.
+          if (error instanceof Error && error.message === 'FLEET_PROFILE_BUSY') continue;
+          authorized = false;
+        }
+      }
       const tunnel = record.openAiTunnel;
       if (authorized && record.state !== 'stopping' && tunnel?.state !== 'stopping') continue;
       // A tunnel is a *separate* host-command-capable MCP server. A revoked
@@ -609,6 +690,7 @@ export class FleetManager {
         record.state = 'stopping';
         record.lastError = 'TRUSTED_HOST_REVOKED_STOP_PENDING';
         this.persist(); // Durable stop intent before signaling a child.
+        this.releaseManagedAuthority(record.id);
         if (record.sessionId && this.stopFn) {
           try { this.stopFn(record.sessionId); } catch { /* Verify the PID below. */ }
         }
@@ -756,6 +838,7 @@ export class FleetManager {
   }
 
   private recoverPendingProfile(): void {
+    this.assertEnabled();
     if (!existsSync(resolve(dirname(this.statePath), 'fleet-profile.journal'))) return;
     this.profileTransaction.recoverBeforeReadOrStart();
     this.load();
@@ -882,18 +965,31 @@ export class FleetManager {
         (record.state === 'stopping' || normalStopUnverified(record))) {
       throw new Error(`Instance ${id} cannot start while execution termination is unverified.`);
     }
-    this.assertSpawnReady();
+    const managed = this.requiresManagedAuthorityFor(record);
+    this.assertSpawnReady(managed);
     this.assertSavedProfile(record);
+    let managedConsent: TrustedHostConsentService | undefined;
+    let managedGrant: WorkspaceGrantContext | undefined;
+    let managedConfigSha256: string | undefined;
     if (record.terminalExecution === 'trusted-host') {
       if (record.authMode === 'none') throw new Error('TRUSTED_HOST_AUTH_REQUIRED');
-      if (this.requiresTrustedHostGrant(record)) {
+      if (managed || this.requiresTrustedHostGrant(record)) {
         const consent = this.trustedHostConsent ?? this.consentResolver?.();
         if (!consent) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
-        consent.assertAuthorized(record.id, {
+        const tuple = {
           toolsPreset: record.toolsPreset,
           policyMode: record.policyMode,
-          terminalExecution: 'trusted-host',
-        });
+          terminalExecution: 'trusted-host' as const,
+        };
+        if (managed) {
+          if (!record.tokenSha256 || !/^[0-9a-f]{64}$/.test(record.tokenSha256)) {
+            throw new Error('FLEET_MANAGED_CREDENTIAL_REQUIRED');
+          }
+          if (!consent.usesFleet(this)) throw new Error('WORKSPACE_REGISTRY_MISMATCH');
+          managedConfigSha256 = this.assertManagedConfig(record);
+          managedConsent = consent;
+          managedGrant = consent.resolveWorkspaceGrant(record.id, tuple);
+        } else consent.assertAuthorized(record.id, tuple);
       }
     }
     // Reconnect recovery: a pid left over from a previous plane life is either
@@ -905,12 +1001,27 @@ export class FleetManager {
     delete record.lastError;
     this.persist();
     try {
-      const session = this.spawnFn!(this.startCommand(record), record.projectPath, {
-        FOLDERFORGE_LEASE_ID: leaseId,
-      });
+      const env = { FOLDERFORGE_LEASE_ID: leaseId };
+      const session = managed ? this.spawnManagedFn!(process.execPath, this.startArgv(record),
+        record.projectPath, this.startCommand(record) + ' ' + FLEET_MANAGED_IPC_FLAG, env)
+        : this.spawnFn!(this.startCommand(record), record.projectPath, env);
       record.state = 'running';
       record.sessionId = session.sessionId;
       if (session.pid !== undefined) record.pid = session.pid;
+      if (managed) {
+        const managedSession = session as ReturnType<FleetManagedSpawner>;
+        if (session.pid === undefined || !managedGrant || !managedConsent || !managedConfigSha256) throw new Error('FLEET_MANAGED_IPC_UNAVAILABLE');
+        const launch: ManagedWorkspaceLaunch = Object.freeze({
+          instanceId: id, leaseId, executorSessionId: session.sessionId, pid: session.pid,
+          canonicalRoot: managedGrant.canonicalRoot, workspaceFingerprint: managedGrant.workspaceFingerprint,
+          grantId: managedGrant.grantId, grantRevision: managedGrant.grantRevision,
+          tokenSha256: record.tokenSha256!, authMode: record.authMode as 'token' | 'api-key',
+          toolsPreset: record.toolsPreset, policyMode: record.policyMode, terminalExecution: 'trusted-host',
+        });
+        this.releaseManagedAuthority(id);
+        this.managedAuthorities.set(id, new FleetIpcAuthority(managedSession.channel, launch, record.port, managedConfigSha256,
+          () => this.assertManagedLaunchCurrent(launch, managedConsent!, managedConfigSha256!), this.authorizeManagedFn!));
+      }
       if (this.onExitFn) {
         this.onExitFn(session.sessionId, () => this.handleExit(id, session.sessionId, leaseId));
       }
@@ -923,6 +1034,7 @@ export class FleetManager {
       record.lastError = hostSpawned ? 'TRUSTED_HOST_STOP_UNCERTAIN' :
         (error instanceof Error ? error.message : String(error));
       this.persist();
+      this.releaseManagedAuthority(id);
       throw error;
     }
     this.touch(record);
@@ -947,6 +1059,7 @@ export class FleetManager {
       record.lastError = 'TRUSTED_HOST_STOP_UNCERTAIN';
       this.touch(record);
       this.persist();
+      this.releaseManagedAuthority(record.id);
     }
     // No live session but a recorded pid: an orphan from a previous plane
     // life — reap it (fingerprint-gated, best-effort) before converging.
@@ -1002,6 +1115,7 @@ export class FleetManager {
     this.touch(record);
     try {
       this.persist();
+      this.releaseManagedAuthority(record.id);
     } catch (error) {
       // An observed PID exit is not authority to overwrite a concurrently
       // changed registry. Keep the exact cached stop fence for recovery.
@@ -1049,13 +1163,7 @@ export class FleetManager {
         }
         if (record.pid !== undefined || record.state === 'stopping' ||
             record.lastError?.startsWith('FLEET_PROFILE_STOP_UNVERIFIED')) {
-          record.state = 'stopped';
-          delete record.pid;
-          delete record.sessionId;
-          delete record.leaseId;
-          delete record.lastError;
-          this.touch(record);
-          this.persist();
+          this.settleInstanceStopped(record, undefined);
         }
         return undefined;
       }
@@ -1064,6 +1172,7 @@ export class FleetManager {
       }
       const originalPid = record.pid;
       const originalSession = record.sessionId;
+      const originalLease = record.leaseId;
       // A session without a PID cannot be independently proven terminated.
       if (originalPid === undefined || originalSession === undefined || !this.stopFn) {
         record.state = 'stopping';
@@ -1078,10 +1187,11 @@ export class FleetManager {
       record.lastError = 'FLEET_PROFILE_STOP_PENDING';
       this.touch(record);
       this.persist();
-      return { originalPid, originalSession };
+      this.releaseManagedAuthority(record.id);
+      return { originalPid, originalSession, originalLease };
     });
     if (!pending) return;
-    const { originalPid, originalSession } = pending;
+    const { originalPid, originalSession, originalLease } = pending;
     try {
       this.stopFn!(originalSession);
     } catch {
@@ -1097,32 +1207,19 @@ export class FleetManager {
     mutate(() => {
       const latestRecord = this.mutable(id);
       // A second in-process mutation must not transfer the stopped result
-      // from the old process to a new generation.
-      if (opts.verifyInventory && (latestRecord.state !== 'stopping' ||
-          latestRecord.pid !== originalPid || latestRecord.sessionId !== originalSession)) {
+      // from the old process to a new generation, even on the ordinary
+      // profile-transition path without the optional deletion inventory lock.
+      if (latestRecord.state !== 'stopping' || latestRecord.pid !== originalPid ||
+          latestRecord.sessionId !== originalSession || latestRecord.leaseId !== originalLease) {
         throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
       }
       if (this.isAliveFn(originalPid)) {
-        const current = this.mutable(id);
-        current.state = 'stopping';
-        current.pid = originalPid;
-        current.sessionId = originalSession;
-        current.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED';
-        this.touch(current);
+        latestRecord.lastError = 'FLEET_PROFILE_STOP_UNVERIFIED';
+        this.touch(latestRecord);
         this.persist();
         throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
       }
-      const latest = this.mutable(id);
-      if (latest.state === 'running' || latest.state === 'starting') {
-        throw new Error('FLEET_PROFILE_STOP_UNVERIFIED');
-      }
-      latest.state = 'stopped';
-      delete latest.pid;
-      delete latest.sessionId;
-      delete latest.leaseId;
-      delete latest.lastError;
-      this.touch(latest);
-      this.persist();
+      this.settleInstanceStopped(latestRecord, undefined);
     });
   }
 
@@ -1452,6 +1549,7 @@ export class FleetManager {
 
   /** Refuse deletion if another manager has changed any persisted record. */
   assertDeletionInventoryCurrent(): void {
+    this.assertEnabled();
     let raw: string;
     try { raw = readFileSync(this.statePath, 'utf8'); }
     catch (error) {
@@ -1469,6 +1567,7 @@ export class FleetManager {
   // comparison against a normalized in-memory record. Use the SAME writer
   // lock at every deletion phase without the redundant cache comparison.
   private withDeletionInventoryLock<T>(action: () => T): T {
+    this.assertEnabled();
     return this.profileTransaction.runGuardedMutation(() => {
       this.assertDeletionInventoryCurrent();
       return action();
@@ -1539,6 +1638,7 @@ export class FleetManager {
    * Scope comparison intentionally excludes in-memory runtime-only fields.
    */
   private withFleetProfileLock<T>(id: string, action: () => T): T {
+    this.assertEnabled();
     return this.profileTransaction.runGuardedMutation(() => {
       const saved = JSON.parse(readFileSync(this.statePath, 'utf8')) as PersistedFleetState;
       const recorded = saved.instances.find((item) => item.id === id);
@@ -1681,6 +1781,7 @@ export class FleetManager {
     // Lease fencing: an exit callback from a previous start generation must
     // never touch the state of the current one.
     if (leaseId !== undefined && record.leaseId !== leaseId) return;
+    this.releaseManagedAuthority(id);
     if (record.state !== 'running') return;
     record.state = 'failed';
     const portBusy = this.exitLogMatches(sessionId, EADDRINUSE_RE);
@@ -1936,8 +2037,12 @@ export class FleetManager {
     }
   }
 
-  private assertSpawnReady(): void {
-    if (!this.spawnFn) throw new Error('No process spawner is wired; fleet start is unavailable.');
+  private assertSpawnReady(managed = false): void {
+    if (managed) {
+      if (!this.spawnManagedFn || !this.authorizeManagedFn || !this.onExitFn || !this.stopFn) {
+        throw new Error('FLEET_MANAGED_AUTHORITY_UNAVAILABLE');
+      }
+    } else if (!this.spawnFn) throw new Error('No process spawner is wired; fleet start is unavailable.');
     if (!existsSync(this.mainJs)) {
       throw new Error('FolderForge runtime entrypoint not found; run `npm run build` first.');
     }
@@ -1960,6 +2065,34 @@ export class FleetManager {
       '--tools-preset',
       record.toolsPreset,
     ].join(' ');
+  }
+
+  private startArgv(record: FleetInstance): string[] {
+    return [this.mainJs, '--project', record.projectPath, '--config', this.configPathFor(record.id),
+      '--http', '--port', String(record.port), '--no-dashboard', '--policy', record.policyMode,
+      '--tools-preset', record.toolsPreset, FLEET_MANAGED_IPC_FLAG];
+  }
+
+  /** Validate exact generated static YAML before a managed launch. Do not
+   * attest arbitrary config with modified hard-denies, adapters or root scope. */
+  private assertManagedConfig(record: FleetInstance): string {
+    try {
+      const raw = readFileSync(this.configPathFor(record.id));
+      const yaml = raw.toString('utf8');
+      const match = record.authMode === 'token'
+        ? /^ {4}token: ("(?:[^"\\]|\\.)*")$/m.exec(yaml)
+        : /^ {6}- ("(?:[^"\\]|\\.)*")$/m.exec(yaml);
+      const credential = match ? JSON.parse(match[1]!) as unknown : undefined;
+      // Legacy setPolicyMode changes the desired record and CLI override only;
+      // the generated YAML may contain any prior valid default policy. Every
+      // other byte must match the canonical generator and current credential.
+      if (typeof credential === 'string' && credential.length > 0 && sha256(credential) === record.tokenSha256 &&
+          Buffer.from(yaml).equals(raw) && FLEET_POLICY_MODES.some(policyMode =>
+            instanceConfigYaml({ ...record, policyMode }, credential) === yaml)) {
+        return createHash('sha256').update(raw).digest('hex');
+      }
+    } catch { /* Never surface contents or parser diagnostics from credential YAML. */ }
+    throw new Error('UNMANAGED_FLEET_YAML');
   }
 
   private openAiTunnelCommand(record: FleetInstance, tunnel: FleetOpenAiTunnel): string {
@@ -2228,6 +2361,7 @@ export class FleetManager {
   }
 
   private persist(): void {
+    this.assertEnabled();
     if (this.profileTransaction.mutationLockHeld) return this.persistLocked();
     this.profileTransaction.runGuardedMutation(() => this.persistLocked());
   }
