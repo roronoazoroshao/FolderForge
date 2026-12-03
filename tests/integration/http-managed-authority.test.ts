@@ -104,8 +104,29 @@ async function fixture(protocolMode: 'legacy' | 'dual' = 'legacy', sessionTtlMs?
     });
     return { status: response.status, body: await response.text(), sessionId: response.headers.get('mcp-session-id') };
   };
+  // The SDK client asynchronously opens an optional SSE GET after initialized.
+  // For tests that pause a particular request, use the same HTTP handshake
+  // without that independent request racing to claim the fixture callback.
+  const connectWithoutBackgroundSse = async (): Promise<string> => {
+    const initialized = await rpc('initialize', {
+      protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'managed-raw-client', version: '1' },
+    });
+    expect(initialized.status).toBe(200);
+    expect(initialized.sessionId).toBeTruthy();
+    const sessionId = initialized.sessionId!;
+    const notification = await fetch(url, {
+      method: 'POST', headers: {
+        'x-api-key': token, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+        'mcp-session-id': sessionId, 'mcp-protocol-version': '2025-11-25',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    expect(notification.status).toBe(202);
+    await notification.text();
+    return sessionId;
+  };
   return {
-    root, url, connect, rpc, calls, guards, dispatches: () => dispatches, factories: () => factories,
+    root, url, connect, connectWithoutBackgroundSse, rpc, calls, guards, dispatches: () => dispatches, factories: () => factories,
     revoke: () => { deny = true; }, revise: () => { revision++; }, wrongRoot: () => { wrongRoot = true; },
     override: (value: Partial<ManagedAuthorizedRunContext>) => { contextOverride = value; },
     onRootCheck: (handler: (() => void) | undefined) => { onRootCheck = handler; },
@@ -160,14 +181,14 @@ describe('private managed static HTTP authority', () => {
 
   it('reauthorizes after delayed POST input and blocks dispatch if grant is revoked', async () => {
     const f = await fixture();
-    const connected = await f.connect();
+    const sessionId = await f.connectWithoutBackgroundSse();
     const reached = Promise.withResolvers<void>();
     f.onRootCheck(() => reached.resolve());
     const result = Promise.withResolvers<{ status: number | undefined; body: string }>();
     const request = httpRequest(f.url, {
       method: 'POST', headers: {
         'x-api-key': token, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-        'transfer-encoding': 'chunked', 'mcp-session-id': connected.sessionId,
+        'transfer-encoding': 'chunked', 'mcp-session-id': sessionId,
       },
     }, response => {
       const chunks: Buffer[] = [];
@@ -258,7 +279,7 @@ describe('private managed static HTTP authority', () => {
 
   it('cannot dispatch an in-flight broker response after its session has been deleted', async () => {
     const f = await fixture();
-    const connected = await f.connect();
+    const sessionId = await f.connectWithoutBackgroundSse();
     const reached = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     f.onAuthorize(() => {
@@ -266,11 +287,12 @@ describe('private managed static HTTP authority', () => {
       reached.resolve();
       return release.promise;
     });
-    const pending = f.rpc('tools/list', {}, { 'mcp-session-id': connected.sessionId });
+    const pending = f.rpc('tools/list', {}, { 'mcp-session-id': sessionId });
     await reached.promise;
     try {
+      expect(f.dispatches()).toBe(0);
       const deletion = await fetch(f.url, {
-        method: 'DELETE', headers: { 'x-api-key': token, 'mcp-session-id': connected.sessionId },
+        method: 'DELETE', headers: { 'x-api-key': token, 'mcp-session-id': sessionId },
       });
       expect(deletion.status).toBe(200);
       await deletion.text();
