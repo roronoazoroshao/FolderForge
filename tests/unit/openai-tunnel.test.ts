@@ -454,6 +454,164 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
     },
   );
 
+  it("sanitizes Windows environment names case-insensitively without losing the selected tunnel credential", () => {
+    const env = {
+      CUSTOM_KEY: "fixture-control-plane-key",
+      openai_api_key: "fixture-unselected-openai-key",
+      control_plane_api_key: "fixture-unselected-control-key",
+      folderforge_http_token: "fixture-stale-token",
+      FolderForge_Http_Api_Keys: "fixture-inherited-key",
+      folderforge_http_gateway_header: "fixture-stale-header",
+      folderforge_openai_tunnel_local_token: "fixture-stale-local-token",
+      Path: "preserved",
+    };
+    const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+      env, "env:custom_key", "fixture-per-run-token", { mode: "token" }, "win32",
+    );
+    expect(serverEnv).toEqual({
+      FOLDERFORGE_HTTP_TOKEN: "fixture-per-run-token",
+      FOLDERFORGE_HTTP_API_KEYS: "",
+      Path: "preserved",
+    });
+    expect(tunnelEnv).toEqual({
+      CUSTOM_KEY: "fixture-control-plane-key",
+      FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN: "fixture-per-run-token",
+      Path: "preserved",
+    });
+    expect(env.CUSTOM_KEY).toBe("fixture-control-plane-key");
+  });
+
+  it.each(["control_plane_api_key", "folderforge_http_api_keys"])(
+    "preserves the selected Windows credential when its alias differs in case (%s)",
+    (alias) => {
+      const actual = alias.toUpperCase();
+      const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+        { [actual]: "fixture-control-plane-key" },
+        `env:${alias}`, "fixture-per-run-token", { mode: "token" }, "win32",
+      );
+      expect(JSON.stringify(serverEnv)).not.toContain("fixture-control-plane-key");
+      expect(tunnelEnv[actual]).toBe("fixture-control-plane-key");
+      expect(tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN).toBe("fixture-per-run-token");
+    },
+  );
+
+  it("does not leave stale Windows OAuth gateway aliases or leak the selected control-plane key", () => {
+    const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+      {
+        custom_key: "fixture-control-plane-key",
+        folderforge_http_gateway_token: "fixture-stale-gateway",
+        folderforge_http_gateway_header: "fixture-stale-header",
+        folderforge_openai_tunnel_gateway_token: "fixture-stale-local-gateway",
+        folderforge_http_api_keys: "fixture-inherited-api-key",
+      },
+      "env:CUSTOM_KEY", "per-run-gateway-secret", oauthAuth("/workspace/project"), "win32",
+    );
+    expect(serverEnv).toEqual({
+      FOLDERFORGE_HTTP_GATEWAY_TOKEN: "per-run-gateway-secret",
+      FOLDERFORGE_HTTP_GATEWAY_HEADER: "X-FolderForge-Tunnel-Guard",
+      // Preserve conflicting API keys so OAuth's validation remains fail-closed.
+      folderforge_http_api_keys: "fixture-inherited-api-key",
+    });
+    expect(tunnelEnv).toEqual({
+      custom_key: "fixture-control-plane-key",
+      FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN: "per-run-gateway-secret",
+      folderforge_http_api_keys: "fixture-inherited-api-key",
+    });
+  });
+
+  it("preserves distinct POSIX names instead of removing unrelated case variants", () => {
+    const env = {
+      CUSTOM_KEY: "fixture-control-plane-key",
+      custom_key: "not-the-selected-key",
+      folderforge_http_api_keys: "not-an-http-key-on-posix",
+    };
+    const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+      env, "env:CUSTOM_KEY", "fixture-per-run-token", { mode: "token" }, "linux",
+    );
+    expect(serverEnv).toEqual({
+      custom_key: "not-the-selected-key",
+      folderforge_http_api_keys: "not-an-http-key-on-posix",
+      FOLDERFORGE_HTTP_TOKEN: "fixture-per-run-token",
+      FOLDERFORGE_HTTP_API_KEYS: "",
+    });
+    expect(tunnelEnv.CUSTOM_KEY).toBe("fixture-control-plane-key");
+    expect(tunnelEnv.custom_key).toBe("not-the-selected-key");
+  });
+
+  it("removes every Windows spelling of a selected control-plane credential from the workspace child", () => {
+    // If an injected environment object contains case aliases, Windows spawn
+    // sorts keys and passes only the first spelling. Neither alias may leak.
+    const env = {
+      CUSTOM_KEY: "fixture-effective-control-plane-key",
+      custom_key: "fixture-duplicate-control-plane-key",
+    };
+    const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+      env, "env:CUSTOM_KEY", "fixture-per-run-token", { mode: "token" }, "win32",
+    );
+    expect(Object.keys(serverEnv).some(name => name.toUpperCase() === "CUSTOM_KEY")).toBe(false);
+    expect(tunnelEnv.CUSTOM_KEY).toBe(env.CUSTOM_KEY);
+  });
+
+  it.each([
+    "FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN",
+    "folderforge_http_gateway_token",
+    "FolderForge_Http_Gateway_Header",
+  ])("rejects the reserved OAuth control-plane alias %s before launch", (keyEnv) => {
+    const apiKeyRef = `env:${keyEnv}`;
+    const auth = oauthAuth("/workspace/project");
+    expect(() => buildTunnelClientArgs({
+      tunnelId: TUNNEL_ID,
+      apiKeyRef,
+      policyMode: "dev",
+      toolsPreset: "full",
+      tunnelClientPath: "/bin/tunnel-client",
+      tunnelClientVersion: "0.0.10",
+      mcpPort: 7331,
+      localMcpUrl: "http://127.0.0.1:7331/mcp",
+      healthUrlFile: "/tmp/health.url",
+      serverLog: "/tmp/server.log",
+      auth,
+    }, "win32")).toThrow(/reserved.*gateway credential/i);
+    expect(() => buildOpenAiTunnelChildEnvironments(
+      { [keyEnv]: "fixture-control-plane-key" },
+      apiKeyRef,
+      "per-run-gateway-secret",
+      auth,
+      "win32",
+    )).toThrow(/reserved.*gateway credential/i);
+  });
+
+  it.each(["folderforge_http_token", "folderforge_openai_tunnel_local_token"])(
+    "preserves an OAuth selected non-generated Windows alias only in the tunnel child (%s)",
+    (alias) => {
+      const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+        { [alias]: "fixture-control-plane-key" },
+        `env:${alias.toUpperCase()}`, "per-run-gateway-secret",
+        oauthAuth("/workspace/project"), "win32",
+      );
+      expect(JSON.stringify(serverEnv)).not.toContain("fixture-control-plane-key");
+      expect(tunnelEnv[alias]).toBe("fixture-control-plane-key");
+      expect(tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN).toBe("per-run-gateway-secret");
+      expect(serverEnv.FOLDERFORGE_HTTP_GATEWAY_TOKEN).toBe("per-run-gateway-secret");
+    },
+  );
+
+  it("retains distinct POSIX OAuth gateway name case variants and rejects exact reserved names", () => {
+    const alias = "folderforge_http_gateway_token";
+    const auth = oauthAuth("/workspace/project");
+    const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+      { [alias]: "fixture-control-plane-key" },
+      `env:${alias}`, "per-run-gateway-secret", auth, "linux",
+    );
+    expect(serverEnv[alias]).toBeUndefined();
+    expect(serverEnv.FOLDERFORGE_HTTP_GATEWAY_TOKEN).toBe("per-run-gateway-secret");
+    expect(tunnelEnv[alias]).toBe("fixture-control-plane-key");
+    expect(() => buildOpenAiTunnelChildEnvironments(
+      { FOLDERFORGE_HTTP_GATEWAY_TOKEN: "fixture-control-plane-key" },
+      "env:FOLDERFORGE_HTTP_GATEWAY_TOKEN", "per-run-gateway-secret", auth, "linux",
+    )).toThrow(/reserved.*gateway credential/i);
+  });
+
   it("rejects a control-plane reference colliding with the generated local tunnel credential", () => {
     const apiKeyRef = "env:FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN";
     expect(() => buildTunnelClientArgs({

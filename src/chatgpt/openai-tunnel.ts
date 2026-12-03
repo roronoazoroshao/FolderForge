@@ -1317,17 +1317,33 @@ export function buildFolderForgeServerArgs(
   ];
 }
 
-function assertDistinctLocalCredentialRef(apiKeyRef: string, auth: OpenAiTunnelAuthReceipt): void {
+function envNamesEqual(actual: string, expected: string | undefined, platform: NodeJS.Platform): boolean {
+  return expected !== undefined && (platform === "win32"
+    ? actual.toUpperCase() === expected.toUpperCase()
+    : actual === expected);
+}
+
+function assertDistinctLocalCredentialRef(
+  apiKeyRef: string, auth: OpenAiTunnelAuthReceipt, platform: NodeJS.Platform,
+): void {
   if (auth.mode === "token" && /^env:FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN$/i.test(apiKeyRef)) {
     throw new Error("Control-plane API key environment name is reserved for the local tunnel credential");
+  }
+  if (auth.mode === "oauth" && apiKeyRef.startsWith("env:") && [
+    "FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN",
+    "FOLDERFORGE_HTTP_GATEWAY_TOKEN",
+    "FOLDERFORGE_HTTP_GATEWAY_HEADER",
+  ].some(name => envNamesEqual(name, apiKeyRef.slice(4), platform))) {
+    throw new Error("Control-plane API key environment name is reserved for the generated OAuth gateway credential");
   }
 }
 
 export function buildTunnelClientArgs(
   runtime: Omit<ResolvedRuntime, "auth"> & { auth?: OpenAiTunnelAuthReceipt },
+  platform: NodeJS.Platform = process.platform,
 ): string[] {
   const auth = runtime.auth ?? { mode: "token" };
-  assertDistinctLocalCredentialRef(runtime.apiKeyRef, auth);
+  assertDistinctLocalCredentialRef(runtime.apiKeyRef, auth, platform);
   const header =
     auth.mode === "oauth"
       ? `${auth.gatewayHeader ?? DEFAULT_GATEWAY_HEADER}: env:FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN`
@@ -1360,17 +1376,36 @@ export function buildOpenAiTunnelChildEnvironments(
   apiKeyRef: string,
   localToken: string,
   auth: OpenAiTunnelAuthReceipt = { mode: "token" },
+  platform: NodeJS.Platform = process.platform,
 ): { serverEnv: NodeJS.ProcessEnv; tunnelEnv: NodeJS.ProcessEnv } {
-  assertDistinctLocalCredentialRef(apiKeyRef, auth);
+  assertDistinctLocalCredentialRef(apiKeyRef, auth, platform);
   const serverEnv: NodeJS.ProcessEnv = { ...baseEnv };
   const tunnelEnv: NodeJS.ProcessEnv = { ...baseEnv };
+
+  // Windows treats environment names case-insensitively, but these spreading
+  // copies are ordinary JS objects. Remove every equivalent spelling before
+  // replacing an auth variable or excluding a control-plane credential.
+  const sameEnvName = (actual: string, expected: string | undefined): boolean =>
+    envNamesEqual(actual, expected, platform);
+  const removeEnv = (env: NodeJS.ProcessEnv, name: string): void => {
+    if (platform !== "win32") {
+      delete env[name];
+      return;
+    }
+    for (const key of Object.keys(env)) {
+      if (sameEnvName(key, name)) delete env[key];
+    }
+  };
+  const setEnv = (env: NodeJS.ProcessEnv, name: string, value: string): void => {
+    removeEnv(env, name);
+    env[name] = value;
+  };
   if (auth.mode === "oauth") {
-    serverEnv.FOLDERFORGE_HTTP_GATEWAY_TOKEN = localToken;
-    serverEnv.FOLDERFORGE_HTTP_GATEWAY_HEADER =
-      auth.gatewayHeader ?? DEFAULT_GATEWAY_HEADER;
-    tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN = localToken;
+    setEnv(serverEnv, "FOLDERFORGE_HTTP_GATEWAY_TOKEN", localToken);
+    setEnv(serverEnv, "FOLDERFORGE_HTTP_GATEWAY_HEADER", auth.gatewayHeader ?? DEFAULT_GATEWAY_HEADER);
+    setEnv(tunnelEnv, "FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN", localToken);
   } else {
-    tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN = localToken;
+    setEnv(tunnelEnv, "FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN", localToken);
   }
 
   // The workspace-facing FolderForge child must never inherit the control-plane
@@ -1379,11 +1414,11 @@ export function buildOpenAiTunnelChildEnvironments(
   const selectedApiKeyEnv = apiKeyRef.startsWith("env:")
     ? apiKeyRef.slice(4)
     : undefined;
-  delete serverEnv.CONTROL_PLANE_API_KEY;
-  delete serverEnv.OPENAI_API_KEY;
-  if (selectedApiKeyEnv) delete serverEnv[selectedApiKeyEnv];
+  removeEnv(serverEnv, "CONTROL_PLANE_API_KEY");
+  removeEnv(serverEnv, "OPENAI_API_KEY");
+  if (selectedApiKeyEnv) removeEnv(serverEnv, selectedApiKeyEnv);
   for (const name of ["CONTROL_PLANE_API_KEY", "OPENAI_API_KEY"]) {
-    if (name !== selectedApiKeyEnv) delete tunnelEnv[name];
+    if (!sameEnvName(name, selectedApiKeyEnv)) removeEnv(tunnelEnv, name);
   }
 
   for (const name of [
@@ -1402,7 +1437,7 @@ export function buildOpenAiTunnelChildEnvironments(
     ) {
       continue;
     }
-    delete serverEnv[name];
+    removeEnv(serverEnv, name);
   }
   for (const name of [
     "FOLDERFORGE_HTTP_TOKEN",
@@ -1417,13 +1452,14 @@ export function buildOpenAiTunnelChildEnvironments(
     ) {
       continue;
     }
-    if (
-      auth.mode === "token" &&
-      (name === "FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN" || name === selectedApiKeyEnv)
-    ) {
+    // Generated credential names have already been checked for conflicts.
+    // Preserve the selected control-plane credential only for tunnel-client,
+    // including aliases whose spelling differs on Windows.
+    if (sameEnvName(name, selectedApiKeyEnv) ||
+      (auth.mode === "token" && name === "FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN")) {
       continue;
     }
-    delete tunnelEnv[name];
+    removeEnv(tunnelEnv, name);
   }
 
   if (auth.mode === "token") {
@@ -1431,9 +1467,11 @@ export function buildOpenAiTunnelChildEnvironments(
     // durable Fleet/YAML and inherited API keys. Set both overrides after
     // sanitizing the selected control-plane credential, which may use either
     // environment name. An empty CSV explicitly clears configured API keys.
-    serverEnv.FOLDERFORGE_HTTP_TOKEN = localToken;
-    serverEnv.FOLDERFORGE_HTTP_API_KEYS = "";
-    if (selectedApiKeyEnv !== "FOLDERFORGE_HTTP_API_KEYS") delete tunnelEnv.FOLDERFORGE_HTTP_API_KEYS;
+    setEnv(serverEnv, "FOLDERFORGE_HTTP_TOKEN", localToken);
+    setEnv(serverEnv, "FOLDERFORGE_HTTP_API_KEYS", "");
+    if (!sameEnvName("FOLDERFORGE_HTTP_API_KEYS", selectedApiKeyEnv)) {
+      removeEnv(tunnelEnv, "FOLDERFORGE_HTTP_API_KEYS");
+    }
   }
 
   return { serverEnv, tunnelEnv };
@@ -1869,7 +1907,7 @@ export async function executeOpenAiTunnelCli(
       toolsPreset: runtime.toolsPreset,
       auth: runtime.auth,
     });
-    const tunnelArgs = buildTunnelClientArgs(runtime);
+    const tunnelArgs = buildTunnelClientArgs(runtime, resolvedHooks.platform);
     if (options.dryRun) {
       sink.line("✓ OpenAI Secure MCP Tunnel launch plan is valid");
       sink.line(`  project: ${options.projectRoot}`);
@@ -1915,6 +1953,7 @@ export async function executeOpenAiTunnelCli(
       runtime.apiKeyRef,
       localToken,
       runtime.auth,
+      resolvedHooks.platform,
     );
 
     sink.line(`• Starting FolderForge for ${options.projectRoot}...`);

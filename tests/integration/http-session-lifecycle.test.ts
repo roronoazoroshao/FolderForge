@@ -55,9 +55,11 @@ async function postRpc(options: {
   sessionId?: string;
   token?: string;
   extraHeaders?: Record<string, string>;
+  signal?: AbortSignal;
 }): Promise<{ response: Response; message?: Record<string, unknown>; text: string }> {
   const response = await fetch(`${options.base}/mcp`, {
     method: 'POST',
+    ...(options.signal ? { signal: options.signal } : {}),
     headers: {
       accept: 'application/json, text/event-stream',
       'content-type': 'application/json',
@@ -137,7 +139,7 @@ function tool(name: string, mutates: boolean): ToolDefinition {
   };
 }
 
-function registryFixture(): {
+function registryFixture(onToolEntered?: () => Promise<void>): {
   registry: ToolRegistry;
   calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string; principal?: ToolPrincipal }>;
 } {
@@ -170,6 +172,7 @@ function registryFixture(): {
         ...(control?.operationId ? { operationId: control.operationId } : {}),
         ...(control?.principal ? { principal: control.principal } : {}),
       });
+      if (onToolEntered) await onToolEntered();
       const delayMs = typeof args.delayMs === 'number' ? args.delayMs : 5;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       if (args.value === -1) {
@@ -198,13 +201,14 @@ async function startFixture(options?: {
   token?: string;
   apiKeys?: string[];
   port?: number;
+  onToolEntered?: () => Promise<void>;
 }): Promise<{
   base: string;
   calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string; principal?: ToolPrincipal }>;
   server: HttpServer;
 }> {
   const port = options?.port ?? (await freePort());
-  const { registry, calls } = registryFixture();
+  const { registry, calls } = registryFixture(options?.onToolEntered);
   const server = await startHttpTransport(
     (principal) =>
       createMcpServer(registry, {
@@ -334,20 +338,55 @@ describe('HTTP MCP session lifecycle', () => {
   });
 
   it('does not expire a session while a request is still active', async () => {
-    const fixture = await startFixture({ sessionTtlMs: 40 });
+    // Allow ordinary loopback initialization/dispatch scheduling, then test
+    // the actual in-flight interval for longer than its configured idle TTL.
+    const sessionTtlMs = 250;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fixture = await startFixture({
+      sessionTtlMs,
+      onToolEntered: async () => {
+        entered.resolve();
+        await release.promise;
+      },
+    });
     const { sessionId } = await initialize(fixture.base);
     const pending = postRpc({
       base: fixture.base,
       sessionId,
       id: 2,
       method: 'tools/call',
-      params: { name: 'write_test', arguments: { value: 3, delayMs: 120 } },
+      params: { name: 'write_test', arguments: { value: 3, delayMs: 0 } },
+      signal: AbortSignal.timeout(5_000),
     });
-    await new Promise((resolve) => setTimeout(resolve, 70));
-
-    const health = await fetch(`${fixture.base}/healthz`);
-    expect(await health.json()).toMatchObject({ ok: true, activeSessions: 1 });
-    expect((await pending).response.status).toBe(200);
+    let entryTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        entered.promise,
+        pending.then(({ response }) => {
+          throw new Error(`Tool request ended before handler entry (HTTP ${response.status})`);
+        }),
+        new Promise<never>((_resolve, reject) => {
+          entryTimer = setTimeout(() => reject(new Error('Tool handler did not enter')), 3_000);
+        }),
+      ]);
+      // Keep the handler pending through at least one sweeper opportunity
+      // beyond its idle TTL, regardless of scheduling of the health request.
+      await new Promise((resolve) => setTimeout(resolve, sessionTtlMs * 2));
+      const health = await fetch(`${fixture.base}/healthz`);
+      expect(await health.json()).toMatchObject({ ok: true, activeSessions: 1 });
+      expect(fixture.calls).toHaveLength(1);
+    } finally {
+      if (entryTimer !== undefined) clearTimeout(entryTimer);
+      release.resolve();
+      // Drain even a rejected/early response before fixture server teardown.
+      await pending.catch(() => undefined);
+    }
+    const completed = await pending;
+    expect(completed.response.status).toBe(200);
+    expect(toolPayload(completed.message)).toMatchObject({
+      execution: 'executed', data: { value: 3, callCount: 1 },
+    });
   });
 
   it('binds a session to the authenticated principal', async () => {

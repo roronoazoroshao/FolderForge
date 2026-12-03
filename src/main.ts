@@ -383,6 +383,11 @@ function printHelp(): void {
   );
 }
 
+// Adapter discovery can spawn children before a transport is listening. Retain
+// only this runtime's startup-owned cleanup handles for rejected startup; never
+// sweep persisted Fleet inventory because this CLI could not finish booting.
+let cleanupOnFatalStartup: (() => Promise<void>) | undefined;
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   // App-open helper: spawned under the actual user's OS account by
@@ -712,6 +717,12 @@ async function main(): Promise<void> {
 
   assertManagedAttachment();
   const container = new Container(config, { managedFleetChild: Boolean(managedClient) });
+  // A late private-IPC denial and disconnect may both enter cleanup. Share
+  // the pending bounded stop rather than losing its child handle on a second
+  // call while the first is waiting.
+  let adapterStop: Promise<void> | undefined;
+  const stopAdapters = (): Promise<void> =>
+    (adapterStop ??= container.adapters.stopAllAndWait(1_500));
   // A separate local CLI may revoke a grant while a child remains running.
   // Reconcile against durable host-only state independently of Dashboard UI.
   const stopHostRevocationMonitor = !managedClient && detectConsentPlatform(process.platform) !== 'unsupported'
@@ -719,6 +730,26 @@ async function main(): Promise<void> {
         type: 'dashboard_action', summary: `trusted_host_revocation_check ${id}`,
       }), 1000, true)
     : () => {};
+  let dashboardServer: ReturnType<typeof startDashboard> | undefined;
+  let sshOperatorRuntime: SshOperatorRuntime | null = null;
+  cleanupOnFatalStartup = async () => {
+    // Refuse new Dashboard connections before waiting on adapter exits.
+    // This also cancels a listen that has not completed yet.
+    let results: PromiseSettledResult<void>[];
+    try {
+      dashboardServer?.close();
+      dashboardServer?.closeAllConnections();
+      stopHostRevocationMonitor();
+    } finally {
+      results = await Promise.allSettled([
+        stopAdapters(),
+        ...(sshOperatorRuntime ? [sshOperatorRuntime.close()] : []),
+      ]);
+    }
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+  };
   const registry = buildRegistry(container);
   // Trim the advertised tool surface (config + CLI). Clients that cap the tool
   // list (e.g. ~50 tools) can run a focused preset like "vibe". CLI flags win
@@ -790,7 +821,6 @@ async function main(): Promise<void> {
   });
 
   // Dashboard is independent of the MCP transport (and is safe to run alongside stdio).
-  let sshOperatorRuntime: SshOperatorRuntime | null = null;
   if (dashboardEnabled) {
     const dashHost = config.server.dashboard.host;
     // A non-loopback bind exposes the control plane to the network, so it must be
@@ -828,7 +858,7 @@ async function main(): Promise<void> {
         logger.warn({ err: String(error) }, "SSH operator IPC unavailable (fail-closed)");
       }
     }
-    startDashboard(container, registry, {
+    dashboardServer = startDashboard(container, registry, {
       host: dashHost,
       ...(sshOperatorRuntime ? { sshOperatorBroker: sshOperatorRuntime.broker } : {}),
       port: config.server.dashboard.port,
@@ -846,7 +876,7 @@ async function main(): Promise<void> {
       ...(sshOperatorRuntime ? [sshOperatorRuntime.close()] : []),
       stopManagedProcessTrees(container, 1_500),
       server.close(),
-      container.adapters.stopAllAndWait(1_500),
+      stopAdapters(),
       container.browserEmulation.close(),
     ]);
     process.exit(0);
@@ -954,10 +984,18 @@ async function main(): Promise<void> {
 
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   logger.error(
     { err: err instanceof Error ? err.stack : String(err) },
     "Fatal startup error",
   );
+  try {
+    await cleanupOnFatalStartup?.();
+  } catch (cleanupError) {
+    logger.warn(
+      { err: cleanupError instanceof Error ? cleanupError.message : String(cleanupError) },
+      "Runtime cleanup failed after fatal startup; continuing exit",
+    );
+  }
   process.exit(1);
 });
