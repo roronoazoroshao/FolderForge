@@ -150,6 +150,22 @@ async function signToken(options: {
     .sign(options.key.privateKey);
 }
 
+// Deliberately bypass the typed identity fields to exercise malformed claims
+// in otherwise correctly signed access tokens.
+async function signRawIdentityToken(
+  fixture: { key: TestKey; auth: AuthorizationFixture; resource: string },
+  identityClaims: Record<string, unknown>,
+): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  return new SignJWT({ ...identityClaims, scope: 'folderforge:read folderforge:write' })
+    .setProtectedHeader({ alg: 'RS256', kid: fixture.key.kid, typ: 'at+jwt' })
+    .setIssuer(fixture.auth.issuer)
+    .setAudience(fixture.resource)
+    .setIssuedAt(now)
+    .setExpirationTime(now + 300)
+    .sign(fixture.key.privateKey);
+}
+
 function parseRpcResponse(text: string, contentType: string): Record<string, unknown> {
   if (contentType.includes('text/event-stream')) {
     const data = text
@@ -630,6 +646,61 @@ describe('OAuth HTTP MCP protocol', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
     expect(apiKeyBypass.status).toBe(401);
+  });
+
+  it.each([
+    { label: 'missing', claims: {} },
+    { label: 'empty', claims: { sub: '' } },
+    { label: 'non-string', claims: { sub: 123 } },
+    { label: 'whitespace-only', claims: { sub: ' \t ' } },
+  ])('rejects a correctly signed access token with $label subject before dispatch', async ({ claims }) => {
+    const fixture = await startOAuthMcp();
+    const token = await signRawIdentityToken(fixture, {
+      ...claims,
+      client_id: 'chatgpt-test-client',
+    });
+
+    const denied = await rpc(fixture.resource, token, 'tools/call', { name: 'write_test', arguments: {} }, 1);
+    expect(denied.response.status).toBe(401);
+    expect(denied.response.headers.get('www-authenticate')).toContain('error="invalid_token"');
+    expect(fixture.calls).toEqual([]);
+  });
+
+  it('rejects NUL-delimited identity aliases before principal construction or dispatch', async () => {
+    const fixture = await startOAuthMcp();
+    // Each distinct tuple would hash the same delimiter-separated input.
+    const claims = [
+      { sub: 'alice\u0000client', client_id: 'agent' },
+      { sub: 'alice', client_id: 'client\u0000agent' },
+      { sub: 'alice', azp: 'client\u0000agent' },
+    ];
+    const results = [];
+    for (const [index, identity] of claims.entries()) {
+      const token = await signRawIdentityToken(fixture, identity);
+      results.push(await rpc(fixture.resource, token, 'tools/call', { name: 'write_test', arguments: {} }, index + 1));
+    }
+    expect(results.map(({ response }) => response.status)).toEqual([401, 401, 401]);
+    for (const { response } of results) {
+      expect(response.headers.get('www-authenticate')).toContain('error="invalid_token"');
+    }
+    expect(fixture.calls).toEqual([]);
+  });
+
+  it('preserves effective OAuth client identity for client_id, azp and subject fallback', async () => {
+    const fixture = await startOAuthMcp();
+    const identities = [
+      { sub: 'alice', client_id: 'alice' },
+      { sub: 'alice', azp: 'alice' },
+      { sub: 'alice' },
+    ];
+    for (const [index, identity] of identities.entries()) {
+      const token = await signRawIdentityToken(fixture, identity);
+      const result = await rpc(fixture.resource, token, 'tools/call', { name: 'read_test', arguments: {} }, index + 1);
+      expect(result.response.status).toBe(200);
+      expect((result.message.result as { isError?: boolean }).isError).not.toBe(true);
+    }
+    expect(fixture.calls.map(({ principal }) => principal?.oauthClientId)).toEqual(['alice', 'alice', 'alice']);
+    expect(new Set(fixture.calls.map(({ principal }) => principal?.id)).size).toBe(1);
   });
 
   it('accepts a newly rotated JWKS key after an unknown kid refetch', async () => {

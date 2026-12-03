@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FleetManager, publicFleetInstance } from '../../src/provisioner/fleet-manager.js';
 import { parseOpenAiTunnelArgs } from '../../src/chatgpt/openai-tunnel.js';
 
@@ -678,6 +678,254 @@ describe('FleetManager', () => {
       if (previous === undefined) delete process.env.FOLDERFORGE_TEST_CONTROL_KEY;
       else process.env.FOLDERFORGE_TEST_CONTROL_KEY = previous;
     }
+  });
+
+  it('persists the OpenAI tunnel stop fence before signaling and retains a live supervisor until PID absence', async () => {
+    const { root, project } = fixture();
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    const stopped: string[] = [];
+    let alive = true;
+    const observedStates: string[] = [];
+    const startInput = { tunnelId: 'tunnel_' + '1'.repeat(32), apiKey: 'fixture-key' };
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner([]),
+      isAlive: () => alive,
+      stopSession: (sessionId) => {
+        stopped.push(sessionId);
+        observedStates.push(JSON.parse(readFileSync(statePath, 'utf8')).instances[0].openAiTunnel.state);
+        throw new Error('supervisor stop failed');
+      },
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    const active = fleet.startOpenAiTunnel(instance.id, startInput).openAiTunnel!;
+    const uncertain = fleet.stopOpenAiTunnel(instance.id).openAiTunnel!;
+    expect(observedStates).toEqual(['stopping']);
+    expect(uncertain).toMatchObject({
+      state: 'stopping', pid: active.pid, sessionId: active.sessionId, leaseId: active.leaseId,
+    });
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).instances[0].openAiTunnel).toMatchObject({
+      state: 'stopping', pid: active.pid, sessionId: active.sessionId, leaseId: active.leaseId,
+    });
+    expect(() => fleet.start(instance.id)).toThrow(/OpenAI tunnel/i);
+    expect(() => fleet.startOpenAiTunnel(instance.id, startInput)).toThrow(/OpenAI tunnel/i);
+    expect(() => fleet.destroy(instance.id)).toThrow(/OpenAI tunnel|termination/i);
+    expect(() => fleet.setToolsPreset(instance.id, 'full')).toThrow('OPENAI_TUNNEL_STOP_UNVERIFIED');
+    expect(() => fleet.setPolicyMode(instance.id, 'safe')).toThrow('OPENAI_TUNNEL_STOP_UNVERIFIED');
+    expect(() => fleet.rotateCredential(instance.id)).toThrow('OPENAI_TUNNEL_STOP_UNVERIFIED');
+    await expect(fleet.stopForTrustedHostTransition(instance.id)).rejects.toThrow('OPENAI_TUNNEL_TRANSITION_UNSUPPORTED');
+
+    // A later retry may converge only when the recorded supervisor PID is absent.
+    alive = false;
+    expect(fleet.stopOpenAiTunnel(instance.id).openAiTunnel).toMatchObject({ state: 'stopped' });
+    const settled = fleet.get(instance.id).openAiTunnel!;
+    expect(settled.pid).toBeUndefined();
+    expect(settled.sessionId).toBeUndefined();
+    expect(settled.leaseId).toBeUndefined();
+    expect(stopped).toEqual([active.sessionId, active.sessionId]);
+    expect(new FleetManager(root).get(instance.id).openAiTunnel?.state).toBe('stopped');
+    expect(fleet.start(instance.id).state).toBe('running');
+  });
+
+  it('retains a missing-PID OpenAI stop fence across restart and refuses further starts', () => {
+    const { root, project } = fixture();
+    const startInput = { tunnelId: 'tunnel_' + '2'.repeat(32), apiKey: 'fixture-key' };
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: () => ({ sessionId: 'no-pid', pid: undefined }),
+      stopSession: () => undefined,
+      allowTrustedHostExecution: true,
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    const active = fleet.startOpenAiTunnel(instance.id, startInput).openAiTunnel!;
+    expect(active.leaseId).toBeTruthy();
+    expect(fleet.stopOpenAiTunnel(instance.id).openAiTunnel).toMatchObject({
+      state: 'stopping', sessionId: 'no-pid', leaseId: active.leaseId,
+    });
+    const rebooted = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const retained = rebooted.get(instance.id).openAiTunnel!;
+    expect(retained.state).toBe('stopping');
+    expect(retained.sessionId).toBeUndefined(); // a previous control plane handle is not actionable
+    expect(retained.leaseId).toBe(active.leaseId);
+    expect(rebooted.reconcileRevokedTrustedHosts()).toContain(instance.id);
+    expect(rebooted.get(instance.id).openAiTunnel?.state).toBe('stopping');
+    expect(rebooted.stopOpenAiTunnel(instance.id).openAiTunnel?.state).toBe('stopping');
+    expect(() => rebooted.start(instance.id)).toThrow(/OpenAI tunnel/i);
+    expect(() => rebooted.startOpenAiTunnel(instance.id, startInput)).toThrow(/OpenAI tunnel/i);
+    expect(() => rebooted.destroy(instance.id)).toThrow(/OpenAI tunnel|termination/i);
+  });
+
+  it('does not forget an unverifiable live OpenAI tunnel supervisor after a control-plane restart', () => {
+    const { root, project } = fixture();
+    const startInput = { tunnelId: 'tunnel_' + '3'.repeat(32), apiKey: 'fixture-key' };
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const { instance } = boot.create({ projectPath: project });
+    const active = boot.startOpenAiTunnel(instance.id, startInput).openAiTunnel!;
+    const signals: number[] = [];
+    let alive = true;
+    const rebooted = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner([]),
+      isAlive: () => alive,
+      cmdlineOf: () => undefined,
+      killPidTree: (pid) => { signals.push(pid); },
+    });
+    expect(rebooted.get(instance.id).openAiTunnel).toMatchObject({
+      state: 'stopping', pid: active.pid, leaseId: active.leaseId,
+    });
+    expect(rebooted.stopOpenAiTunnel(instance.id).openAiTunnel).toMatchObject({
+      state: 'stopping', pid: active.pid, leaseId: active.leaseId,
+    });
+    expect(signals).toEqual([]);
+    expect(() => rebooted.start(instance.id)).toThrow(/OpenAI tunnel/i);
+    expect(() => rebooted.startOpenAiTunnel(instance.id, startInput)).toThrow(/OpenAI tunnel/i);
+    alive = false;
+    expect(rebooted.stopOpenAiTunnel(instance.id).openAiTunnel?.state).toBe('stopped');
+  });
+
+  it('refuses a stale OpenAI tunnel stop before signaling a managed session', () => {
+    const { root, project } = fixture();
+    const stopped: string[] = [];
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner([]),
+      stopSession: (sessionId) => stopped.push(sessionId),
+      isAlive: () => true,
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    fleet.startOpenAiTunnel(instance.id, {
+      tunnelId: 'tunnel_' + '4'.repeat(32), apiKey: 'fixture-key',
+    });
+    const other = new FleetManager(root, { isAlive: () => true, cmdlineOf: () => undefined });
+    const newProject = join(root, 'project-b');
+    mkdirSync(newProject);
+    other.create({ projectPath: newProject });
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    const newerState = readFileSync(statePath, 'utf8');
+    expect(() => fleet.stopOpenAiTunnel(instance.id)).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(stopped).toEqual([]);
+    expect(readFileSync(statePath, 'utf8')).toBe(newerState);
+  });
+
+  it('refuses to overwrite a supervisor whose exit subscription failed after spawning', () => {
+    const { root, project } = fixture();
+    const startInput = { tunnelId: 'tunnel_' + '5'.repeat(32), apiKey: 'fixture-key' };
+    let launches = 0;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: () => ({ sessionId: 'session-' + (++launches), pid: undefined }),
+      onExit: () => { throw new Error('exit subscription failed'); },
+      stopSession: () => undefined,
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    expect(() => fleet.startOpenAiTunnel(instance.id, startInput)).toThrow('exit subscription failed');
+    const unverified = fleet.get(instance.id).openAiTunnel!;
+    expect(unverified.sessionId).toBe('session-1');
+    expect(() => fleet.setToolsPreset(instance.id, 'full')).toThrow('OPENAI_TUNNEL_STOP_UNVERIFIED');
+    expect(() => fleet.rotateCredential(instance.id)).toThrow('OPENAI_TUNNEL_STOP_UNVERIFIED');
+    expect(() => fleet.startOpenAiTunnel(instance.id, startInput)).toThrow(/termination is unverified/i);
+    expect(launches).toBe(1);
+    expect(fleet.get(instance.id).openAiTunnel?.leaseId).toBe(unverified.leaseId);
+  });
+
+  it('settles an asynchronous OpenAI stop only after the current lease exit and observed PID absence', () => {
+    const { root, project } = fixture();
+    let alive = true;
+    const exitListeners = new Map<string, () => void>();
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner([]),
+      isAlive: () => alive,
+      stopSession: () => undefined,
+      onExit: (sessionId, listener) => {
+        exitListeners.set(sessionId, listener);
+        return () => { exitListeners.delete(sessionId); };
+      },
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    const startInput = { tunnelId: 'tunnel_' + '6'.repeat(32), apiKey: 'fixture-key' };
+    fleet.startOpenAiTunnel(instance.id, startInput);
+    expect(fleet.stopOpenAiTunnel(instance.id).openAiTunnel?.state).toBe('stopping');
+    const oldExit = exitListeners.get('proc_stub_1')!;
+    oldExit();
+    expect(fleet.get(instance.id).openAiTunnel?.state).toBe('stopping');
+    alive = false;
+    oldExit();
+    expect(fleet.get(instance.id).openAiTunnel?.state).toBe('stopped');
+    expect(fleet.get(instance.id).openAiTunnel?.pid).toBeUndefined();
+
+    // A late callback cannot alter a new lease.
+    alive = true;
+    const next = fleet.startOpenAiTunnel(instance.id, startInput).openAiTunnel!;
+    oldExit();
+    expect(fleet.get(instance.id).openAiTunnel).toMatchObject({
+      state: 'running', leaseId: next.leaseId, sessionId: next.sessionId, pid: next.pid,
+    });
+  });
+
+  it('retains the exact in-memory OpenAI stop fence if asynchronous settlement persistence fails', () => {
+    const { root, project } = fixture();
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    let alive = true;
+    let notifyExit: (() => void) | undefined;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner([]),
+      isAlive: () => alive,
+      stopSession: () => undefined,
+      onExit: (_sessionId, listener) => {
+        notifyExit = listener;
+        return () => undefined;
+      },
+    });
+    const { instance } = fleet.create({ projectPath: project });
+    fleet.startOpenAiTunnel(instance.id, {
+      tunnelId: 'tunnel_' + '8'.repeat(32), apiKey: 'fixture-key',
+    });
+    fleet.stopOpenAiTunnel(instance.id);
+    const pending = fleet.get(instance.id);
+    const pendingDisk = readFileSync(statePath, 'utf8');
+    // Inject only the final state write failure; use actual persisted inventory,
+    // owner lock, stop fence and retry path for all other operations.
+    const fault = vi.spyOn(fleet as unknown as { persistLocked(): void }, 'persistLocked')
+      .mockImplementationOnce(() => { throw new Error('simulated disk write failure'); });
+    try {
+      alive = false;
+      notifyExit!();
+      expect(fleet.get(instance.id)).toEqual(pending);
+      expect(readFileSync(statePath, 'utf8')).toBe(pendingDisk);
+      // A different inventory write must not erase the retained stop fence.
+      fleet.setAutoRestart(instance.id, true);
+      expect(new FleetManager(root, { isAlive: () => true }).get(instance.id).openAiTunnel)
+        .toMatchObject({ state: 'stopping', pid: pending.openAiTunnel?.pid, leaseId: pending.openAiTunnel?.leaseId });
+      expect(fleet.stopOpenAiTunnel(instance.id).openAiTunnel?.state).toBe('stopped');
+    } finally {
+      fault.mockRestore();
+    }
+  });
+
+  it('shutdownAll persists the OpenAI STOPPING fence before reaping a verified orphan supervisor', () => {
+    const { root, project } = fixture();
+    const statePath = join(root, '.folderforge', 'fleet.json');
+    const startInput = { tunnelId: 'tunnel_' + '7'.repeat(32), apiKey: 'fixture-key' };
+    const boot = new FleetManager(root, { mainJs: HERE, spawn: stubSpawner([]) });
+    const { instance } = boot.create({ projectPath: project });
+    const active = boot.startOpenAiTunnel(instance.id, startInput).openAiTunnel!;
+    let alive = true;
+    const statesAtSignal: string[] = [];
+    const rebooted = new FleetManager(root, {
+      isAlive: () => alive,
+      cmdlineOf: () => `node --openai-tunnel --tunnel-id ${startInput.tunnelId} --project ${project}`,
+      killPidTree: (pid) => {
+        expect(pid).toBe(active.pid);
+        statesAtSignal.push(JSON.parse(readFileSync(statePath, 'utf8')).instances[0].openAiTunnel.state);
+        alive = false;
+      },
+      reapGraceMs: 5,
+    });
+    rebooted.shutdownAll();
+    expect(statesAtSignal).toEqual(['stopping']);
+    expect(rebooted.get(instance.id).openAiTunnel?.state).toBe('stopped');
   });
 
   it('fails closed when an OpenAI tunnel API-key environment reference is missing', () => {

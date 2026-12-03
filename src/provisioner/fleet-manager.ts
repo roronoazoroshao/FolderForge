@@ -45,6 +45,7 @@ import { processCommandLine, terminatePidTree } from '../core/process-tree.js';
 import { logger } from '../core/logger.js';
 
 const RESTART_STOP_UNVERIFIED = 'FLEET_PROFILE_STOP_UNVERIFIED_AFTER_RESTART';
+const TUNNEL_STOP_UNVERIFIED = 'OPENAI_TUNNEL_STOP_UNVERIFIED';
 
 export type FleetInstanceState = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed';
 export type FleetAuthMode = 'none' | 'token' | 'api-key' | 'oauth';
@@ -196,6 +197,18 @@ function normalizeRestartState(state: FleetInstanceState): FleetInstanceState {
   if (state === 'running' || state === 'starting') return 'failed';
   if (state === 'stopping') return 'stopped';
   return state;
+}
+
+/** A supervisor's recorded STOPPING state or refusal marker is not termination proof. */
+function tunnelStopUnverified(tunnel: FleetOpenAiTunnel | undefined): boolean {
+  return tunnel?.state === 'stopping' || tunnel?.lastError === TUNNEL_STOP_UNVERIFIED;
+}
+
+function tunnelMayBeExecuting(tunnel: FleetOpenAiTunnel | undefined): boolean {
+  return tunnel !== undefined && (
+    tunnel.state === 'running' || tunnel.state === 'starting' ||
+    tunnelStopUnverified(tunnel) || tunnel.pid !== undefined || tunnel.sessionId !== undefined
+  );
 }
 
 interface PersistedFleetState {
@@ -560,19 +573,19 @@ export class FleetManager {
           }
         }
         affected.push(record.id);
-        if ((tunnel.pid !== undefined && this.isAliveFn(tunnel.pid)) ||
-            (tunnel.pid === undefined && tunnel.sessionId !== undefined)) {
-          tunnel.lastError = 'REVOKED_EXECUTION_UNCERTAIN';
-          this.persist();
-          continue;
+        // A managed exit callback can have settled the current lease during
+        // stop, or restored its fence after a persistence failure.
+        const pending = record.openAiTunnel!;
+        if (tunnelMayBeExecuting(pending)) {
+          if (pending.pid === undefined || this.isAliveFn(pending.pid)) {
+            if (pending.lastError !== TUNNEL_STOP_UNVERIFIED) {
+              pending.lastError = 'REVOKED_EXECUTION_UNCERTAIN';
+            }
+            this.persist();
+            continue;
+          }
+          this.settleOpenAiTunnelStopped(record, pending);
         }
-        tunnel.state = 'stopped';
-        delete tunnel.pid;
-        delete tunnel.sessionId;
-        delete tunnel.leaseId;
-        tunnel.updatedAt = new Date(this.now()).toISOString();
-        this.touch(record);
-        this.persist();
         if (record.state !== 'running' && record.state !== 'starting' &&
             record.state !== 'stopping') continue;
       }
@@ -623,7 +636,7 @@ export class FleetManager {
       throw new Error('FLEET_CHILD_TERMINATION_UNVERIFIED');
     }
     if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping' ||
-        record.openAiTunnel?.state === 'running' || record.openAiTunnel?.state === 'starting') {
+        tunnelMayBeExecuting(record.openAiTunnel)) {
       throw new Error('FLEET_INSTANCE_ACTIVE');
     }
     const identity = consent.authorizationDigest(id, tuple);
@@ -657,7 +670,7 @@ export class FleetManager {
       throw new Error('FLEET_CHILD_TERMINATION_UNVERIFIED');
     }
     if (record.state === 'running' || record.state === 'starting' || record.state === 'stopping' ||
-        record.openAiTunnel?.state === 'running' || record.openAiTunnel?.state === 'starting') {
+        tunnelMayBeExecuting(record.openAiTunnel)) {
       throw new Error('FLEET_INSTANCE_ACTIVE');
     }
     const token = generateToken();
@@ -844,7 +857,7 @@ export class FleetManager {
 
   private startUnlocked(id: string): FleetInstance {
     const record = this.mutable(id);
-    if (record.openAiTunnel?.state === 'running' || record.openAiTunnel?.state === 'starting') {
+    if (tunnelMayBeExecuting(record.openAiTunnel)) {
       throw new Error(`Stop the OpenAI tunnel for ${id} before starting the normal Fleet instance.`);
     }
     if (record.state === 'running' || record.state === 'starting') {
@@ -912,7 +925,7 @@ export class FleetManager {
     // No live session but a recorded pid: an orphan from a previous plane
     // life — reap it (fingerprint-gated, best-effort) before converging.
     if (record.sessionId === undefined && record.state !== 'stopped') {
-      this.reapRecordedOrphans(record);
+      this.reapRecordedInstanceOrphan(record);
     }
     // A restart can lose the actionable session or ability to identify a
     // live PID. Ordinary Stop must not erase that evidence.
@@ -979,8 +992,7 @@ export class FleetManager {
       : write();
     const pending = mutate(() => {
       const record = this.mutable(id);
-      if (record.openAiTunnel?.state === 'running' ||
-          record.openAiTunnel?.state === 'starting') {
+      if (tunnelMayBeExecuting(record.openAiTunnel)) {
         throw new Error('OPENAI_TUNNEL_TRANSITION_UNSUPPORTED');
       }
       // A restart may have converted STOPPING to FAILED while retaining an
@@ -1082,6 +1094,7 @@ export class FleetManager {
     input: { mode: FleetAuthMode; apiKey?: string; oauth?: Partial<FleetOAuthConfig> },
   ): { instance: FleetInstance; token?: string; apiKey?: string; restartRequired: boolean } {
     const record = this.mutable(id);
+    if (tunnelStopUnverified(record.openAiTunnel)) throw new Error(TUNNEL_STOP_UNVERIFIED);
     if (!(FLEET_AUTH_MODES as readonly string[]).includes(input.mode)) {
       throw new Error(`Unknown auth mode: ${input.mode} (allowed: ${FLEET_AUTH_MODES.join(', ')})`);
     }
@@ -1166,6 +1179,9 @@ export class FleetManager {
     if (record.openAiTunnel?.state === 'running' || record.openAiTunnel?.state === 'starting') {
       throw new Error(`OpenAI tunnel for ${id} is already ${record.openAiTunnel.state}.`);
     }
+    if (tunnelStopUnverified(record.openAiTunnel) || record.openAiTunnel?.sessionId !== undefined) {
+      throw new Error(`OpenAI tunnel for ${id} cannot start while supervisor termination is unverified.`);
+    }
     // The tunnel supervisor spawns a second MCP server (not the local Fleet
     // process). Revalidate scoped host permission before inheriting its YAML.
     this.assertSavedProfile(record);
@@ -1243,8 +1259,13 @@ export class FleetManager {
         );
       }
     } catch (error) {
-      record.openAiTunnel.state = 'failed';
-      record.openAiTunnel.lastError = error instanceof Error ? error.message : String(error);
+      // An exit-subscription failure can occur AFTER spawn returned a
+      // supervisor session. Preserve that identity and deny reconfiguration
+      // until termination is verified, even when spawn supplied no PID.
+      const spawned = record.openAiTunnel.sessionId !== undefined;
+      record.openAiTunnel.state = spawned ? 'stopping' : 'failed';
+      record.openAiTunnel.lastError = spawned ? TUNNEL_STOP_UNVERIFIED :
+        (error instanceof Error ? error.message : String(error));
       record.openAiTunnel.updatedAt = new Date(this.now()).toISOString();
       this.persist();
       throw error;
@@ -1255,21 +1276,51 @@ export class FleetManager {
   }
 
   stopOpenAiTunnel(id: string): FleetInstance {
+    // Refuse stale writers before publishing STOPPING or signaling a child.
+    return this.withDeletionInventoryLock(() => this.stopOpenAiTunnelUnlocked(id));
+  }
+
+  private stopOpenAiTunnelUnlocked(id: string): FleetInstance {
     const record = this.mutable(id);
     const tunnel = record.openAiTunnel;
-    // Orphan supervisor (recorded pid, no live session): reap before converging.
-    if (tunnel && tunnel.sessionId === undefined && tunnel.state !== 'stopped') {
-      this.reapRecordedOrphans(record);
+    if (!tunnel || (tunnel.state === 'stopped' && !tunnelMayBeExecuting(tunnel))) {
+      return cloneInstance(record);
     }
-    if (!tunnel || tunnel.state === 'stopped') return cloneInstance(record);
-    if (tunnel.sessionId && this.stopFn) {
+    if (tunnelMayBeExecuting(tunnel)) {
+      // Persist the fence before the signal, so a crash cannot turn the old
+      // supervisor into a falsely stopped or reusable record.
       tunnel.state = 'stopping';
-      try {
-        this.stopFn(tunnel.sessionId);
-      } catch {
-        // Already gone; converge to stopped below.
+      tunnel.lastError = TUNNEL_STOP_UNVERIFIED;
+      tunnel.updatedAt = new Date(this.now()).toISOString();
+      this.touch(record);
+      this.persist();
+      if (tunnel.sessionId && this.stopFn) {
+        try {
+          this.stopFn(tunnel.sessionId);
+        } catch {
+          // Stop acknowledgement/failure alone proves nothing about PID exit.
+        }
+      } else if (tunnel.sessionId === undefined && tunnel.pid !== undefined &&
+          this.isAliveFn(tunnel.pid)) {
+        // Reap only THIS fingerprint-verified orphan, never a normal Fleet
+        // child or an unidentified/reused supervisor PID.
+        const cmdline = this.cmdlineFn(tunnel.pid);
+        if (cmdline !== undefined &&
+            ['--openai-tunnel', tunnel.tunnelId, record.projectPath].every(part => cmdline.includes(part))) {
+          this.reapVerifiedOrphan(tunnel.pid);
+        }
+      }
+      if (tunnel.pid === undefined || this.isAliveFn(tunnel.pid)) {
+        return cloneInstance(record);
       }
     }
+    this.settleOpenAiTunnelStopped(record, tunnel);
+    return cloneInstance(record);
+  }
+
+  private settleOpenAiTunnelStopped(record: FleetInstance, tunnel: FleetOpenAiTunnel): void {
+    const before = { ...tunnel };
+    const updatedAt = record.updatedAt;
     tunnel.state = 'stopped';
     delete tunnel.sessionId;
     delete tunnel.pid;
@@ -1277,8 +1328,15 @@ export class FleetManager {
     delete tunnel.lastError;
     tunnel.updatedAt = new Date(this.now()).toISOString();
     this.touch(record);
-    this.persist();
-    return cloneInstance(record);
+    try {
+      this.persist();
+    } catch (error) {
+      // A failed state commit cannot erase the in-memory fence or identity.
+      // Restore exactly the record this manager held; never adopt disk state.
+      record.openAiTunnel = before;
+      record.updatedAt = updatedAt;
+      throw error;
+    }
   }
 
   /**
@@ -1294,14 +1352,14 @@ export class FleetManager {
     try {
       this.withDeletionInventoryLock(() => {
         for (const record of this.instances) {
-          this.reapRecordedOrphans(record);
+          this.reapRecordedInstanceOrphan(record);
           try {
             this.stop(record.id);
           } catch {
             // Converge: remaining instances still get their stop.
           }
           try {
-            this.stopOpenAiTunnel(record.id);
+            this.stopOpenAiTunnelUnlocked(record.id);
           } catch {
             // Converge: remaining instances still get their stop.
           }
@@ -1342,7 +1400,7 @@ export class FleetManager {
     }
     if (record.sessionId !== undefined || (record.pid !== undefined && this.isAliveFn(record.pid)) ||
         record.lastError?.includes('STOP_UNVERIFIED') || record.lastError?.includes('STOP_UNCERTAIN') || record.lastError?.includes('EXECUTION_UNCERTAIN') ||
-        record.openAiTunnel?.sessionId !== undefined || record.openAiTunnel?.pid !== undefined) {
+        tunnelMayBeExecuting(record.openAiTunnel)) {
       throw new Error('Fleet termination has not been verified; Fleet retained.');
     }
   }
@@ -1470,6 +1528,7 @@ export class FleetManager {
         throw new Error(`Invalid tools preset: ${preset} (expected one of ${FLEET_TOOLS_PRESETS.join(', ')}).`);
       }
       const record = this.mutable(id);
+      if (tunnelStopUnverified(record.openAiTunnel)) throw new Error(TUNNEL_STOP_UNVERIFIED);
       if (record.terminalExecution === 'trusted-host' && record.toolsPreset !== preset &&
           (record.toolsPreset === 'vibe-lite' || preset === 'vibe-lite')) {
         throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
@@ -1487,6 +1546,7 @@ export class FleetManager {
         throw new Error(`Invalid policy mode: ${mode} (expected one of ${FLEET_POLICY_MODES.join(', ')}).`);
       }
       const record = this.mutable(id);
+      if (tunnelStopUnverified(record.openAiTunnel)) throw new Error(TUNNEL_STOP_UNVERIFIED);
       if (record.terminalExecution === 'trusted-host' && record.toolsPreset === 'vibe-lite' &&
           record.policyMode !== mode) {
         throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
@@ -1506,6 +1566,7 @@ export class FleetManager {
         throw new Error('Invalid Fleet terminal execution profile.');
       }
       const record = this.mutable(id);
+      if (tunnelStopUnverified(record.openAiTunnel)) throw new Error(TUNNEL_STOP_UNVERIFIED);
       if (profile === 'trusted-host' && record.toolsPreset === 'vibe-lite') {
         throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
       }
@@ -1608,6 +1669,21 @@ export class FleetManager {
     // Lease fencing: an exit callback from a previous start generation must
     // never touch the state of the current one.
     if (leaseId !== undefined && tunnel.leaseId !== leaseId) return;
+    if (tunnel.state === 'stopping') {
+      // ProcessManager.stop signals asynchronously. The matching exit event
+      // can settle only the recorded supervisor PID, not its descendants.
+      if (tunnel.pid === undefined || this.isAliveFn(tunnel.pid)) return;
+      try {
+        const settle = () => this.settleOpenAiTunnelStopped(record, tunnel);
+        if (this.profileTransaction.mutationLockHeld) settle();
+        else this.withDeletionInventoryLock(settle);
+      } catch {
+        // A concurrent owner/failed state write is not authority to overwrite
+        // the record. Leave recovery to the next guarded stop/reconciliation.
+        logger.warn({ id }, 'OpenAI tunnel stop settlement could not persist state');
+      }
+      return;
+    }
     if (tunnel.state !== 'running') return;
     tunnel.state = 'failed';
     const portBusy = this.exitLogMatches(sessionId, EADDRINUSE_RE);
@@ -1750,19 +1826,14 @@ export class FleetManager {
     delete tunnel.leaseId;
   }
 
-  /** Best-effort orphan reap for stop/shutdown paths; never kills foreign pids. */
-  private reapRecordedOrphans(record: FleetInstance): void {
-    const tryReap = (pid: number | undefined, parts: string[]): void => {
-      if (pid === undefined || !this.isAliveFn(pid)) return;
-      const cmdline = this.cmdlineFn(pid);
-      if (cmdline === undefined || !parts.every((part) => cmdline.includes(part))) return;
-      this.reapVerifiedOrphan(pid);
-    };
-    tryReap(record.pid, [this.configPathFor(record.id), record.projectPath]);
-    const tunnel = record.openAiTunnel;
-    if (tunnel) {
-      tryReap(tunnel.pid, ['--openai-tunnel', tunnel.tunnelId, record.projectPath]);
-    }
+  /** Best-effort normal-child orphan reap; tunnel stop owns its own fence. */
+  private reapRecordedInstanceOrphan(record: FleetInstance): void {
+    const pid = record.pid;
+    if (pid === undefined || !this.isAliveFn(pid)) return;
+    const cmdline = this.cmdlineFn(pid);
+    const parts = [this.configPathFor(record.id), record.projectPath];
+    if (cmdline === undefined || !parts.every((part) => cmdline.includes(part))) return;
+    this.reapVerifiedOrphan(pid);
   }
 
   /** Kill a fingerprint-verified orphan tree; true once the pid is gone. */
@@ -1987,7 +2058,22 @@ export class FleetManager {
           normalized.openAiTunnel.lastError =
             'Control plane restarted while OpenAI tunnel supervisor state was active.';
         }
-        this.reconcileTunnelPid(normalized, tunnelWasActive);
+        const tunnel = normalized.openAiTunnel;
+        if (tunnelStopUnverified(instance.openAiTunnel) ||
+            ((tunnelWasActive || instance.openAiTunnel.sessionId !== undefined) &&
+              tunnel.pid === undefined)) {
+          if (tunnel.pid !== undefined && !this.isAliveFn(tunnel.pid)) {
+            tunnel.state = 'stopped';
+            delete tunnel.pid;
+            delete tunnel.leaseId;
+            delete tunnel.lastError;
+          } else {
+            tunnel.state = 'stopping';
+            tunnel.lastError = TUNNEL_STOP_UNVERIFIED;
+          }
+        } else {
+          this.reconcileTunnelPid(normalized, tunnelWasActive);
+        }
       }
       return normalized;
     });
@@ -2063,12 +2149,17 @@ export class FleetManager {
         'starting the tunnel again will reap it automatically.';
       return;
     }
+    if (cmdline === undefined) {
+      // As for normal Fleet children, an unidentified live PID is not proof
+      // that the process exited. Keep it and deny reuse, without signaling it.
+      tunnel.state = 'stopping';
+      tunnel.lastError = TUNNEL_STOP_UNVERIFIED;
+      return;
+    }
     delete tunnel.pid;
     delete tunnel.leaseId;
     if (wasActive || tunnel.state === 'failed') {
-      const status =
-        cmdline === undefined ? 'unverifiable on this platform' : 'an unrelated process';
-      tunnel.lastError = `Recorded supervisor pid ${pid} is now ${status}; the previous tunnel run is gone.`;
+      tunnel.lastError = `Recorded supervisor pid ${pid} is now an unrelated process; the previous tunnel run is gone.`;
     }
   }
 

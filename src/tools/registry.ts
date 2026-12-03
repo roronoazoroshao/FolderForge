@@ -18,6 +18,8 @@ import {
   PolicyDeniedError,
 } from "../core/errors.js";
 import { logger } from "../core/logger.js";
+import { canonicalExistingPath } from "../core/path-identity.js";
+import { projectPrincipalId } from "../core/principal.js";
 import type { WorkspaceCapsuleManager } from "../capsule/workspace-capsule-manager.js";
 import { randomUUID } from "node:crypto";
 
@@ -476,10 +478,36 @@ export class ToolRegistry {
       );
     }
 
-    const capsuleDecision = this.container.capsules
+    // Authenticated MCP servers attach a project identity when they create a
+    // principal. A stateful server may outlive a workspace switch: never use
+    // the old identity to authorize actions in the newly selected workspace.
+    // Local/unscoped and admin calls retain their existing multi-project API.
+    const expectedProject =
+      principal.role === "agent" &&
+      (principal.authMode === "token" || principal.authMode === "oauth")
+        ? principal.projectId
+        : undefined;
+    const resolveBoundRoot = (root: string): string | undefined => {
+      if (expectedProject === undefined) return root;
+      try {
+        const canonical = canonicalExistingPath(root);
+        return projectPrincipalId(canonical) === expectedProject
+          ? canonical
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const activeRoot = this.container.projectRoot();
+    const boundRoot = resolveBoundRoot(activeRoot);
+    const projectRoot = boundRoot ?? activeRoot;
+    const scopeError =
+      "WORKSPACE_PRINCIPAL_SCOPE_MISMATCH: active workspace does not match authenticated project context. Reconnect to obtain a fresh context.";
+
+    const capsuleDecision = boundRoot !== undefined && this.container.capsules
       ? this.container.capsules.check(
           principal,
-          this.container.projectRoot(),
+          projectRoot,
           { name, group: descriptor.group ?? "dynamic", risk, mutates, args: governanceArgs },
         )
       : { kind: "allow" as const };
@@ -512,7 +540,7 @@ export class ToolRegistry {
       mutates,
       principalId: principal.id,
       role: principal.role,
-      projectRoot: this.container.projectRoot(),
+      projectRoot,
       startedAt: new Date(started).toISOString(),
       argKeys: Object.keys(governanceArgs).slice(0, 32).map(activeArgKey),
       ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
@@ -539,6 +567,17 @@ export class ToolRegistry {
         ),
         detail: identityDetail,
       });
+      const denyScopeMismatch = (): ToolResult => {
+        recordAudit({
+          type: "policy_deny",
+          tool: name,
+          risk,
+          summary: scopeError,
+          detail: identityDetail,
+        });
+        return finish({ ok: false, error: scopeError }, "not_started");
+      };
+      if (boundRoot === undefined) return denyScopeMismatch();
       if (capsuleDecision.kind === "deny") {
         const reason = `Workspace Capsule denied the call: ${capsuleDecision.reason ?? "not permitted"}`;
         recordAudit({
@@ -594,13 +633,21 @@ export class ToolRegistry {
       }
 
       try {
+        // Point-in-time revalidation immediately before dispatch. This is not
+        // an OS directory handle or a whole-request lifetime lease.
+        if (
+          expectedProject !== undefined &&
+          resolveBoundRoot(this.container.projectRoot()) !== projectRoot
+        ) {
+          return denyScopeMismatch();
+        }
         if (capsuleDecision.capsule && this.container.capsules) {
           this.container.capsules.reserve(capsuleDecision.capsule.id, mutates);
         }
         executionStarted = true;
         const result = await descriptor.handler(handlerArgs, {
           config: this.container.config,
-          projectRoot: this.container.projectRoot(),
+          projectRoot,
           ...(control !== undefined ? { control } : {}),
           container: this.container,
         });
