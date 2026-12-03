@@ -51,8 +51,9 @@ OAuth is ready. Return to ChatGPT and complete sign-in.
 
 5. Complete Auth0 login or consent in the browser.
 6. Call a FolderForge tool from ChatGPT. The lifecycle becomes `CONNECTED` only
-   after FolderForge observes an authenticated MCP tool call from the exact
-   verified OAuth client.
+   after FolderForge observes a matching OAuth-client tool-call attempt in
+   the project audit for the current recorded runtime. This is traffic
+   evidence, not proof of a completed handshake or successful tool result.
 
 ## What the command automates
 
@@ -123,8 +124,12 @@ Important interpretations:
   Connect while FolderForge is waiting.
 - `READY_TO_COMPLETE_LOGIN`: Auth0 accepts the client, callback, connection,
   grant, PKCE request, scopes, and resource. Complete login in ChatGPT.
-- `CONNECTED`: an authenticated MCP tool call from the exact verified OAuth
-  client was recorded after the connection session began.
+- `CONNECTED`: a matching authenticated OAuth-client MCP tool-call attempt
+  was observed in the project audit after the current recorded runtime began.
+  Token-validation and MCP-initialize receipt checks remain pending absent
+  separate evidence. This does not attest the exact executor, permission,
+  successful execution, or a client-visible result; stale cached receipts
+  cannot establish current traffic.
 - `NEEDS ATTENTION`: at least one diagnostic failed and includes a repair action.
 - `STOPPED`: the local server or required tunnel is not running.
 
@@ -457,5 +462,7 @@ enforcement, MCP initialize/list/call, dashboard rendering, and redaction.
 
 The final Auth0 browser login/consent belongs to the user and ChatGPT. FolderForge
 therefore reports `READY_TO_COMPLETE_LOGIN` before the browser step and only
-reports `CONNECTED` after the verified client performs an authenticated MCP tool
-call.
+reports `CONNECTED` as a current matching authenticated-traffic observation.
+A tool-call attempt, including a policy-denied attempt, is not proof of a
+successful action or verified MCP handshake. Real external client acceptance
+requires separate correlated successful result evidence.

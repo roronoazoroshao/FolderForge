@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { PNG } from 'pngjs';
 import { browserTools } from '../../src/tools/browser-tools.js';
+import { ArtifactStore } from '../../src/artifacts/artifact-store.js';
+import { toCallToolResult } from '../../src/server/mcp-server.js';
 import type { ToolContext } from '../../src/core/types.js';
 
 describe('browser composed flow', () => {
@@ -40,6 +47,95 @@ describe('browser composed flow', () => {
     expect(evidence.find((item) => item.action === 'browser_screenshot')).toMatchObject({
       result: { content: [{ kind: 'image', mimeType: 'image/png', bytes: 64 }] },
     });
+  });
+
+  it.each([[false, false], [true, false], [true, true]])('preserves verified large screenshot and comparison artifacts (oversized diagnostics=%s, mismatched dimensions=%s)', async (oversizedDiagnostics, mismatchedDimensions) => {
+    const root = mkdtempSync(join(tmpdir(), 'folderforge-browser-flow-artifact-'));
+    try {
+      const image = new PNG({ width: 256, height: 256 });
+      image.data.fill(255);
+      const bytes = PNG.sync.write(image, { deflateLevel: 0 });
+      expect(bytes.length).toBeGreaterThan(100_000);
+      const data = bytes.toString('base64');
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const artifactId = `art_${sha256}`;
+      const byName = new Map(browserTools().map((tool) => [tool.name, tool]));
+      const artifacts = new ArtifactStore(root);
+      const baseline = artifacts.put(mismatchedDimensions ? PNG.sync.write(new PNG({ width: 1, height: 1 })) : bytes, 'image/png');
+      const ctx = {
+        projectRoot: root,
+        config: {} as ToolContext['config'],
+        container: {
+          artifacts,
+          registry: {
+            callAgent: async (name: string, args: Record<string, unknown>) => byName.get(name)!.handler(args, ctx),
+          },
+          adapters: {
+            isEnabled: () => true,
+            ensure: async () => ({ callTool: async () => ({
+              content: [{ type: 'image', mimeType: 'image/png', data }],
+              // The child's reserved comparison field is not parent evidence.
+              comparison: { comparable: false, reason: 'Untrusted child claim' },
+              ...(oversizedDiagnostics ? { structuredContent: { diagnostic: 'x'.repeat(120_000) } } : {}),
+            }) }),
+          },
+          audit: { record: vi.fn() },
+        },
+      } as ToolContext;
+
+      const result = await flow.handler({ steps: [
+        { action: 'browser_screenshot' },
+        { action: 'browser_visual_compare', args: { baselineId: baseline.id, storeDiff: false } },
+      ] }, ctx);
+      expect(result.ok).toBe(!mismatchedDimensions);
+      const evidence = (result.data as { evidence: Array<{ result: { data: unknown; content: unknown } }> }).evidence;
+      const metadata = { id: artifactId, sha256, bytes: bytes.length, width: 256, height: 256 };
+      const imageEvidence = [{ kind: 'image', mimeType: 'image/png', bytes: bytes.length }];
+      expect(evidence[0]!.result).toMatchObject({
+        data: { artifact: metadata, ...(oversizedDiagnostics ? { truncated: true } : {}) }, content: imageEvidence,
+      });
+      expect(evidence[0]!.result.data).not.toHaveProperty('comparison');
+      expect(evidence[1]!.result).toMatchObject({
+        data: {
+          artifact: metadata,
+          comparison: mismatchedDimensions
+            ? { comparable: false, reason: expect.stringContaining('PNG dimensions differ') }
+            : { comparable: true, pixels: 65_536, differentPixels: 0, differencePercent: 0 },
+          ...(oversizedDiagnostics ? { truncated: true } : {}),
+        }, content: imageEvidence,
+      });
+      for (const step of evidence) expect(JSON.stringify(step.result.data).length).toBeLessThanOrEqual(100_000);
+      const wire = JSON.stringify(toCallToolResult(result));
+      expect(wire.includes(data.slice(0, 128))).toBe(false);
+      expect(artifacts.read(artifactId).data.equals(bytes)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not retain child-supplied artifact and comparison claims from an unrelated truncated action', async () => {
+    const ctx = {
+      projectRoot: '/tmp/project',
+      config: {} as ToolContext['config'],
+      container: {
+        registry: { callAgent: async () => ({
+          ok: true,
+          data: {
+            artifact: { id: 'art_' + 'a'.repeat(64), sha256: 'a'.repeat(64) },
+            comparison: { comparable: true },
+            diagnostic: 'x'.repeat(120_000),
+          },
+          content: [{ kind: 'image' as const, mimeType: 'image/png', data: 'abc=' }],
+        }) },
+        audit: { record: vi.fn() },
+      },
+    } as ToolContext;
+    const result = await flow.handler({ steps: [{ action: 'browser_console' }] }, ctx);
+    expect(result.ok).toBe(true);
+    const evidence = (result.data as { evidence: Array<{ result: { data: unknown } }> }).evidence;
+    expect(evidence[0]!.result.data).toMatchObject({ truncated: true });
+    expect(evidence[0]!.result.data).not.toHaveProperty('artifact');
+    expect(evidence[0]!.result.data).not.toHaveProperty('comparison');
   });
 
   it('continues collecting diagnostics without reporting a failed step as flow success', async () => {

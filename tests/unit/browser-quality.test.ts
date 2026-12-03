@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { PNG } from 'pngjs';
 import {
   A11Y_AUDIT_FUNCTION,
@@ -9,6 +10,8 @@ import {
   extractJsonReport,
 } from '../../src/tools/browser-tools.js';
 import { ArtifactStore } from '../../src/artifacts/artifact-store.js';
+import { artifactTools } from '../../src/tools/artifact-tools.js';
+import { toCallToolResult } from '../../src/server/mcp-server.js';
 import type { ToolContext } from '../../src/core/types.js';
 
 function png(red: number): Buffer {
@@ -179,6 +182,62 @@ describe('browser artifact, visual, and accessibility quality tools', () => {
     // The generated red diff is byte-identical to this 1px red screenshot, so
     // content addressing deduplicates it instead of storing a third object.
     expect(ctx.container.artifacts.stats().count).toBe(2);
+  });
+
+  it('returns one rich comparison image and retrieves its exact bytes without duplicating base64 in text', async () => {
+    // A valid, deterministic PNG fixture representative of a larger screenshot.
+    const image = new PNG({ width: 256, height: 256 });
+    image.data.fill(255);
+    const bytes = PNG.sync.write(image, { deflateLevel: 0 });
+    expect(bytes.length).toBeGreaterThan(100_000);
+    const data = bytes.toString('base64');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const artifactId = `art_${sha256}`;
+    const ctx = context(root, async () => ({
+      content: [
+        { type: 'text', text: 'Screenshot captured' },
+        { type: 'image', mimeType: 'image/png', data },
+      ],
+    }));
+    const baseline = ctx.container.artifacts.put(bytes, 'image/png');
+    const result = await tools.get('browser_visual_compare')!.handler({ baselineId: baseline.id, storeDiff: false }, ctx);
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({
+      artifact: { id: artifactId, sha256, bytes: bytes.length, width: 256, height: 256 },
+      comparison: { comparable: true, pixels: 65_536, differentPixels: 0 },
+    });
+    const wire = toCallToolResult(result);
+    expect(wire.content.filter((block) => block.type === 'image')).toEqual([{ type: 'image', mimeType: 'image/png', data }]);
+    const text = wire.content.flatMap((block) => block.type === 'text' ? [block.text] : []).join('\n');
+    expect(text.includes(data.slice(0, 128))).toBe(false);
+    expect(text).toContain(artifactId);
+    expect(text).toContain('Screenshot captured');
+    expect(text.length).toBeLessThan(100_000);
+
+    const retrieved = await artifactTools().find((tool) => tool.name === 'artifact_get')!.handler({
+      id: artifactId, includeContent: true,
+    }, ctx);
+    expect(retrieved).toMatchObject({
+      ok: true, data: { artifact: { id: artifactId, sha256 } },
+      content: [{ kind: 'image', mimeType: 'image/png', data }],
+    });
+  });
+
+  it.each(['browser_screenshot', 'browser_visual_compare'])('does not return unverified image evidence or spoofed artifact metadata when %s capture fails', async (name) => {
+    const data = png(10).toString('base64');
+    const ctx = context(root, async () => ({
+      isError: true,
+      content: [{ type: 'text', text: 'Capture failed' }, { type: 'image', mimeType: 'image/png', data }],
+      artifact: { id: 'art_' + 'a'.repeat(64), sha256: 'a'.repeat(64) },
+      comparison: { comparable: true },
+    }));
+    const result = await tools.get(name)!.handler({ baselineId: 'art_' + 'a'.repeat(64) }, ctx);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Capture failed') });
+    expect(result.content?.filter((block) => block.kind === 'image')).toEqual([]);
+    expect(result.data).not.toHaveProperty('artifact');
+    expect(result.data).not.toHaveProperty('comparison');
+    expect(JSON.stringify(toCallToolResult(result)).includes(data)).toBe(false);
+    expect(ctx.container.artifacts.stats().count).toBe(0);
   });
 
   it('runs only the fixed accessibility audit and returns parsed structured evidence', async () => {

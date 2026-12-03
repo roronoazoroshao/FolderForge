@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +25,9 @@ function fixture() {
   writeFileSync(join(root, 'safe.txt'), 'authoritative sentinel\nsecond line');
   writeFileSync(join(root, 'secret.txt'), 'password=fixture-secret-value');
   writeFileSync(join(root, 'nested', 'safe.txt'), 'nested content');
+  mkdirSync(join(root, 'nested', 'deep'));
+  writeFileSync(join(root, 'nested', 'deep', 'safe.txt'), 'deep content');
+  writeFileSync(join(root, 'nested', '.env'), 'nested denied sentinel');
   writeFileSync(join(root, '.env'), 'denied sentinel');
   writeFileSync(join(root, 'binary'), Buffer.from([0, 255]));
   const stat = lstatSync(root, { bigint: true });
@@ -137,7 +142,108 @@ describe.skipIf(!supportsBackend)('managed direct-leaf file_read via held root d
   });
 });
 
-it('keeps nested managed reads on the existing logical path policy; no nested fd-backend claim', async () => {
+describe.skipIf(!supportsBackend)('managed nested file_read via held directory descriptors', () => {
+  it('revalidates the attachment before and after a nested absolute or relative read', async () => {
+    const h = fixture();
+    let checks = 0;
+    const guard = async () => { checks++; return h.grant; };
+    expect(await h.read('nested/deep/safe.txt', guard))
+      .toMatchObject({ ok: true, data: { content: 'deep content' } });
+    expect(checks).toBe(2);
+    expect(await h.read(join(h.root, 'nested', 'safe.txt'), guard))
+      .toMatchObject({ ok: true, data: { content: 'nested content' } });
+    expect(checks).toBe(4);
+  });
+
+  it('rejects in-root symlinks at intermediate and leaf positions without pathname fallback', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, 'nested'), join(h.root, 'nested-alias'), 'dir');
+    symlinkSync(join(h.root, 'safe.txt'), join(h.root, 'nested', 'leaf-alias'));
+    for (const path of ['nested-alias/safe.txt', 'nested/leaf-alias']) {
+      const result = await h.read(path);
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_') });
+      expect(JSON.stringify(result)).not.toContain('content');
+      expect(await h.registry.call('file_read', { path })).toMatchObject({ ok: true });
+    }
+  });
+
+  it('retains lexical and canonical denied glob checks for nested paths', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, 'nested', '.env'), join(h.root, 'nested', 'not-env'));
+    for (const path of ['nested/.env', 'nested/not-env']) {
+      const result = await h.read(path);
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('denied by policy') });
+      expect(JSON.stringify(result)).not.toContain('nested denied sentinel');
+    }
+  });
+
+  it('fails closed when the intermediate directory is swapped at identity-open', async () => {
+    const h = fixture();
+    const original = join(h.root, 'nested');
+    const outside = join(h.parent, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'safe.txt'), 'outside sentinel');
+    const originalOpen = fs.openSync;
+    let swapped = false;
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+      const fd = originalOpen(path, flags, mode);
+      if (!swapped && typeof path === 'string' && path.startsWith('/proc/self/fd/') && path.endsWith('/nested')) {
+        swapped = true;
+        renameSync(original, join(h.root, 'moved'));
+        symlinkSync(outside, original, 'dir');
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await h.read('nested/safe.txt');
+      expect(swapped).toBe(true);
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+      expect(JSON.stringify(result)).not.toContain('outside sentinel');
+      expect(JSON.stringify(result)).not.toContain('nested content');
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('suppresses nested bytes after the post-read authority guard revokes the grant', async () => {
+    const h = fixture();
+    let checks = 0;
+    const result = await h.read('nested/safe.txt', async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(JSON.stringify(result)).not.toContain('nested content');
+  });
+
+  it('rechecks the held intermediate identity after the post-read broker await', async () => {
+    const h = fixture();
+    let checks = 0;
+    const result = await h.read('nested/deep/safe.txt', async () => {
+      if (++checks === 2) {
+        renameSync(join(h.root, 'nested', 'deep'), join(h.root, 'moved'));
+        mkdirSync(join(h.root, 'nested', 'deep'));
+        writeFileSync(join(h.root, 'nested', 'deep', 'safe.txt'), 'replacement sentinel');
+      }
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+    expect(JSON.stringify(result)).not.toContain('deep content');
+    expect(JSON.stringify(result)).not.toContain('replacement sentinel');
+  });
+
+  it('denies oversized nested leaves without falling back to pathname reads', async () => {
+    const h = fixture();
+    writeFileSync(join(h.root, 'nested', 'large'), Buffer.alloc(2_000_001));
+    expect(await h.read('nested/large')).toMatchObject({
+      ok: false, error: expect.stringContaining('WORKSPACE_ROOT_FILE_TOO_LARGE'),
+    });
+  });
+});
+
+it.skipIf(supportsBackend)('keeps nested managed reads on the existing logical policy on other platforms', async () => {
   const h = fixture();
   expect(await h.read('nested/safe.txt')).toMatchObject({ ok: true, data: { content: 'nested content' } });
 });

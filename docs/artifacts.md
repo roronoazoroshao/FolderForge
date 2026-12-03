@@ -34,6 +34,16 @@ Visual comparison reports dimensions, total pixels, changed pixels, percentage,
 mean channel delta, and threshold. Different image dimensions are reported as
 not comparable instead of resizing silently.
 
+Screenshot and visual comparison responses retain one validated rich MCP image
+and parent-generated artifact metadata, without duplicating raw child image
+base64 in structured text. A failed capture does not promote a child image or
+child-supplied artifact/comparison claim. `browser_flow_run` keeps validated
+artifact references and comparison summaries with image byte metadata even
+when accompanying diagnostics require truncation under the existing response
+bound. Retrieve stored bytes using `artifact_get` within its existing content
+safety bound. This evidence projection is not proof that a live external
+client rendered the image.
+
 ## Accessibility scope
 
 The built-in audit checks document language/title, image alternatives, form and

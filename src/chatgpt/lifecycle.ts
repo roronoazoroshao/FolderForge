@@ -112,6 +112,8 @@ export interface ChatGptLifecycleInput {
   serverAlive: boolean;
   tunnelRequired: boolean;
   tunnelAlive: boolean;
+  /** Fresh matching OAuth traffic observation, not a handshake or successful tool result. */
+  authenticatedActivity?: boolean;
   checks: Partial<
     Record<
       | "dependencies"
@@ -280,7 +282,10 @@ function statusFor(
   return "not_run";
 }
 
-function timeline(input: ChatGptLifecycleInput): ChatGptTimelineItem[] {
+function timeline(
+  input: ChatGptLifecycleInput,
+  currentActivity: boolean,
+): ChatGptTimelineItem[] {
   const configured: ChatGptDiagnosticStatus = input.receiptExists
     ? "pass"
     : "not_run";
@@ -313,15 +318,20 @@ function timeline(input: ChatGptLifecycleInput): ChatGptTimelineItem[] {
     ["USER_GRANT_READY", statusFor(input.checks, "userGrant")],
     ["AUTHORIZE_READY", statusFor(input.checks, "authorize")],
     ["READY_TO_COMPLETE_LOGIN", statusFor(input.checks, "authorize")],
-    ["CONNECTED", statusFor(input.checks, "tokenValidation", "mcpInitialize")],
+    [
+      "CONNECTED",
+      currentActivity ? "pass" : input.receiptExists ? "pending" : "not_run",
+    ],
   ]);
   return CHATGPT_LIFECYCLE_STAGES.map((stage) => ({
     stage,
     label: LABELS[stage],
     status: map.get(stage) ?? "not_run",
     evidence:
-      input.diagnostics?.find((diagnostic) => diagnostic.stage === stage)
-        ?.evidence ?? "",
+      stage === "CONNECTED" && !currentActivity
+        ? ""
+        : (input.diagnostics?.find((diagnostic) => diagnostic.stage === stage)
+            ?.evidence ?? ""),
   }));
 }
 
@@ -374,11 +384,17 @@ export function classifyChatGptError(message: string): ChatGptErrorState {
 export function deriveChatGptLifecycle(
   input: ChatGptLifecycleInput,
 ): ChatGptLifecycleSnapshot {
-  const items = timeline(input);
   const diagnostics = input.diagnostics ?? [];
   const failure = diagnostics.find(
     (diagnostic) => diagnostic.status === "fail" && diagnostic.errorState,
   );
+  const currentActivity =
+    input.authenticatedActivity === true &&
+    input.receiptExists &&
+    input.serverAlive &&
+    (!input.tunnelRequired || input.tunnelAlive) &&
+    !failure;
+  const items = timeline(input, currentActivity);
   let state: ChatGptLifecycleState;
   let overall: ChatGptOverallStatus;
 
@@ -398,10 +414,7 @@ export function deriveChatGptLifecycle(
   } else if (input.tunnelRequired && !input.tunnelAlive) {
     state = "TUNNEL_STOPPED";
     overall = "stopped";
-  } else if (
-    input.checks.tokenValidation === "pass" &&
-    input.checks.mcpInitialize === "pass"
-  ) {
+  } else if (currentActivity) {
     state = "CONNECTED";
     overall = "connected";
   } else if (input.checks.authorize === "pass") {

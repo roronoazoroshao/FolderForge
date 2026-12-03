@@ -65,7 +65,7 @@ describe("ChatGPT lifecycle domain model", () => {
     );
   });
 
-  it("derives waiting, repair, and connected states from the same checks", () => {
+  it("derives waiting and repair from checks, but requires current traffic for connected", () => {
     const base = {
       receiptExists: true,
       serverAlive: true,
@@ -116,20 +116,66 @@ describe("ChatGPT lifecycle domain model", () => {
       overall: "needs_attention",
     });
 
+    const ready = {
+      ...base,
+      checks: {
+        ...base.checks,
+        chatgptClient: "pass" as const,
+        loginConnections: "pass" as const,
+        userGrant: "pass" as const,
+        authorize: "pass" as const,
+        tokenValidation: "pass" as const,
+        mcpInitialize: "pass" as const,
+      },
+    };
+    const cached = deriveChatGptLifecycle(ready);
+    expect(cached).toMatchObject({
+      state: "READY_TO_COMPLETE_LOGIN",
+      overall: "waiting_for_chatgpt",
+    });
     expect(
-      deriveChatGptLifecycle({
-        ...base,
-        checks: {
-          ...base.checks,
-          chatgptClient: "pass",
-          loginConnections: "pass",
-          userGrant: "pass",
-          authorize: "pass",
-          tokenValidation: "pass",
-          mcpInitialize: "pass",
-        },
-      }),
-    ).toMatchObject({ state: "CONNECTED", overall: "connected" });
+      cached.timeline.find((item) => item.stage === "CONNECTED")?.status,
+    ).not.toBe("pass");
+
+    const traffic = {
+      ...ready,
+      authenticatedActivity: true,
+      checks: {
+        ...ready.checks,
+        tokenValidation: "pending" as const,
+        mcpInitialize: "pending" as const,
+      },
+    };
+    const connected = deriveChatGptLifecycle(traffic);
+    expect(connected).toMatchObject({
+      state: "CONNECTED",
+      overall: "connected",
+    });
+    expect(
+      connected.timeline.find((item) => item.stage === "CONNECTED")?.status,
+    ).toBe("pass");
+
+    for (const stopped of [
+      { ...traffic, serverAlive: false, expected: "LOCAL_SERVER_STOPPED" },
+      { ...traffic, tunnelRequired: true, tunnelAlive: false, expected: "TUNNEL_STOPPED" },
+    ]) {
+      const snapshot = deriveChatGptLifecycle(stopped);
+      expect(snapshot).toMatchObject({
+        state: stopped.expected,
+        overall: "stopped",
+      });
+      expect(
+        snapshot.timeline.find((item) => item.stage === "CONNECTED")?.status,
+      ).not.toBe("pass");
+    }
+    const failed = deriveChatGptLifecycle({ ...traffic, diagnostics });
+    expect(failed).toMatchObject({
+      state: "NO_CONNECTIONS_ENABLED",
+      overall: "needs_attention",
+    });
+    expect(
+      failed.timeline.find((item) => item.stage === "CONNECTED")?.status,
+    ).not.toBe("pass");
   });
 
   it("redacts token-like values recursively", () => {

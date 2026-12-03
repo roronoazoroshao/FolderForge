@@ -11,7 +11,9 @@ export interface WorkspaceRootGrant {
 
 export interface WorkspaceRootHandle {
   readDirectLeaf(name: string): Buffer;
-  /** Recheck the held identity without rereading after an async broker check. */
+  /** Read a lexical relative path through held directory identities. */
+  readRelativeLeaf(path: string): Buffer;
+  /** Recheck the held root and last nested directory chain after an async broker check. */
   assertCurrent(): void;
   close(): void;
 }
@@ -71,9 +73,9 @@ function verifyAttachment(root: string, expected: string): void {
 }
 
 /**
- * Bounded Linux direct-leaf read primitive for a server-private persisted grant.
+ * Bounded Linux descriptor-backed read primitive for a server-private persisted grant.
  *
- * This is not a nested path resolver, OS sandbox, mount/hardlink policy, or
+ * This is not an OS sandbox, mount/hardlink policy, or
  * authorization issuer. Callers must obtain the fingerprint from a persisted
  * owner grant, revalidate live authority on each callback, and enforce existing
  * path/secret policy around returned content. Never fall back to a pathname
@@ -93,6 +95,42 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
   }
 
   let activeFd: number | undefined = rootFd;
+  // Keep the last successful nested chain attached to this handle until
+  // caller revalidation after its async broker await, a new read, or close.
+  const directories: { fd: number; name: string; stat: BigIntStats }[] = [];
+
+  function clearDirectories(): void {
+    let firstError: unknown;
+    let failed = false;
+    while (directories.length) {
+      const directory = directories.pop()!;
+      try { closeSync(directory.fd); } catch (error) {
+        if (!failed) firstError = error;
+        failed = true;
+      }
+    }
+    if (failed) throw firstError;
+  }
+
+  function verifyDirectories(rootProcPath: string): string {
+    let parent = rootProcPath;
+    for (const directory of directories) {
+      try {
+        const held = fstatSync(directory.fd, { bigint: true });
+        const attached = lstatSync(`${parent}/${directory.name}`, { bigint: true });
+        if (!held.isDirectory() || !attached.isDirectory() ||
+            fingerprint(held) !== fingerprint(directory.stat) ||
+            fingerprint(attached) !== fingerprint(directory.stat)) {
+          throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+        }
+      } catch {
+        throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+      }
+      parent = verifiedProcFd(directory.fd, directory.stat);
+    }
+    return parent;
+  }
+
   function verifyCurrent(): { fd: number; stat: BigIntStats; procPath: string } {
     if (activeFd === undefined) throw new Error('WORKSPACE_ROOT_HANDLE_CLOSED');
     assertCurrent();
@@ -102,14 +140,16 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     if (!stat.isDirectory() || fingerprint(stat) !== workspaceFingerprint) {
       throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
     }
-    return { fd: activeFd, stat, procPath: verifiedProcFd(activeFd, stat) };
+    const procPath = verifiedProcFd(activeFd, stat);
+    verifyDirectories(procPath);
+    return { fd: activeFd, stat, procPath };
   }
 
   function close(): void {
     if (activeFd === undefined) return;
     const fd = activeFd;
     activeFd = undefined;
-    closeSync(fd);
+    try { clearDirectories(); } finally { closeSync(fd); }
   }
 
   try {
@@ -119,49 +159,98 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     throw error;
   }
 
+  function safeSegment(name: string): boolean {
+    return typeof name === 'string' && !!name && name !== '.' && name !== '..' &&
+      !name.includes('/') && !name.includes('\\') && !name.includes('\0');
+  }
+
+  function readLeaf(procPath: string, rootStat: BigIntStats, name: string): Buffer {
+    const leafFd = openSync(`${procPath}/${name}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+    let bytes: Buffer;
+    try {
+      const leafStat = fstatSync(leafFd, { bigint: true });
+      // O_PATH never opens a nonregular entry for I/O; reject *before* reopening.
+      if (!leafStat.isFile() || leafStat.dev !== rootStat.dev) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+      if (leafStat.size > BigInt(TEXT_LIMIT)) throw new Error('WORKSPACE_ROOT_FILE_TOO_LARGE');
+      // The only followed link is an identity-verified procfs descriptor link,
+      // never an untrusted workspace path. A later leaf rename cannot retarget it.
+      const dataFd = openSync(verifiedProcFd(leafFd, leafStat), constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const dataStat = fstatSync(dataFd, { bigint: true });
+        if (!dataStat.isFile() || fingerprint(dataStat) !== fingerprint(leafStat)) {
+          throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        while (total <= TEXT_LIMIT) {
+          // Bound the actual read even if an authorized file grows after fstat.
+          const chunk = Buffer.allocUnsafe(Math.min(65_536, TEXT_LIMIT + 1 - total));
+          const count = readSync(dataFd, chunk, 0, chunk.length, null);
+          if (count === 0) break;
+          total += count;
+          if (total > TEXT_LIMIT) throw new Error('WORKSPACE_ROOT_FILE_TOO_LARGE');
+          chunks.push(chunk.subarray(0, count));
+        }
+        bytes = Buffer.concat(chunks, total);
+      } finally {
+        closeSync(dataFd);
+      }
+    } finally {
+      closeSync(leafFd);
+    }
+    return bytes;
+  }
+
+  function readDirectLeaf(name: string): Buffer {
+    if (!safeSegment(name)) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+    clearDirectories();
+    const { stat: rootStat, procPath } = verifyCurrent();
+    const bytes = readLeaf(procPath, rootStat, name);
+    // An authority change or root replacement while reading suppresses delivery.
+    verifyCurrent();
+    return bytes;
+  }
+
   return Object.freeze({
-    readDirectLeaf(name: string): Buffer {
-      if (typeof name !== 'string' || !name || name === '.' || name === '..' ||
-          name.includes('/') || name.includes('\\') || name.includes('\0')) {
+    readDirectLeaf,
+    readRelativeLeaf(path: string): Buffer {
+      if (typeof path !== 'string') throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+      const segments = path.split('/');
+      const name = segments.pop();
+      if (name === undefined || !safeSegment(name) || !segments.every(safeSegment)) {
         throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
       }
-      const { stat: rootStat, procPath } = verifyCurrent();
-      const leafFd = openSync(`${procPath}/${name}`, LINUX_O_PATH | constants.O_NOFOLLOW);
-      let bytes: Buffer;
+      if (segments.length === 0) return readDirectLeaf(name);
+      clearDirectories();
+      const { stat: rootStat, procPath: rootProcPath } = verifyCurrent();
       try {
-        const leafStat = fstatSync(leafFd, { bigint: true });
-        // O_PATH never opens a nonregular entry for I/O; reject *before* reopening.
-        if (!leafStat.isFile() || leafStat.dev !== rootStat.dev) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
-        if (leafStat.size > BigInt(TEXT_LIMIT)) throw new Error('WORKSPACE_ROOT_FILE_TOO_LARGE');
-        // The only followed link is an identity-verified procfs descriptor link,
-        // never an untrusted workspace path. A later leaf rename cannot retarget it.
-        const dataFd = openSync(verifiedProcFd(leafFd, leafStat), constants.O_RDONLY | constants.O_NONBLOCK);
-        try {
-          const dataStat = fstatSync(dataFd, { bigint: true });
-          if (!dataStat.isFile() || fingerprint(dataStat) !== fingerprint(leafStat)) {
-            throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+        let parent = rootProcPath;
+        for (const directoryName of segments) {
+          // Open each lexical component from its already-verified parent.
+          // O_PATH never performs data I/O; O_NOFOLLOW rejects symlink identity.
+          const fd = openSync(`${parent}/${directoryName}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+          let stat: BigIntStats;
+          try {
+            stat = fstatSync(fd, { bigint: true });
+            if (!stat.isDirectory() || stat.dev !== rootStat.dev) {
+              throw new Error('WORKSPACE_ROOT_UNSAFE_DIRECTORY');
+            }
+            parent = verifiedProcFd(fd, stat);
+          } catch (error) {
+            closeSync(fd);
+            throw error;
           }
-          const chunks: Buffer[] = [];
-          let total = 0;
-          while (total <= TEXT_LIMIT) {
-            // Bound the actual read even if an authorized file grows after fstat.
-            const chunk = Buffer.allocUnsafe(Math.min(65_536, TEXT_LIMIT + 1 - total));
-            const count = readSync(dataFd, chunk, 0, chunk.length, null);
-            if (count === 0) break;
-            total += count;
-            if (total > TEXT_LIMIT) throw new Error('WORKSPACE_ROOT_FILE_TOO_LARGE');
-            chunks.push(chunk.subarray(0, count));
-          }
-          bytes = Buffer.concat(chunks, total);
-        } finally {
-          closeSync(dataFd);
+          directories.push({ fd, name: directoryName, stat });
         }
-      } finally {
-        closeSync(leafFd);
+        // Refuse a detached/replaced intermediate before reading any leaf data.
+        const procPath = verifyDirectories(rootProcPath);
+        const bytes = readLeaf(procPath, rootStat, name);
+        verifyCurrent();
+        return bytes;
+      } catch (error) {
+        clearDirectories();
+        throw error;
       }
-      // An authority change or root replacement while reading suppresses delivery.
-      verifyCurrent();
-      return bytes;
     },
     assertCurrent: () => { verifyCurrent(); },
     close,

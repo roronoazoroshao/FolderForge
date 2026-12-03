@@ -1430,6 +1430,20 @@ export function readConnectionReceipt(path: string): ChatGptConnectionReceipt {
     updatedAt: now,
   };
   secretSafeReceipt(value);
+  // Both supported receipt versions could persist handshake PASS from a shared
+  // audit tool-call attempt. Never adopt it (or a cached traffic snapshot) as
+  // live evidence on read; status refresh must re-observe the current runtime.
+  clearRuntimeActivity(value);
+  if (value.status === "connected") value.status = "configured";
+  if (value.lifecycle?.stage === "CONNECTED") {
+    value.lifecycle.stage =
+      value.checks.chatgptClient === "pass"
+        ? "CHATGPT_CLIENT_DETECTED"
+        : "WAITING_FOR_CHATGPT_CLIENT";
+  }
+  // The snapshot is derived presentation. Discard it rather than interpreting
+  // ambiguous historical timeline fields; retain canonical diagnostics/errors.
+  delete value.lifecycleSnapshot;
   return value;
 }
 
@@ -2100,12 +2114,16 @@ export function refreshChatGptLifecycle(
   tunnelAlive = receipt.connectivity.kind !== "cloudflared-quick" ||
     isPidAlive(receipt.processes.tunnelPid),
 ): ChatGptLifecycleSnapshot {
+  // A matching audit attempt can establish only a current traffic observation.
+  // It cannot establish an independently verified token check or initialize.
+  clearRuntimeActivity(receipt);
   const evidence = receipt.runtimeEvidence;
   const clientId =
     receipt.lifecycle?.detectedClient?.clientId ?? receipt.clientId;
   let observedAt: string | undefined;
   if (
     serverAlive &&
+    (receipt.connectivity.kind !== "cloudflared-quick" || tunnelAlive) &&
     evidence &&
     clientId &&
     hasCurrentRuntimeEvidence(receipt)
@@ -2118,20 +2136,17 @@ export function refreshChatGptLifecycle(
     observedAt = authenticatedChatGptActivity(receipt, clientId, since);
   }
   if (evidence && clientId && observedAt) {
-    receipt.checks.tokenValidation = "pass";
-    receipt.checks.mcpInitialize = "pass";
     setLifecycleDiagnostic(
       receipt,
       diagnostic(
         "mcp.authenticated_activity",
         "CONNECTED",
         "pass",
-        "A matching OAuth-client MCP tool-call attempt was recorded in the project audit after the current recorded runtime began. This does not prove executor identity, policy permission, successful execution, or a client-visible result.",
+        "A matching OAuth-client MCP tool-call attempt was recorded in the project audit after the current recorded runtime began. This is not a verified token-validation or MCP initialize receipt, and does not prove executor identity, policy permission, successful execution, or a client-visible result.",
         false,
       ),
     );
   } else {
-    clearRuntimeActivity(receipt);
     if (!serverAlive || !hasCurrentRuntimeEvidence(receipt)) {
       delete receipt.runtimeEvidence;
     }
@@ -2141,6 +2156,7 @@ export function refreshChatGptLifecycle(
     serverAlive,
     tunnelRequired: receipt.connectivity.kind === "cloudflared-quick",
     tunnelAlive,
+    authenticatedActivity: Boolean(observedAt),
     checks: {
       dependencies: lifecycleCheckState(receipt.checks.dependencies),
       tenant: lifecycleCheckState(receipt.checks.tenant),

@@ -150,15 +150,17 @@ export function fileTools(): ToolDefinition[] {
       handler: async (args, ctx) => {
         const rawPath = String(args.path);
         const abs = ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
-        // Derive the requested lexical leaf, never the basename of a
-        // canonicalized symlink target. Nested/non-Linux paths retain the
-        // existing logical policy, not a claim of descriptor confinement.
+        // Derive the requested lexical path, never a canonicalized symlink
+        // target. Managed Linux reads require the held-root backend for every
+        // relative component; other platforms keep the existing logical policy.
         const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, rawPath));
         const attachment = ctx.control?.workspaceAttachment;
         let buf: Buffer;
         let size: number;
-        if (attachment && supportsWorkspaceRootHandlePlatform() && leaf && leaf !== '..' &&
-            !isAbsolute(leaf) && !leaf.includes(sep)) {
+        if (attachment && supportsWorkspaceRootHandlePlatform()) {
+          if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
+            throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+          }
           const before = await attachment();
           const grant = { canonicalRoot: before.canonicalRoot, workspaceFingerprint: before.workspaceFingerprint };
           if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
@@ -172,7 +174,7 @@ export function fileTools(): ToolDefinition[] {
             if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
           });
           try {
-            buf = handle.readDirectLeaf(leaf);
+            buf = handle.readRelativeLeaf(leaf);
             size = buf.length;
             const after = await attachment();
             if (after.canonicalRoot !== grant.canonicalRoot || after.workspaceFingerprint !== grant.workspaceFingerprint) {
@@ -183,7 +185,7 @@ export function fileTools(): ToolDefinition[] {
             handle.close();
           }
           // A failed descriptor or broker check above must never fall back to
-          // the ordinary pathname reader on supported managed direct leaves.
+          // the ordinary pathname reader on supported managed paths.
         } else {
           const st = statSync(abs);
           if (st.size > TEXT_LIMIT) {
