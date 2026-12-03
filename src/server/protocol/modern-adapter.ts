@@ -2,7 +2,7 @@ import { Server } from '@modelcontextprotocol/server';
 import type { ToolPrincipal, ToolResult } from '../../core/types.js';
 import type { ToolRegistry } from '../../tools/registry.js';
 import type { Container } from '../../runtime/container.js';
-import { McpResourceCatalog } from '../mcp-resources.js';
+import { canReadMcpResource, McpResourceCatalog } from '../mcp-resources.js';
 import { McpPromptCatalog } from '../mcp-prompts.js';
 import { toCallToolResult } from '../mcp-server.js';
 
@@ -77,20 +77,13 @@ export function createModernMcpServer(
     };
   });
 
-  // OAuth principals share a runtime, but process/artifact/workspace/git
-  // metadata are not owner-indexed. Until an owner-scoped resource index
-  // exists, expose only catalog entries with proven principal-aware readers.
-  const canReadResource = (uri: string): boolean =>
-    hasScope(false) && (principal.authMode !== 'oauth' ||
-      uri === 'folderforge://tasks' || uri === 'folderforge://workflows');
-
   server.setRequestHandler('resources/list', async () => ({
     resources: hasScope(false)
-      ? (resources?.list() ?? []).filter(item => canReadResource(item.uri))
+      ? (resources?.list() ?? []).filter(item => canReadMcpResource(principal, item.uri))
       : [],
   }));
   server.setRequestHandler('resources/read', async request => {
-    if (!resources || !canReadResource(request.params.uri)) throw new Error('Resource access is unavailable');
+    if (!resources || !canReadMcpResource(principal, request.params.uri)) throw new Error('Resource access is unavailable');
     return resources.read(request.params.uri);
   });
   server.setRequestHandler('prompts/list', async () => ({

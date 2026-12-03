@@ -25,6 +25,16 @@ function jsonContent(uri: string, value: unknown): ReadResourceResult {
   };
 }
 
+/** OAuth callers share runtime state; expose only principal-indexed resources.
+ * Use the same fail-closed policy for discovery, direct reads and subscriptions
+ * across both MCP protocol eras. Static-token and stdio access is unchanged.
+ */
+export function canReadMcpResource(principal: ToolPrincipal, uri: string): boolean {
+  if (principal.authMode !== 'oauth') return true;
+  return Boolean(principal.readScope && principal.scopes?.includes(principal.readScope)) &&
+    (uri === 'folderforge://tasks' || uri === 'folderforge://workflows');
+}
+
 export class McpResourceCatalog {
   private readonly definitions = new Map<string, ResourceDefinition>();
 

@@ -8,7 +8,7 @@ The external AI is the brain. FolderForge is a free, unlimited, full-capability 
 
 ```text
 Verify actual main + relevant risk controls
-  → P0 remove artificial quotas and inventory ceilings
+  → P0 remove artificial quotas and inventory ceilings [source/main DONE #259]
   → M1 universal runtime (identity, grants, real chat connection, full/free)
        ├─ M2 software engineering (live browser, E2E, repair)  [golden A]
        ├─ M3 desktop/computer use (native API first, GUI fallback)
@@ -25,7 +25,7 @@ Once UA-002/003 and the actual mode's security prerequisites are met, native hea
 | Phase | Delivery | Existing code to reuse | Exit evidence / tasks |
 | --- | --- | --- | --- |
 | M0 Evidence | Reconcile main/CI and operational risk; preserve recovery | Existing CI, docs, fixtures | UA-001 baseline source merged #205; C0 operational HOLD, see risk register |
-| P0 Remove artificial limits | No artificial count quotas, quota settings, inventory caps, usage tiers or equivalent mechanisms; safe migration | Existing registry, config, UI, admission and inventory | Source regression, independent review, exact CI, verified main integration and cleanup before resuming roadmap |
+| P0 Remove artificial limits | No artificial count quotas, quota settings, inventory caps, usage tiers or equivalent mechanisms; safe migration | Existing registry, config, UI, admission and inventory | SOURCE_TESTED + MERGED_MAIN #259: exact PR/main CI and cleanup verified; no live upgrade claim |
 | M1 Universal Runtime | One-click signed Fleet, discover installed tools/requirements, connect real chat-web, free Full Access | Fleet #252–254, MCP transports, onboarding, ToolRegistry, shell/process, policy | UA-002/003/006/019; real client receipt, effective scopes, no artificial granted-call quotas |
 | M2 Software Engineering | Source→build→run→unit/integration/API/browser→visual test→repair | Build/terminal/process tools, Playwright, artifacts, proof packs | UA-007–010; Golden A with actual client image + functional E2E assertions and seeded failure repaired |
 | M3 Computer Use | Native app control, optional local/headless display, screenshot, authenticated window/input | Child MCP/plugin SDK, process/artifact pipeline | UA-020; real window/app selection, click/type and subsequent image, deny wrong display/window |
@@ -34,7 +34,7 @@ Once UA-002/003 and the actual mode's security prerequisites are met, native hea
 | M6 Universal Extension | Isolated two→ten verified agents, owner UI, native plugin handoff, benchmark | Capsule/sandbox, Mission Control, child MCP, workflow, proof | UA-004/005/013–017; C1/C2/C6/C7 genuine conformance, optional advanced broker separate |
 | M7 Release & Hardening | Supported OS matrix, recovery/canary/rollback/attestation | Existing CI/release and recovery tooling | UA-018; C8 operator approved verification, C3–C7 complete for full product claim, #118 if relevant; scoped releases label supported subset |
 
-**Prioritize:** Actual main baseline recheck → P0 (blocking priority) → UA-002 → UA-003 → UA-006 and UA-019. Then prove M2 Golden A using existing capabilities; Blender native discovery and creative slice can proceed once shared runtime works. Avoid adding a proprietary model loop, arbitrary feature restrictions or a large rewrite. Both Golden A and Golden B require actual external AI use, not only a simulated MCP fixture. A fixture can be SOURCE_TESTED/E2E_VERIFIED for itself but not LIVE_VERIFIED for a real chat client.
+**Current priority:** recheck actual main and preserve the P0 invariant (source/main DONE in [PR #259 final receipt](https://github.com/roronoazoroshao/FolderForge/pull/259)); continue UA-002 → UA-003 → UA-006 and UA-019. Then prove M2 Golden A using existing capabilities; Blender native discovery and creative slice can proceed once shared runtime works. Avoid adding a proprietary model loop, arbitrary feature restrictions or a large rewrite. Both Golden A and Golden B require actual external AI use, not only a simulated MCP fixture. A fixture can be SOURCE_TESTED/E2E_VERIFIED for itself but not LIVE_VERIFIED for a real chat client.
 
 ## 3. Product gates and exact evidence
 

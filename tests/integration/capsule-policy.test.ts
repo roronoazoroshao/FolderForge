@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -56,6 +56,89 @@ describe('Workspace Capsule policy pipeline', () => {
     const allowed = await registry.callAgent('file_read', { path: 'README.md' }, { principal });
     expect(allowed.ok).toBe(true);
     expect(container.audit.recent(20).some((event) => event.detail?.capsuleId)).toBe(true);
+  });
+
+  it('permits directly and adaptively dispatched operations under their exact owner-granted group', async () => {
+    const { root, container, registry } = setup();
+    const principal = remote(root, 'credential:file-agent', 'file-session');
+    const capsule = container.capsules.create({
+      workspaceRoot: root,
+      principalId: principal.id,
+      sessionId: principal.sessionId,
+      profile: 'develop',
+      grantedScopes: ['group:file'],
+    });
+    const control = { principal };
+    const call = (name: string, args: Record<string, unknown>) =>
+      registry.callAgent('call_runtime_tool', { name, arguments: args }, control);
+
+    for (let i = 0; i < 2; i++) {
+      const direct = await registry.callAgent('file_read', { path: 'README.md' }, control);
+      const adaptive = await call('file_read', { path: 'README.md' });
+      expect(direct.ok, direct.error).toBe(true);
+      expect(adaptive).toEqual(direct);
+    }
+    const directWrite = await registry.callAgent('file_write', { path: 'direct.txt', content: 'direct' }, control);
+    expect(directWrite.ok, directWrite.error).toBe(true);
+    const adaptiveWrite = await call('file_write', { path: 'adaptive.txt', content: 'adaptive' });
+    expect(adaptiveWrite.ok, adaptiveWrite.error).toBe(true);
+    expect(readFileSync(join(root, 'adaptive.txt'), 'utf8')).toBe('adaptive');
+
+    container.capsules.revoke(capsule.id, 'admin:operator');
+    const revokedArgs = { path: 'README.md' };
+    expect(await registry.callAgent('file_read', revokedArgs, control)).toMatchObject({
+      ok: false, error: expect.stringMatching(/revoked/),
+    });
+    expect(await call('file_read', revokedArgs)).toMatchObject({
+      ok: false, error: expect.stringMatching(/revoked/),
+    });
+  });
+
+  it('cannot launder an ungranted target through an owner-granted gateway group', async () => {
+    const { root, container, registry } = setup();
+    const principal = remote(root, 'credential:gateway-agent', 'gateway-session');
+    container.capsules.create({
+      workspaceRoot: root,
+      principalId: principal.id,
+      sessionId: principal.sessionId,
+      profile: 'develop',
+      grantedScopes: ['group:gateway'],
+    });
+    const control = { principal };
+    const manifest = await registry.callAgent('tool_manifest', { name: 'file_read' }, control);
+    expect(manifest.ok, manifest.error).toBe(true);
+    for (const [name, args] of [
+      ['file_read', { path: 'README.md' }],
+      ['file_write', { path: 'blocked.txt', content: 'no' }],
+    ] as const) {
+      const expected = { ok: false, error: expect.stringMatching(/Capsule scope does not grant/) };
+      const direct = await registry.callAgent(name, args, control);
+      const adaptive = await registry.callAgent('call_runtime_tool', { name, arguments: args }, control);
+      expect(direct).toMatchObject(expected);
+      expect(adaptive).toMatchObject(expected);
+    }
+    expect(existsSync(join(root, 'blocked.txt'))).toBe(false);
+  });
+
+  it('retains observe read-only authority for both direct and adaptive group dispatch', async () => {
+    const { root, container, registry } = setup();
+    const principal = remote(root, 'credential:file-observer', 'observer-session');
+    container.capsules.create({
+      workspaceRoot: root,
+      principalId: principal.id,
+      sessionId: principal.sessionId,
+      profile: 'observe',
+      grantedScopes: ['group:file'],
+    });
+    const control = { principal };
+    const args = { path: 'blocked.txt', content: 'no' };
+    for (const result of [
+      await registry.callAgent('file_write', args, control),
+      await registry.callAgent('call_runtime_tool', { name: 'file_write', arguments: args }, control),
+    ]) {
+      expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/Observe/) });
+    }
+    expect(existsSync(join(root, 'blocked.txt'))).toBe(false);
   });
 
   it('blocks observe mutation, session reuse, network escape, and revoked access', async () => {

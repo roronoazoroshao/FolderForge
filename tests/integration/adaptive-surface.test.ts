@@ -118,6 +118,7 @@ describe('adaptive surface — call_runtime_tool gateway (unit)', () => {
     // shell_exec has a minimum HIGH classification even when the command
     // classifier says LOW — the gateway must not dilute it.
     expect(classification?.name).toBe('shell_exec');
+    expect(classification?.group).toBe('terminal');
     expect(classification?.risk).toBe('HIGH');
     expect(classification?.mutates).toBe(true);
   });

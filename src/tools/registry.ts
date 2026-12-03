@@ -293,11 +293,11 @@ export class ToolRegistry {
     return this.call(name, rawArgs, { ...control, principal });
   }
 
-  /** Resolve the effective identity/risk/mutation contract for one invocation. */
+  /** Resolve the effective identity/group/risk/mutation contract for one invocation. */
   classifyCall(
     name: string,
     rawArgs: Record<string, unknown>,
-  ): ToolCallClassification | undefined {
+  ): (ToolCallClassification & { group: string }) | undefined {
     const tool = this.tools.get(name);
     if (!tool) return undefined;
     const args = rawArgs ?? {};
@@ -349,7 +349,7 @@ export class ToolRegistry {
         governanceArgs: dynamic.governanceArgs ?? args,
       };
     }
-    return classification;
+    return { ...classification, group: classification.group ?? tool.group };
   }
 
   /** Execute a tool through one policy + audit pipeline. */
@@ -396,7 +396,7 @@ export class ToolRegistry {
     return this.runPipeline(
       {
         name: classification.name,
-        group: tool.group,
+        group: classification.group,
         risk: classification.risk,
         mutates: classification.mutates,
         handler: tool.handler,

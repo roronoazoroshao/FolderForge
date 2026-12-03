@@ -373,6 +373,8 @@ export interface ToolAnnotations {
 export interface ToolCallClassification {
   /** Effective policy/audit identity for this invocation. */
   name: string;
+  /** Effective authorization group; defaults to the registered tool group. */
+  group?: string;
   /** Effective risk after inspecting the concrete call arguments. */
   risk: RiskLevel;
   /** Effective mutation flag after inspecting the concrete call arguments. */

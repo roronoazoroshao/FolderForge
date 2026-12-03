@@ -165,7 +165,7 @@ const LABELS: Record<ChatGptLifecycleStage, string> = {
   USER_GRANT_READY: "User grant",
   AUTHORIZE_READY: "Authorization endpoint",
   READY_TO_COMPLETE_LOGIN: "Ready to complete login",
-  CONNECTED: "MCP authenticated handshake",
+  CONNECTED: "Authenticated MCP traffic observed",
 };
 
 const SECRET_KEY_PATTERN =

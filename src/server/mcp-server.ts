@@ -31,7 +31,7 @@ import { logger } from '../core/logger.js';
 import type { Container } from '../runtime/container.js';
 import { buildBearerChallenge } from './auth/oauth.js';
 import { McpPromptCatalog } from './mcp-prompts.js';
-import { McpResourceCatalog, McpResourceSubscriptions } from './mcp-resources.js';
+import { canReadMcpResource, McpResourceCatalog, McpResourceSubscriptions } from './mcp-resources.js';
 import { GATEWAY_CALL_TOOL } from '../tools/adaptive-surface.js';
 import { TASK_PRESETS } from '../tools/task-presets.js';
 
@@ -198,19 +198,28 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
   if (resources && prompts && info.container) {
     server.setRequestHandler(ListResourcesRequestSchema, async () => {
       assertScope(principal, false);
-      return { resources: resources.list() };
+      return { resources: resources.list().filter(resource => canReadMcpResource(principal, resource.uri)) };
     });
     server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
       assertScope(principal, false);
+      if (!canReadMcpResource(principal, request.params.uri)) {
+        throw new Error('Resource access is unavailable');
+      }
       return resources.read(request.params.uri);
     });
     server.setRequestHandler(SubscribeRequestSchema, async (request) => {
       assertScope(principal, false);
+      if (!canReadMcpResource(principal, request.params.uri)) {
+        throw new Error('Resource access is unavailable');
+      }
       await subscriptions?.subscribe(request.params.uri);
       return {};
     });
     server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
       assertScope(principal, false);
+      if (!canReadMcpResource(principal, request.params.uri)) {
+        throw new Error('Resource access is unavailable');
+      }
       subscriptions?.unsubscribe(request.params.uri);
       return {};
     });

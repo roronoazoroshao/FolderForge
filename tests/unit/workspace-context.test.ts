@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import { agentPrincipalFromCredential } from '../../src/core/principal.js';
 import { TrustedHostConsentService } from '../../src/operator/trusted-host-consent.js';
 import { TrustedHostStore } from '../../src/operator/trusted-host-store.js';
 import { FleetManager } from '../../src/provisioner/fleet-manager.js';
+import { FleetProfileTransaction } from '../../src/provisioner/fleet-profile-transaction.js';
 import { WorkspaceContextResolver } from '../../src/workspace/workspace-context.js';
 
 const roots: string[] = [];
@@ -56,6 +57,50 @@ describe('server-issued trusted-host workspace context', () => {
     const binding = h.resolver.bind(h.id, h.principal);
     symlinkSync('missing', join(h.root, '.folderforge/fleet-profile.journal'));
     expect(() => h.resolver.resolve(binding, h.principal)).toThrow('FLEET_PROFILE_BUSY');
+  });
+
+  it('denies new and existing bindings while a cooperating Fleet writer holds its lock before PREPARED', () => {
+    const h = fixture();
+    const binding = h.resolver.bind(h.id, h.principal);
+    const lock = join(h.root, '.folderforge', 'fleet-profile.lock');
+    const transaction = new FleetProfileTransaction({ root: h.root, authorize: () => {} });
+    transaction.runGuardedMutation(() => {
+      const lockBefore = readFileSync(lock, 'utf8');
+      expect(existsSync(join(h.root, '.folderforge', 'fleet-profile.journal'))).toBe(false);
+      expect(() => h.resolver.bind(h.id, h.principal)).toThrow('FLEET_PROFILE_BUSY');
+      expect(() => h.resolver.resolve(binding, h.principal)).toThrow('FLEET_PROFILE_BUSY');
+      expect(readFileSync(lock, 'utf8')).toBe(lockBefore);
+    });
+    expect(existsSync(lock)).toBe(false);
+    expect(h.resolver.resolve(binding, h.principal).grantId).toBe(h.pending.requestId);
+  });
+
+  it('denies a lock recovery guard without attempting recovery or adopting another writer', () => {
+    const h = fixture();
+    const binding = h.resolver.bind(h.id, h.principal);
+    const recoveryGuard = join(h.root, '.folderforge', 'fleet-profile.lock.reclaim');
+    writeFileSync(recoveryGuard, 'recovery in progress', { mode: 0o600 });
+    expect(() => h.resolver.bind(h.id, h.principal)).toThrow('FLEET_PROFILE_BUSY');
+    expect(() => h.resolver.resolve(binding, h.principal)).toThrow('FLEET_PROFILE_BUSY');
+    expect(readFileSync(recoveryGuard, 'utf8')).toBe('recovery in progress');
+    unlinkSync(recoveryGuard);
+    expect(h.resolver.resolve(binding, h.principal).grantId).toBe(h.pending.requestId);
+  });
+
+  it('rechecks the mutation fence after reading the authoritative inventory', () => {
+    const h = fixture();
+    const binding = h.resolver.bind(h.id, h.principal);
+    const lock = join(h.root, '.folderforge', 'fleet-profile.lock');
+    const assertInventoryCurrent = h.fleet.assertDeletionInventoryCurrent.bind(h.fleet);
+    const writer = vi.spyOn(h.fleet, 'assertDeletionInventoryCurrent').mockImplementationOnce(() => {
+      assertInventoryCurrent();
+      writeFileSync(lock, String(process.pid), { mode: 0o600 });
+    });
+    expect(() => h.resolver.resolve(binding, h.principal)).toThrow('FLEET_PROFILE_BUSY');
+    expect(readFileSync(lock, 'utf8')).toBe(String(process.pid));
+    writer.mockRestore();
+    unlinkSync(lock);
+    expect(h.resolver.resolve(binding, h.principal).grantId).toBe(h.pending.requestId);
   });
 
   it('requires a current owner grant despite legacy startup opt-in and rejects another issuer', () => {
