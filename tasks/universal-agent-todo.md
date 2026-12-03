@@ -1,6 +1,17 @@
-# FolderForge — Universal Agent Task Ledger (UA-001…UA-018)
+# FolderForge — Universal Agent Task Ledger (UA-001…UA-022)
 
-**Decision baseline:** [Goal Map](../docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) → [Roadmap](../docs/strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) → [Spec](../docs/superpowers/specs/2026-11-15-universal-agent-work-environment-design.md) → [Executable plan](../docs/superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md) → this tracker → [Session handoff](../docs/handoffs/NEXT_SESSION.md). **Baseline:** 2026-11-15. **Status (verified 2026-11-17):** UA-001 baseline **SOURCE_TESTED + MERGED_MAIN** via PR #205, main@`59b1c3d`, exact-head CI 7/7 and fresh focused 54/54 PASS. Owner-directed low-risk merge exception: **no independent APPROVED review**; operational/recovery C0 **HOLD**. UA-002–UA-018 not merged/verified as complete. This file extends the existing 33 FF issues on `main` / draft expansion to 37 in PR #200; do not bulk-close FF issues.
+**Decision baseline:** [Goal Map](../docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) → [Roadmap](../docs/strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) → [Spec](../docs/superpowers/specs/2026-11-15-universal-agent-work-environment-design.md) → [Plan](../docs/superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md) → this ledger → [Current context](../docs/continuation/CURRENT_CONTEXT.md).
+**Revision:** 2026-12-03. **Planning baseline:** main@eb8467c23298844c38f7116290e4b96500b62ba6, PR #254; GitHub main only at inspection. UA-001 source baseline merged by #205; operational C0 HOLD. UA-002…UA-022 remain not verified as complete. Existing shipped tools are reusable foundations, not proof of end-to-end journeys. No historical FF/UA evidence erased.
+
+## Current priority and status (2026-12-03)
+
+- #247 security, #250 CORE RULES, #252 owner access/bulk-delete, #253 single-delete + terminal call-quota exemption, #254 stale-writer correction all merged. #254 exact PR CI 7/7, main build and 100/100 focused tests, actual same-root Fleet deletion PASS (PR receipt); post-merge CI [46843432335](https://github.com/roronoazoroshao/FolderForge/actions/runs/46843432335) 6/7 success, macOS Node 22 cancelled. Recheck exact main/CI before code.
+- Next bounded task UA-002 (workspace/authority contract), then UA-003, UA-006 and UA-019. Use current owner-trusted flow and reusable code. Relevant C0 risk blocks affected operation, not unrelated source/fixtures; no C0/C1/C2 certification without evidence.
+- Golden A: UA-007–010 Web coding/real E2E/repair. Golden B: UA-011/012/021 Blender editable asset→Godot playable/export. These outrank optional ten-agent scale/benchmark/Figma. UA-020 desktop and UA-022 2D extend the same body, not prerequisites for a native headless Blender operation.
+- New Full Access task UA-019 covers all owner-authorized tool groups (current exemption only terminal); retain hard security, OS/resource and protocol boundaries. Current plan intentionally does not change runtime.
+- #118 writer fencing/recovery/process tree, #202 reviewer provenance (verify actual current source), #218 archived evidence remain tracked. No host/recovery/exposure mutations or release claims.
+
+Historical checkpoints below retain their original as-of-date facts; do not treat their old branch/CI/blocked-next statements as current.
 
 ## Verified post-merge checkpoint — 2026-11-17
 
@@ -15,32 +26,36 @@
 
 - `PLANNED` = specification only, not started; `IN_PROGRESS` = work performed, no passed gate yet; `SOURCE_TESTED` = source checks on exact SHA; `E2E_VERIFIED` = actual runtime/browser/creative checks; `MERGED_MAIN` = actual merge and new `main` SHA confirmed; `LIVE_VERIFIED` = explicit operator runtime proof; `BLOCKED` = verified missing prerequisite.
 - An unchecked checkbox stays unchecked until ALL acceptance and relevant gate proof exists. `CI success` alone never certifies OS isolation, production or creative design quality.
-- **Next target:** UA-002 source/contract implementation is conditional on closing residual C0 independent security/recovery evidence; do not claim C1 passed while C0 is HOLD. All dates are plans, not evidence or deadlines.
+- **Next target:** UA-002 source contract in a safe fixture, conditional on relevant risk checks. Keep operational C0 HOLD and do not claim C1/C2 passed until applicable gates close. No forced host recovery; dates are targets only.
 
 ## Target matrix and dependencies
 
-| ID / Phase | One focused deliverable | Depends on | Gate / AC | Mapping to existing FF work | State |
+| ID / phase | One focused deliverable | Depends on | Gate / AC | Existing modules / FF mapping | State |
 | --- | --- | --- | --- | --- | --- |
-| UA-001 / M0 | Source+contract baseline, host boundary manifest | — | C0 | FF-001–003 (#162–164) | SOURCE_TESTED + MERGED_MAIN (PR #205; `59b1c3d`; C0 security/recovery HOLD) |
-| UA-002 / M1 | Immutable context + real stored owner grants | UA-001 | C1 / AC02 | FF-004–006, FF-013 (#165–167, #174) | PLANNED |
-| UA-003 / M1 | Authenticated MCP stdio/HTTP request scope | UA-002 | C1/C3 / AC01–03,05 | FF-007/008 (#168/169) | PLANNED |
-| UA-004 / M1 | OS-bounded capsule or explicit unavailable state | UA-002 | C2 / AC04,16 | FF-009 (#170) | PLANNED |
-| UA-005 / M1 | Two independent agent isolation/revoke negative suite | UA-003, UA-004 | C1/C2 / AC02–04,06 | FF-009/013 (#170/#174) | PLANNED |
-| UA-006 / M1 | Connect real client → verified action → status | UA-003, UA-004 | C3 / AC01,08 | FF-010–018 (#171–179) | PLANNED |
-| UA-007 / M2 | Per-slot Playwright observe/act/denial proof | UA-003, UA-004, UA-006 | C4 / AC09,11,14 | FF-034/035 (#196/#197 draft) | PLANNED |
-| UA-008 / M2 | Start, observe, stop capsule-local live web app | UA-006, UA-007 | C4 / AC09 | FF-029 (#190) | PLANNED |
-| UA-009 / M2 | Browser E2E + screenshot/DOM/network + proof | UA-007, UA-008 | C4 / AC09,15 | FF-025/029 (#186/#190) | PLANNED |
-| UA-010 / M2 | Seeded live Web bug detected, fixed, retested | UA-009 | C4 / AC10 | FF-029 (#190) | PLANNED |
-| UA-011 / M3 | Permissioned creative native/editable adapter | UA-003, UA-004 | C5 / AC12,14 | new vertical slice; existing generic child MCP | PLANNED |
-| UA-012 / M3 | Editable source + render + one visual revision | UA-011 | C5 / AC12,13,15 | new vertical slice | PLANNED |
-| UA-013 / M3 | Owner Web control, live slots and proof preview | UA-006, UA-009 | C3/C4 / AC08,15 | FF-019–025 (#180–186) | PLANNED |
-| UA-014 / M3 | 10 verified slots + quotas + safe admission | UA-003, UA-004, UA-005 | C6 / AC05–07 | FF-031 (#192) partly; new concurrency suite | PLANNED |
-| UA-015 / Advanced | Scoped owner host capability broker | UA-004, UA-014 + owner threat-review | C8 / AC16 | FF-036/037 (#198/#199 draft) | PLANNED / ADVANCED |
-| UA-016 / M4 | Cross-app / cross-agent artifact handoff | UA-010, UA-012, UA-014 | C7 / AC15 | extend existing workflow / proof | PLANNED |
-| UA-017 / M4 | Neutral competitor benchmark and pilot decision | UA-010, UA-012, UA-016 | C7 / AC17 | `benchmarks/` current infra | PLANNED |
-| UA-018 / M5 | CI/release attestation, canary & rollback | UA-013, UA-014, UA-017 + operator | C8 / AC18 | FF-033 (#194); #118 conditional | PLANNED |
+| UA-001 / M0 | Source+contract baseline/risk | — | C0 | FF-001–003 (#162–164) | SOURCE_TESTED + MERGED_MAIN #205; operational HOLD |
+| UA-002 / M1 | Immutable context + persisted owner grants | UA-001 | C1 / AC02 | FF-004–006/013 (#165–167, #174), current grant store | PLANNED |
+| UA-003 / M1 | Authenticated MCP stdio/HTTP request scope | UA-002 | C1/C3 / AC01–03,05 | FF-007/008 (#168/169), transports | PLANNED |
+| UA-004 / M6 | Verified OS capsule or unavailable | UA-002 | C2 / AC04,16 | FF-009 (#170), sandbox/capsule | PLANNED |
+| UA-005 / M6 | Two-principal OS negative suite/revoke | UA-003, UA-004 | C1/C2 / AC02–04,06 | FF-009/013 (#170/#174) | PLANNED |
+| UA-006 / M1 | Actual chat-web connect → discovery → first action | UA-003; UA-004/005 for isolated mode | C3 / AC01,08,14 | FF-010–018 (#171–179), Fleet/onboarding | PLANNED |
+| UA-007 / M2 | Real browser observe/input + client sees screenshot | UA-006; applicable mode | C4 / AC09,11,14 | Playwright, FF-034/035 (#196/197) | PLANNED |
+| UA-008 / M2 | Live app process/port/preview | UA-006, UA-007 | C4 / AC09 | FF-029 (#190), process | PLANNED |
+| UA-009 / M2 | API/browser E2E + evidence | UA-007, UA-008 | C4 / AC09,15 | FF-025/029 (#186/#190), proof | PLANNED |
+| UA-010 / M2 | Golden A: seeded Web bug detected/repaired/retested by real AI | UA-009 | C4 / AC10 | FF-029 (#190), external agent/tools | PLANNED |
+| UA-011 / M4 | Native Blender discovery and editable operation | UA-006; applicable mode | C5 / AC12,14 | child MCP/process/artifact | PLANNED |
+| UA-012 / M4 | Blender .blend/render/revise/export GLB | UA-011 | C5 / AC12,13,15 | proof/artifact, Blender | PLANNED |
+| UA-013 / M6 | Owner UI status/evidence parity | UA-006, UA-009 | C3/C4 / AC08,15 | FF-019–025 (#180–186), Mission Control | PLANNED |
+| UA-014 / M6 | Ten verified slots, safe capacity/admission | UA-003/004/005 | C6 / AC05–07 | FF-031 (#192), capsule | PLANNED |
+| UA-015 / M6 Advanced | Scoped host capability broker | UA-004/014 + owner threat review | C8 / AC16 | FF-036/037 (#198/199) | PLANNED / ADVANCED |
+| UA-016 / M6 | Cross-app/agent artifact handoff | UA-010/012/021/014 | C7 / AC15 | workflow/proof | PLANNED |
+| UA-017 / M6 | Neutral benchmark/pilot | UA-010/012/016 | C7 / AC17 | existing benchmarks | PLANNED |
+| UA-018 / M7 | Release attestation, canary/rollback | UA-013/014/017/019/020/022 + operator | C8 / AC18 | FF-033 (#194), #118 conditional | PLANNED |
+| UA-019 / M1 | Free Full Access, all granted tools unmetered | UA-003; UA-006 for C3 claim | C3 / AC19 | registry/rate limiter, #253 exemption | PLANNED |
+| UA-020 / M3 | Native/desktop computer use + before/after screenshot | UA-006; applicable mode | C7 / AC20 | child MCP/process/artifact | PLANNED |
+| UA-021 / M5 | Golden B: Blender → Godot real asset/playtest/build | UA-012 | C7 / AC21 | Godot addon/adapter/game tools | PLANNED |
+| UA-022 / M4 | Free/local editable 2D asset + export/revision | UA-011 shared creative contract | C5 / AC22 | native app/process/artifact | PLANNED |
 
-**Deliberate parallel work:** UA-011/012 may run concurrently with UA-007–010 once UA-003/004 are qualified. UA-013 Web UX does **not** wait for Photoshop/Figma integration; creative pane can show `unavailable` until UA-012 is real. UA-015 is Advanced and **does not block** safe default agent-local coding beta; it blocks host-control claims.
+**Parallel work:** after UA-006, Web and native Blender can proceed on verified owner-trusted direct mode without waiting for ten isolated agents. UA-004/005 are mandatory before isolated claims. UA-019 must pass to claim all granted tool groups unmetered; report actual current limits until then. Desktop GUI and Figma are not prerequisites for a verified Blender headless workflow.
 
 ## Exact acceptance criteria → task traceability
 
@@ -59,11 +74,15 @@
 | UA-AC11 | UA-007 |
 | UA-AC12 | UA-011, UA-012 |
 | UA-AC13 | UA-012 |
-| UA-AC14 | UA-007, UA-011 |
-| UA-AC15 | UA-009, UA-012, UA-013, UA-016 |
+| UA-AC14 | UA-006, UA-007, UA-011, UA-020, UA-021, UA-022 |
+| UA-AC15 | UA-009, UA-012, UA-013, UA-016, UA-020, UA-021, UA-022 |
 | UA-AC16 | UA-004, UA-015 |
 | UA-AC17 | UA-017 |
 | UA-AC18 | UA-018 |
+| UA-AC19 | UA-019, UA-006 |
+| UA-AC20 | UA-020 |
+| UA-AC21 | UA-021, UA-012 |
+| UA-AC22 | UA-022 |
 
 Every AC must be proven by the spec's observable oracle, not merely by assigned tasks. This table prevents a shorthand range such as `AC01–03` from concealing missing coverage.
 
@@ -81,20 +100,24 @@ Each task is DONE only when its [execution card in the plan](../docs/superpowers
 - [ ] **UA-008** — Live app preview lifecycle and port ownership; C4.
 - [ ] **UA-009** — Functional browser E2E plus proof pack; C4.
 - [ ] **UA-010** — Actual fix/retest seeded regression; C4.
-- [ ] **UA-011** — Real permissioned creative native adapter; C5.
-- [ ] **UA-012** — Editable source + render + revision; C5.
+- [ ] **UA-011** — Real Blender native discovery and editable operations; C5.
+- [ ] **UA-012** — Blender editable .blend + render + revision + GLB export; C5.
 - [ ] **UA-013** — Owner UI status and proof parity; C3/C4.
 - [ ] **UA-014** — 10-principal isolation/concurrency under sized fixture; C6.
 - [ ] **UA-015** — Advanced host broker under owner security gate; C8.
 - [ ] **UA-016** — Explicit cross-agent artifact handoff; C7.
 - [ ] **UA-017** — Neutral benchmark and go/no-go record; C7.
-- [ ] **UA-018** — Safe rollout, restore and attestation; C8.
+- [ ] **UA-018** — Safe rollout, restore and attestation; C8; full release requires all relevant gates and UA-019/020/022, otherwise scope release claim to verified subset.
+- [ ] **UA-019** — Free Full Access conformance across all owner-granted tool groups, no artificial count quotas; C3.
+- [ ] **UA-020** — Real authorized desktop/window input and accessible before/after image; C7.
+- [ ] **UA-021** — Golden B: Blender asset into playable Godot, screenshot, build/export; C7.
+- [ ] **UA-022** — 2D editable source, visual revision, export; C5.
 
 ## Integration policy: main as canonical, not main-at-any-price
 
-- **Target end state:** code reviewed, CI green, task-specific proof, permitted PR merge into `main`; no unnecessary long-lived feature branches.
+- **Target end state:** code reviewed, CI green, task-specific proof, permitted PR merge into `main`; one permanent branch main; verify local/remote main-only as required by CORE RULES.
 - **Never:** force merge on failing CI, waive required reviewers, alter branch protections, delete unmerged unique commits, remove archived/detached recovery worktrees, auto-clean disk/restart production to make the graph look tidy.
-- **Branch cleanup:** after merged PR confirmed and no unique work against main, delete only that merged feature branch if remote permissions and owner/org policies allow. Dependabot branches, active PRs and detached worktrees are separate subjects; `main`-only must not erase them.
+- **Branch cleanup:** after merged PR confirmed and no unique work against main, delete merged task local/remote branches, prune tracking refs and task worktrees, sync main, verify full GitHub pagination, git ls-remote, local refs/tree/worktrees. Process eligible Dependabot work before cleanup; never delete active/unmerged or detached recovery work just for main-only. If cleanup blocked, report PARTIAL.
 - **Last task deliverable:** write next task handoff in [NEXT_SESSION](../docs/handoffs/NEXT_SESSION.md) and output the recursive master prompt tail. A DONE statement without that handoff is incomplete as a session, even if code passed tests.
 
 ## UA-001 C0 exact-head verification checkpoint — 2026-11-15 (Asia/Ho_Chi_Minh)

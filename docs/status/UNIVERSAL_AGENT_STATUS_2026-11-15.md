@@ -1,5 +1,8 @@
 # Universal Agent — Source/Plan/Runtime Status Register
 
+**2026-12-03 revision note:** this file is a historical evidence register, not current roadmap or operational telemetry. The [current Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md), [roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [ledger](../../tasks/universal-agent-todo.md) and [rolling context](../continuation/CURRENT_CONTEXT.md) govern new work. PR #247/#250/#252–254 are now merged; no new UA or gate completion inferred. First real Web and Blender→Godot journeys, Full Access expansion and desktop/2D remain verification targets.
+
+
 **Snapshot date:** 2026-11-15. **Evidence source:** local read-only inspection of `main@104f57f4280d288a61ce52168ea4982ddd7432f8`, origin feature branches `1909dfd` and `898fbab`, GitHub PR #200/#203; do not treat as continuously up-to-date telemetry. **Read [Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md)** and [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) first.
 
 ## 1. Decision/status vocabulary

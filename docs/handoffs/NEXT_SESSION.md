@@ -1,4 +1,14 @@
-# NEXT SESSION — FolderForge Universal Agent | UA-002 conditional launch
+# NEXT SESSION — FolderForge Universal Body roadmap
+
+**Active handoff revised 2026-12-03.** Read [stable master](../continuation/MASTER_PROMPT.md), [rolling context](../continuation/CURRENT_CONTEXT.md), [CORE RULES](../../AGENTS.md) and actual main/CI before work. The 2026-11-17 record below is historical, not the active launch gate.
+
+**Vision:** external chat-web AI is the brain; FolderForge is its free full-capability body. Prioritize actual workflows, not a new model framework or workspace-management rewrite.
+
+**Next bounded source goal:** UA-002 persisted workspace identity/owner scope; reconcile exact CI and relevant C0 issues first. Test forged path/identity/grant, stale/revoked revision, symlink/rename/rebind, immutable trusted context, and no reliance on mutable global workspace. Reuse existing owner grants/registry/policy. Follow [execution card](../superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md). Do not certify C0/C1/C2, mutate recovery state or deploy to the VPS on source tests.
+
+**Following order:** UA-003 → UA-006 actual external chat connection → UA-019 free Full Access conformance → UA-007–010 real build/browser/E2E/repair; UA-011/012 native Blender + UA-021 Godot golden (can start native path after UA-006, subject to relevant grants); UA-020 desktop and UA-022 2D. Full Access is target for all granted installed tools, not unlimited OS privilege or a claim the current rate limits are gone. Isolated multi-principal use requires UA-004/005 before independent claims; ten-agent scale and optional licensed adapters do not gate one authorized trusted-owner workflow.
+
+## Historical handoff (2026-11-17, superseded as active instructions)
 
 **Handoff recorded:** 2026-11-17 (Asia/Ho_Chi_Minh). **Evidence baseline:** GitHub `main@59b1c3d9475a082b7770d60767d7a9e88a32226c` after PR #205. GitHub main and local `origin/main` ancestry checked, `2c3a3f5` is a parent of the merge commit. A post-merge `main` CI run [#44043297477](https://github.com/roronoazoroshao/FolderForge/actions/runs/44043297477) was **in progress when the handoff was prepared**; check its *terminal* result independently before claiming success.
 

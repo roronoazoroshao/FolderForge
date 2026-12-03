@@ -1,67 +1,71 @@
 # FolderForge — Universal Agent Work Environment GOAL MAP
 
-**Decision:** PRODUCT DIRECTION APPROVED BY OWNER, 2026-11-15. **Source state:** strategic decision only; not feature implementation, security certification or PR approval. **Project:** `roronoazoroshao/FolderForge`. **Base observed:** `main@104f57f4280d288a61ce52168ea4982ddd7432f8`; proposed source PRs #200/#203 are separate drafts. **Operational scope:** no host deployment/restart/cleaning authorized by this document.
+**Decision:** owner-approved product direction 2026-11-15; revised 2026-12-03 after owner vision audit. **Source baseline:** main@eb8467c23298844c38f7116290e4b96500b62ba6 (PR #254). **Status:** product design target, not implementation certification, release approval or permission to mutate a live host. Prior revisions and evidence remain in Git.
 
-> **North Star:** *Give any authorized AI agent the eyes, hands, environment and verifiable feedback to complete real work, independently of other agents.*
+> **North Star:** The Universal Body for Any AI Agent.
 >
-> **Category:** agent-neutral Work Environment / Capability & Execution Layer. **Tagline:** `Any agent · Any authorized task · Observe → Act → Verify → Repair`.
+> **Any brain · Any supported tool · Any owner-authorized workflow · Observe → Act → Verify → Improve.**
 
 ## 1. WHY / WHO / WHAT
 
-**WHY:** AI agent có thể suy luận, nhưng không tự có quyền/công cụ/phiên ứng dụng/môi trường đáng tin để thao tác và biết kết quả thật. Cần một lớp *owner-controlled* liên kết model → năng lực → quyền → môi trường → kiểm chứng mà không khóa vào một agent framework.
+The AI agent is the brain; FolderForge provides the eyes, hands, senses, tools and working environment. The primary user already has an AI, often a chat-web client, and wants that client to do real work on a machine the owner controls. FolderForge is agent-neutral, local-first execution and capability infrastructure, not another AI model, chatbot or compulsory autonomous agent framework.
 
-**WHO (đầu tiên):** developer / solo maker / power user có kỹ thuật, cần kết nối Claude, ChatGPT, Codex, Cursor, OpenHands hoặc generic MCP client vào máy của họ. Nhóm nhỏ và người làm design/QA là beachhead kế tiếp; không hứa enterprise compliance.
+- **Eyes:** real browser/desktop screenshots, DOM/accessibility tree, rendered previews, scene and application state; deliver actual image content or a client-consumable authenticated artifact, not only a path on the host.
+- **Hands:** file/Git/shell/process, toolchain install/build/run, mouse/keyboard/window interaction, browser and native application APIs, editable creation and export.
+- **Senses:** logs, console, network/API results, process health, debugger/test results and resource state.
+- **Environment:** workspace, installed apps, language/toolchains, browser/headless or desktop display, GPU when available, native adapters and artifact storage. Discover what actually works; missing tools are unavailable with actionable setup guidance.
+- **Feedback:** actual results, test assertions, visual evidence and iteration; the external brain decides the next action, not a mandatory FolderForge reasoning layer.
 
-**WHAT:** Một host chạy FolderForge; nhiều danh tính agent và project capsules; mỗi agent có manifest quyền và budget, các adapter chuyên ngành, công cụ quan sát và proof pack. Ưu tiên APIs native (DOM/Playwright, Figma, Blender, Photoshop) trước pixel/desktop fallback. FolderForge không bán model AI và không tự phát triển một bản sao Photoshop/VM hypervisor.
+Primary personas: developer, solo maker, digital artist and game developer using ChatGPT/Claude or another compatible client. Additional isolated principals and teams are supported progressively, not a prerequisite for one owner using their own workstation.
 
-**10-chat scenario:** 10 kết nối ChatGPT chỉ là 10 principal *nếu server kiểm chứng được từng identity và grant độc lập*. Mười tab/chat dùng chung bearer không mặc định là mười principal. Bật 10 slot riêng và kiểm tra bound credentials/sessions. Mười *concurrent* workloads phụ thuộc CPU/RAM/ports; quá tải → queue/deny, không breach isolation.
+## 2. Free & Full Access contract
 
-## 2. Outcome map — từ mục tiêu đến proof
+- FolderForge is Apache-2.0, self-hosted and intended to remain free with no FolderForge paywall, premium tool tier, per-call charge or artificially imposed per-window/day tool quota on the owner-authorized Full Access profile. The target applies across all granted tools, including browser, build, creative and game tools, not only terminal. Not an implemented behavior claim.
+- Signed authenticated owner creates a Fleet and grants access to the selected workspace; use the existing one-click trusted-host Danger flow by default for this explicitly authorized owner scenario. No separate routine enable-AI or per-tool approval loop for ordinary already-authorized actions. A caller cannot self-grant, change scope or impersonate the owner.
+- Full Access means all installed, supported and granted capabilities, subject to actual OS permissions, provider terms, tool protocol, hard security boundaries, audit, cancellation and revocation. Typed API targets remain grant-checked; direct arbitrary subprocesses can reach resources accessible to their service UID. A cwd/path policy is not a subprocess sandbox; the owner knowingly trusts that UID, and hard filesystem/process/network isolation requires a verified capsule. It does not mean unconditional root, access to other principals' secrets, unsafe public exposure or removing containment. No silent narrowing of features: surface reasons for denied/unavailable/degraded tools.
+- Resource safety (CPU/RAM/disk/ports, finite transport payload, process cancellation and operator-configured capacity limits) is distinct from artificial tool-call quotas. Keep finite request/output sizes and safe process lifecycle; provide managed long-running jobs, pagination and artifacts so normal work can continue. Owner-configured limits are explicit; no hidden commercial throttling.
+- Models, chat-provider connectivity, licensed applications, third-party APIs, servers, storage and GPU may have their own eligibility, costs or limits. No promise to override them. Prefer free/local tools: Playwright, Blender, Godot, Krita, Inkscape, GIMP; commercial adapters optional.
 
-| Goal | Giá trị cho AI/người dùng | Sản phẩm phải cấp | Verification gate | Phase |
-| --- | --- | --- | --- | --- |
-| G1 Agent-neutral Connect | Một client có thể thực sự hành động | MCP stdio/HTTP, config/handshake receipt, app-level identity | Real client handshake + authorized tool result; CONFIGURED ≠ CONNECTED | M1 |
-| G2 Independent work | Agent A không phá dữ liệu/process/secret của B | per-principal grants, per-task capsule, isolated OS/user/process/network/storage, resource budgets | Two-agent negative suite → 10-agent conformance | M1–M2 |
-| G3 Eyes/Observation | AI nhìn thấy phần mềm đang chạy | screenshot, DOM, accessibility tree, logs, console, network, app status, render preview | Vision/DOM/log evidence attached to same run | M2 |
-| G4 Hands/Action | AI thật sự sửa, click, build, thao tác editor | file/Git/shell/browser; approved native creative adapters; bounded desktop input fallback | Real action state changes + audit/correlation | M2–M3 |
-| G5 Verify/Repair | AI tự phát hiện lỗi và sửa có căn cứ | test runner, visual diff, trace, proof pack, retries bounded and typed outcome | Observe→Act→Verify→Repair on 1 live web scenario; failure cases preserved | M2 |
-| G6 Creative production | AI tạo file nguồn editable và review hình ảnh | Figma frame/layers; Blender scene/render; Photoshop layers where supported | Editable source + preview + feedback + exported artifact | M3 |
-| G7 Controlled extension | Công việc liên app, nhiều backend | capability catalog, adapter auth/provenance, handoff, owner consent | End-to-end cross-app use case under same grant identity | M4 |
-| G8 Product leverage | Tốt hơn native agent tools ở ít nhất 1 workflow | setup efficiency, audit trust, reuse of identity/evidence across agents | Neutral comparative test; publish environment and failures, no unsupported winner claim | M4 |
+## 3. Outcome map — from goal to proof
 
-## 3. Architecture principles — quyết định không thương lượng
+| Goal | Capability | Verification gate | Roadmap |
+| --- | --- | --- | --- |
+| G1 Agent-neutral Connect | Real chat-web/compatible MCP client, one-click Fleet, truthful discovery/setup and first action | Authentic client initialize + tool call + result, CONFIGURED ≠ CONNECTED; no fake handshake | M1 |
+| G2 Independent work | Scoped identity and grants; optional verified OS capsule, concurrent slots | Two authenticated principals/roots negative suite, revoke A while B continues; later ten-slot proof | M1/M6 |
+| G3 Eyes/Observation | Browser/desktop screenshots, DOM, logs, network, visual renders and game state | Same-run images actually viewable by AI/client + correlated structured evidence | M2/M3/M4/M5 |
+| G4 Hands/Action | Shell/files/Git/build, browser, native apps, UI mouse/keyboard | Real state change within granted workspace, audit and cancellation | M1–M5 |
+| G5 Verify/Repair | Unit/integration/API/E2E, visual diff, trace, proof pack and repair loop | Web build/run → real browser flow → seeded bug → fix → rerun; no fake PASS | M2 |
+| G6 Creative production | Blender 3D first; editable geometry/material/UV/animation/render/export; 2D art and optional Figma | .blend re-open, inspect/edit named object/material, image preview, revision and GLB export; layered/vector 2D source and export | M4 |
+| G7 Controlled extension | Godot game runtime, asset handoff, plugin SDK/child MCP and native adapters | Blender→Godot import, real playtest, screenshot and build/export; capability manifest and truthful unavailable | M5/M6 |
+| G8 Product leverage | Low-friction free Full Access, interoperable environment and comparable proof | Measured real user workflows, no FolderForge artificial quotas, published limitations and costs | M1/M6 |
 
-1. **Same execution identity from request to tool:** `{principalId, workspaceId, capsuleId, grantId, grantRevision, operationId, effectiveLimits}`; trusted transport/server resolves against persisted owner grants. Never trust user/model self-asserted fields.
-2. **Sandbox ≠ current working directory:** an agent's full power is *inside its own boundary*; no promise of isolation for a shell running as shared host UID. Separate host privilege broker is opt-in and review-gated; host root cannot be claimed fully isolated.
-3. **Eyes without hands is a viewer; hands without eyes is blind automation; neither is DONE without verification.** Every task must identify an observable outcome and a test oracle.
-4. **Observe → Act → Verify → Repair** is a loop with bounded iterations, costs, timestamps and owner cancellability. Failures and `unknown` outcomes are first-class.
-5. **Capabilities are adapters, not marketing claims:** list `available/enabled/denied/unavailable/degraded` from real checks. No phantom connected sessions or editable files when only PNG output exists.
-6. **Reuse existing assets:** `src/tools/registry.ts`, MCP transports, owner/auth/policy/audit, sandbox, Playwright adapter, capsule manager, proof packs, Mission Control. Thin integration with tested sandbox/browser/design providers; no massive rewrite.
-7. **Competitive benchmark, not cargo cult:** OpenHands parity is a *measured acceptance target* for coding workflow; test against current versions under comparable configuration, never assert blanket victory over every competitor.
-8. **Separate decision and operation authority:** AI may review technical work; CI/PR policy, owner grants, production and recovery remain independently controlled.
+## 4. Architecture principles
 
-## 4. Deliberate non-goals
+1. Resolve immutable identity from trusted authenticated transport and persisted grant, not prompt-supplied path/identity, and enforce ToolRegistry policy/audit through native and child adapters.
+2. Two explicit execution contracts: trusted-host direct Full Access (owner-approved service UID, **not OS isolation**) and verified isolated capsule for independent/untrusted principals (full capabilities within boundary). Elevated host operations require separately authorized broker; no auto-root. Verify each actual mode accurately.
+3. Keep the current modular monolith, Fleet, MCP transports, ToolRegistry, process manager, policy/audit, Playwright, Godot addon, child MCP, proof packs and Mission Control. Add thin integrations only for verified gaps; no rewrite or separate control plane.
+4. Native API first (DOM/Playwright, bpy/headless Blender, Godot editor/runtime), authenticated desktop/window interaction as fallback or for visual GUI workflows. No fake native editing, no assumption of GUI on headless VPS.
+5. Observe → Act → Verify → Improve: actual artifacts and assertions, cancellability, finite individual requests, honest failure/unknown and no silent costs. External AI drives reasoning; preserve verification even if a provider cannot return an image inline.
+6. Keep one authorized trusted-host workflow usable early without pretending it proves OS isolation. Independent-agent/security, recovery and production assurance proceed in parallel as appropriate; never waive risk gates relevant to the delivered slice.
+7. Preserve source/release compatibility and the owner CORE RULES: task branch → review/CI → merge → verified main-only cleanup, never erase unmerged or recovery work.
 
-- Not a proprietary LLM/chat app; not a copy of OpenHands orchestrator; not an MCP tool-count race.
-- Not hypervisor/container engine development, free-form remote admin, guaranteed 10 heavy workloads on unspecified hardware.
-- Not guaranteed universal GUI automation on every desktop/OS/app; adapter availability and licensing remain explicit.
-- Not automatic root access, non-consensual credential extraction, unrestricted browser egress or hidden proxy of host privileges.
-- Not 'all tests pass' from screenshots alone or zero-defect claims from finite test coverage.
+## 5. Success measures (targets, NOT observations)
 
-## 5. Success measures (targets, NOT observed metrics)
+| Target | Evidence |
+| --- | --- |
+| First verified action p50 ≤3 minutes on supported prepared host | Actual chat-web client, timing and setup recorded; fresh host dependencies accounted for |
+| Web golden workflow | Build, run, click/type, responsive screenshot accessible to client, API/DOM assertions, seeded bug repair and E2E rerun |
+| Creative golden workflow | Real Blender .blend + inspected mesh/material, render, visible feedback revision, re-open/export .glb; then import and playtest in Godot |
+| 2D creative output | Native layered/vector source plus rendered/exported asset and editable revision; distinguish procedural vs external generation |
+| Desktop operation | Real authorized local/headless display, window selection, input and after-action screenshot; wrong-window/unauthorized access denied |
+| Free Full Access | Repeated authorized calls beyond legacy window/day limits across eligible groups, without billing/premium gating; denied scopes and resource controls still work |
+| Independent slots | 2 then 10 authenticated principals, OS-isolated writable roots/process/net/secrets, fairness/capacity evidence |
+| Production readiness | Exact source/artifact/process, backup restore, canary/rollback and owner authorization; C0 operational risks tracked independently |
 
-| Measure | First proposed target | Source of truth |
-| --- | --- | --- |
-| TTFVA: first verified agent action | p50 ≤3 minutes on supported setup | timed onboarding runs, sample size recorded |
-| Two-root wrong-workspace or cross-principal mutation | 0 in repeated adversarial test suite | deterministic CI + isolation runtime proof |
-| Ten independent agent slots | 10 bound identities; zero cross-boundary cases; fair quota/queue under saturation | executed matrix and host sizing |
-| Coding live Web E2E | 1 fresh-app journey: build → run → click → screenshot → detect/fix intentional regression → rerun PASS | trace and artifact SHA |
-| Creative output | editable source + rendered preview + revision loop; native adapter permission proves control | tool receipts + diff/source reopen test |
-| Security posture | no false owner/host escalation; explicit unavailable when enforcement absent | negative tests, threat review |
-| Adoption hypothesis | better first verified task completion or auditable control than named alternative | independent comparison, not documentation claim |
+## 6. Non-goals and historical reconciliation
 
-## 6. Why this replaces the previous emphasis
+Not an LLM/chat app, proprietary art/game editor, GPU provider, VM/hypervisor, tool-count race, blanket host/root privilege escalator, or a guarantee that every model/platform can access any app. No fake image or screenshot success, no unsupported claims about creative quality, accessibility certification or competitive superiority.
 
-[Historical North Star 2027–2030](FOLDERFORGE_NORTH_STAR_2027_2030.md) used *trusted workspace runtime* / folder-first as its principal framing. **Retain** workspace, permission, audit and local-first commitments. **Broaden** ultimate value to observation, interaction with running applications, editable creative artifacts and whole-workflow testing. A folder is the simplest entry point, not the ceiling on capabilities. Do not interpret this document as permission to claim current product supports all Goals.
+This direction broadens the earlier [trusted workspace North Star](FOLDERFORGE_NORTH_STAR_2027_2030.md). Retain all earlier FF/UA identifiers and historical proof; supersede active priorities, not old implementation facts. The first real Web and Blender→Godot journeys are the product priority; multi-agent scale, optional Figma, benchmark and production assurance do not replace them.
 
-**Further authority:** [Roadmap](UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) · [Spec](../superpowers/specs/2026-11-15-universal-agent-work-environment-design.md) · [Implementation plan](../superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md) · [Task tracker](../../tasks/universal-agent-todo.md) · [Baseline status](../status/UNIVERSAL_AGENT_STATUS_2026-11-15.md) · [Master prompt](../prompts/MASTER_IMPLEMENTATION_RECURSIVE_HANDOFF.md).
+**Authority:** [Roadmap](UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) · [Spec](../superpowers/specs/2026-11-15-universal-agent-work-environment-design.md) · [Plan](../superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md) · [Task ledger](../../tasks/universal-agent-todo.md) · [Current context](../continuation/CURRENT_CONTEXT.md).
