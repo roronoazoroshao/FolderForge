@@ -405,16 +405,21 @@ export async function createOAuthRuntime(
       }
       if (typeof payload.exp !== "number")
         throw new Error("access token is missing exp");
-      const subject =
-        typeof payload.sub === "string" && payload.sub
-          ? payload.sub
-          : "anonymous-subject";
+      // A verified signature alone does not establish a usable principal:
+      // synthetic fallback subjects would merge otherwise unrelated callers.
+      if (typeof payload.sub !== "string" || !payload.sub.trim())
+        throw new Error("access token is missing a valid sub");
+      const subject = payload.sub;
       const clientId =
         typeof payload.client_id === "string" && payload.client_id
           ? payload.client_id
           : typeof payload.azp === "string" && payload.azp
             ? payload.azp
             : subject;
+      // Principal IDs use NUL-separated identity fields. Reject ambiguous
+      // delimiters without changing the IDs of existing legitimate callers.
+      if (subject.includes("\u0000") || clientId.includes("\u0000"))
+        throw new Error("access token identity contains an invalid delimiter");
       return {
         subject,
         clientId,

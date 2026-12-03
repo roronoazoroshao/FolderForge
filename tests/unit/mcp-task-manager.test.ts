@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -62,6 +62,7 @@ async function terminal(
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const value of roots.splice(0)) rmSync(value, { recursive: true, force: true });
 });
 
@@ -211,7 +212,167 @@ describe('McpTaskManager', () => {
     });
   });
 
-  it('fails active persisted tasks on restart instead of replaying uncertain calls', () => {
+  it('does not dispatch a cancelled call after the initial notification resumes', async () => {
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const sentinel = join(project, 'dispatched');
+    const created = await manager.createToolTask({
+      registry: registry(async () => {
+        writeFileSync(sentinel, 'dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {},
+      notify: () => gate.promise,
+    });
+
+    await manager.cancel(created.taskId, owner);
+    gate.release();
+    await nextTurn();
+
+    expect(existsSync(sentinel)).toBe(false);
+    expect(manager.get(created.taskId, owner).status).toBe('cancelled');
+    expect(manager.result(created.taskId, owner).result.ok).toBe(false);
+  });
+
+  it('does not dispatch a call whose task expired during the initial notification', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const sentinel = join(project, 'dispatched');
+    const created = await manager.createToolTask({
+      registry: registry(async () => {
+        writeFileSync(sentinel, 'dispatched');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, ttl: 60_000,
+      notify: () => gate.promise,
+    });
+
+    vi.setSystemTime(Date.now() + 60_001);
+    gate.release();
+    await nextTurn();
+
+    expect(existsSync(sentinel)).toBe(false);
+    expect(() => manager.get(created.taskId, owner)).toThrow(/not found/i);
+    expect(readdirSync(join(project, '.folderforge', 'mcp-tasks'))).toEqual([]);
+  });
+
+  it.each([false, true])('does not resurrect expired tasks on late progress and completion (handler rejects=%s)', async (rejects) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const started = new Deferred();
+    const notifications: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, signal, progress) => {
+        observedSignal = signal;
+        started.release();
+        await gate.promise;
+        await progress?.(1, 1, 'late progress');
+        if (rejects) throw new Error('late failure');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, ttl: 60_000,
+      notify: async (task) => { notifications.push(task.statusMessage ?? ''); },
+    });
+
+    await started.promise;
+    vi.setSystemTime(Date.now() + 60_001);
+    expect(manager.list(owner).tasks).toEqual([]);
+    expect(observedSignal?.aborted).toBe(true);
+    gate.release();
+    await nextTurn();
+
+    expect(readdirSync(join(project, '.folderforge', 'mcp-tasks'))).toEqual([]);
+    expect(notifications).toEqual(['Running demo']);
+    expect(() => manager.get(created.taskId, owner)).toThrow(/not found/i);
+    const restarted = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    expect(restarted.list(owner).tasks).toEqual([]);
+  });
+
+  it.each([false, true])('discards late completion without requiring a prior expiry cleanup (handler rejects=%s)', async (rejects) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const started = new Deferred();
+    const notifications: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, signal) => {
+        observedSignal = signal;
+        started.release();
+        await gate.promise;
+        if (rejects) throw new Error('late failure');
+        return { ok: true };
+      }),
+      principal: owner, tool: 'demo', args: {}, ttl: 60_000,
+      notify: async (task) => { notifications.push(task.statusMessage ?? ''); },
+    });
+
+    await started.promise;
+    vi.setSystemTime(Date.now() + 60_001);
+    gate.release();
+    await nextTurn();
+
+    // No manager operation has triggered expiry cleanup. The late result itself
+    // must trigger expiration rather than refresh the persisted record's TTL.
+    expect(readdirSync(join(project, '.folderforge', 'mcp-tasks'))).toEqual([]);
+    expect(observedSignal?.aborted).toBe(true);
+    expect(notifications).toEqual(['Running demo']);
+    expect(() => manager.get(created.taskId, owner)).toThrow(/not found/i);
+  });
+
+  it('does not cancel or renew a task after its persisted lifetime expires', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const gate = new Deferred();
+    const created = await manager.createToolTask({
+      registry: registry(async () => ({ ok: true })),
+      principal: owner, tool: 'demo', args: {}, ttl: 60_000,
+      notify: () => gate.promise,
+    });
+
+    vi.setSystemTime(Date.now() + 60_001);
+    try {
+      await expect(manager.cancel(created.taskId, owner)).rejects.toThrow(/not found/i);
+    } finally {
+      gate.release();
+      await nextTurn();
+    }
+    expect(readdirSync(join(project, '.folderforge', 'mcp-tasks'))).toEqual([]);
+  });
+
+  it.each(['working', 'input_required'] as const)('discards expired persisted %s tasks on restart without renewing or replaying', (status) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const directory = join(project, '.folderforge', 'mcp-tasks');
+    mkdirSync(directory, { recursive: true });
+    const taskId = 'task_expired_restart';
+    const expired = new Date(Date.now() - 60_001).toISOString();
+    const taskFile = join(directory, `${taskId}.json`);
+    writeFileSync(taskFile, JSON.stringify({
+      schemaVersion: 1,
+      task: {
+        taskId, status, ttl: 60_000,
+        createdAt: expired, lastUpdatedAt: expired, pollInterval: 1000,
+      },
+      ownerId: owner.id, tool: 'demo', argsSha256: '0'.repeat(64),
+      argsSummary: {}, hasOutputSchema: false,
+    }));
+
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    expect(existsSync(taskFile)).toBe(false);
+    expect(manager.list(owner).tasks).toEqual([]);
+    expect(() => manager.get(taskId, owner)).toThrow(/not found/i);
+  });
+
+  it.each(['working', 'input_required'] as const)('fails unexpired persisted %s tasks on restart instead of replaying uncertain calls', (status) => {
     const project = root();
     const directory = join(project, '.folderforge', 'mcp-tasks');
     mkdirSync(directory, { recursive: true });
@@ -223,7 +384,7 @@ describe('McpTaskManager', () => {
         schemaVersion: 1,
         task: {
           taskId,
-          status: 'working',
+          status,
           ttl: 60_000,
           createdAt: now,
           lastUpdatedAt: now,
@@ -245,3 +406,12 @@ describe('McpTaskManager', () => {
     expect(manager.result(taskId, owner).result.error).toMatch(/does not replay uncertain tool calls/i);
   });
 });
+
+class Deferred {
+  release!: () => void;
+  readonly promise = new Promise<void>((resolve) => { this.release = resolve; });
+}
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}

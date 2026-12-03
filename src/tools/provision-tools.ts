@@ -557,7 +557,7 @@ export function provisionTools(): ToolDefinition[] {
 
     defineTool({
       name: 'provision_openai_tunnel_stop',
-      description: 'Stop a Fleet OpenAI Secure MCP Tunnel supervisor gracefully.',
+      description: 'Request a Fleet OpenAI Secure MCP Tunnel supervisor stop. Inspect openAiTunnel.state: stopping means supervisor termination is unverified; retry stop to verify. Stopped means the recorded supervisor is no longer active.',
       group: 'provision',
       mutates: true,
       risk: 'MEDIUM',
@@ -570,7 +570,13 @@ export function provisionTools(): ToolDefinition[] {
       handler: async (args, ctx) =>
         guard(() => {
           const instance = ctx.container.fleet.stopOpenAiTunnel(String(args.id));
-          ctx.container.audit.record({ type: 'provision_event', summary: `openai tunnel stop ${instance.id}` });
+          const state = instance.openAiTunnel?.state;
+          const summary = state === 'stopping'
+            ? `openai tunnel stop requested ${instance.id}; supervisor termination unverified`
+            : state === 'stopped'
+              ? `openai tunnel stopped ${instance.id}`
+              : `openai tunnel stop ${instance.id}; state=${state ?? 'not configured'}`;
+          ctx.container.audit.record({ type: 'provision_event', summary });
           return { ok: true, data: publicInstance(instance) };
         }),
     }),

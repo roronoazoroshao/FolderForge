@@ -36,6 +36,7 @@ import { defaultConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { startDashboard } from '../../src/dashboard/server.js';
 import { buildRegistry } from '../../src/tools/index.js';
+import { FleetManager } from '../../src/provisioner/fleet-manager.js';
 import { diffPngs, MAX_DIFF_RATIO } from './lib/pixel-diff.js';
 
 const UPDATE = process.env.FF_VISUAL_UPDATE === '1';
@@ -549,6 +550,54 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
       await page.getByRole('button', { name: `Delete Fleet ${second.id}`, exact: true }).waitFor();
       expect(local.container.fleet.list().map(item => item.id)).toEqual([second.id]);
       expect(existsSync(marker)).toBe(true);
+    } finally {
+      await context.close();
+      local.server.closeAllConnections();
+      await new Promise<void>(resolve => local.server.close(() => resolve()));
+      rmSync(local.root, { recursive: true, force: true });
+    }
+  });
+
+  it('shows retry and disables startup while a Fleet OpenAI supervisor stop is unverified', { timeout: 30_000 }, async () => {
+    const local = await startHarness();
+    let alive = true;
+    const fleet = new FleetManager(local.root, {
+      mainJs: fileURLToPath(import.meta.url),
+      spawn: () => ({ sessionId: 'openai-fixture-session', pid: 912345 }),
+      isAlive: () => alive,
+      stopSession: () => {},
+    });
+    Object.assign(local.container, { fleet });
+    const instance = fleet.create({ projectPath: local.root }).instance;
+    fleet.startOpenAiTunnel(instance.id, { tunnelId: 'tunnel_' + '1'.repeat(32), apiKey: 'fixture-key' });
+    const context = await browser.newContext({ viewport: DESKTOP });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${local.baseUrl}/app/fleet`, { waitUntil: 'networkidle' });
+      const initialStop = page.getByRole('button', { name: 'Stop OpenAI', exact: true });
+      await initialStop.waitFor();
+      const startLocal = page.getByRole('button', { name: 'Start local', exact: true });
+      expect(await startLocal.isDisabled()).toBe(true);
+      const stopResponse = () => page.waitForResponse(r => new URL(r.url()).pathname === `/fleet/${instance.id}/openai-tunnel/stop`);
+      const pending = stopResponse();
+      await initialStop.click();
+      expect((await pending).status()).toBe(200);
+      await page.getByText(`OpenAI tunnel stop requested for ${instance.id}; supervisor termination unverified. Retry stop to verify.`, { exact: true }).waitFor();
+      const retry = page.getByRole('button', { name: 'Retry Stop OpenAI', exact: true });
+      await retry.waitFor();
+      expect(await retry.isEnabled()).toBe(true);
+      expect(await startLocal.isDisabled()).toBe(true);
+      expect(await page.getByRole('button', { name: 'OpenAI Tunnel', exact: true }).count()).toBe(0);
+      expect(await page.getByText(`OpenAI tunnel stopped for ${instance.id}`, { exact: true }).count()).toBe(0);
+
+      alive = false;
+      const settled = stopResponse();
+      await retry.click();
+      expect((await settled).status()).toBe(200);
+      await page.getByText(`OpenAI tunnel stopped for ${instance.id}`, { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'OpenAI Tunnel', exact: true }).waitFor();
+      expect(await startLocal.isEnabled()).toBe(true);
+      expect(fleet.get(instance.id).openAiTunnel?.state).toBe('stopped');
     } finally {
       await context.close();
       local.server.closeAllConnections();

@@ -180,6 +180,7 @@ export class McpTaskManager {
     principal: ToolPrincipal,
     notify?: (task: Task) => Promise<void>,
   ): Promise<Task> {
+    this.cleanupExpired();
     const record = this.requireOwned(taskId, principal);
     if (isTerminal(record.task.status)) {
       throw new McpError(
@@ -219,11 +220,12 @@ export class McpTaskManager {
       record.task.lastUpdatedAt = new Date().toISOString();
       this.persist(record);
       await this.safeNotify(options.notify, record.task);
+      if (!this.isActive(record, controller)) return;
       const result = await options.registry.callAgent(record.tool, options.args, {
         principal: options.principal,
         signal: controller.signal,
         reportProgress: async (progress, total, message) => {
-          if (isTerminal(record.task.status)) return;
+          if (!this.isActive(record, controller)) return;
           const now = Date.now();
           record.task.statusMessage = this.redact(
             `${record.tool}: ${message ?? 'working'} (${progress}${total === undefined ? '' : `/${total}`})`,
@@ -237,7 +239,7 @@ export class McpTaskManager {
         },
       });
 
-      if (record.task.status === 'cancelled') return;
+      if (!this.isActive(record, controller)) return;
       const storedResult = this.boundResult(result);
       record.result = storedResult;
       record.task.status = storedResult.ok ? 'completed' : 'failed';
@@ -257,10 +259,10 @@ export class McpTaskManager {
       });
       await this.safeNotify(options.notify, record.task);
     } catch (error) {
-      if (record.task.status === 'cancelled') return;
+      if (!this.isActive(record, controller)) return;
       const message = this.redact(error instanceof Error ? error.message : String(error));
       record.result = { ok: false, error: message.slice(0, MAX_STATUS_MESSAGE) };
-      record.task.status = controller.signal.aborted ? 'cancelled' : 'failed';
+      record.task.status = 'failed';
       record.task.statusMessage = message.slice(0, MAX_STATUS_MESSAGE);
       record.task.lastUpdatedAt = new Date().toISOString();
       this.persist(record);
@@ -326,6 +328,8 @@ export class McpTaskManager {
 
   private load(): void {
     for (const record of this.store.load()) {
+      // Expire the persisted lifetime before restart handling can renew it.
+      if (this.expireIfNeeded(record, Date.now())) continue;
       if (record.task.status === 'working' || record.task.status === 'input_required') {
         record.task.status = 'failed';
         record.task.statusMessage = 'Server restarted; task was not replayed.';
@@ -343,15 +347,33 @@ export class McpTaskManager {
 
   private cleanupExpired(): void {
     const now = Date.now();
-    for (const [taskId, record] of this.records) {
-      if (record.task.ttl === null) continue;
-      const updated = Date.parse(record.task.lastUpdatedAt);
-      if (!Number.isFinite(updated) || updated + record.task.ttl > now) continue;
-      this.controllers.get(taskId)?.abort(new Error('MCP task expired'));
-      this.controllers.delete(taskId);
-      this.records.delete(taskId);
-      this.store.delete(taskId);
+    for (const record of this.records.values()) this.expireIfNeeded(record, now);
+  }
+
+  /** A delayed continuation must not dispatch or persist after cancellation/expiry. */
+  private isActive(record: PersistedTaskRecord, controller: AbortController): boolean {
+    const taskId = record.task.taskId;
+    if (this.records.get(taskId) !== record || controller.signal.aborted || isTerminal(record.task.status)) {
+      return false;
     }
+    return !this.expireIfNeeded(record, Date.now());
+  }
+
+  private expireIfNeeded(record: PersistedTaskRecord, now: number): boolean {
+    if (record.task.ttl === null) return false;
+    const updated = Date.parse(record.task.lastUpdatedAt);
+    if (!Number.isFinite(updated) || updated + record.task.ttl > now) return false;
+    const taskId = record.task.taskId;
+    const controller = this.controllers.get(taskId);
+    // Invalidate in-memory authority before abort listeners can invoke progress.
+    this.controllers.delete(taskId);
+    this.records.delete(taskId);
+    try {
+      this.store.delete(taskId);
+    } finally {
+      controller?.abort(new Error('MCP task expired'));
+    }
+    return true;
   }
 
   private persist(record: PersistedTaskRecord): void {

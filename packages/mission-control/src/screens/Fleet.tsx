@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useAction, useApi } from '../hooks';
+import { openAiTunnelUiState, openAiTunnelStopToast } from '../fleet-openai-tunnel';
 import { FolderPicker } from '../FolderPicker';
 import {
   Banner,
@@ -118,6 +119,7 @@ export function FleetScreen() {
   const [editingProjectFolder, setEditingProjectFolder] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [quickAccessBusy, setQuickAccessBusy] = useState<string | null>(null);
+  const [openAiStopBusy, setOpenAiStopBusy] = useState<string | null>(null);
   const [quickStartBusy, setQuickStartBusy] = useState(false);
   // Live browser authority is independent from saved per-instance host grants.
   // The old forwarded tab may read a saved grant but can never use it as owner proof.
@@ -283,6 +285,24 @@ export function FleetScreen() {
       if (label) toast('success', label);
     }
     return ok;
+  };
+
+  const stopOpenAi = async (instance: FleetInstance) => {
+    if (openAiStopBusy !== null) return;
+    setOpenAiStopBusy(instance.id);
+    try {
+      const result = await api<{ ok?: boolean; data?: FleetInstance; error?: string }>(
+        `/fleet/${encodeURIComponent(instance.id)}/openai-tunnel/stop`, { method: 'POST' },
+      );
+      const notice = openAiTunnelStopToast(instance.id, result);
+      toast(notice.kind, notice.message);
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : String(error));
+    } finally {
+      fleet.reload();
+      tunnels.reload();
+      setOpenAiStopBusy(null);
+    }
   };
 
   const fleetLifecycle = async (
@@ -649,8 +669,8 @@ export function FleetScreen() {
           <div className="grid gap-4 md:grid-cols-2">
             {instances.map((instance) => {
               const tunnel = tunnelByPort.get(instance.port);
-              const openAiRunning =
-                instance.openAiTunnel?.state === 'running' || instance.openAiTunnel?.state === 'starting';
+              const openAi = openAiTunnelUiState(instance);
+              const stopBusy = openAiStopBusy === instance.id;
               const needsOwnerVerification = ownerSessionVerified === false;
               return (
                 <div key={instance.id} className="grid gap-3 rounded-[14px] border border-border bg-gradient-to-b from-panel-2 to-panel p-4">
@@ -659,7 +679,7 @@ export function FleetScreen() {
                       <div className="flex items-center gap-2">
                         <Code>{instance.id}</Code>
                         <StatePill value={instance.state} />
-                        {openAiRunning ? <StatePill value="openai-tunnel" /> : null}
+                        {openAi.stopping ? <StatePill value="stopping" /> : openAi.canStop ? <StatePill value="openai-tunnel" /> : null}
                         {instance.state === 'running' && instance.leaseId ? (
                           <StatePill value={`lease ${instance.leaseId.replace(/^lse_/, '').slice(0, 8)}`} />
                         ) : null}
@@ -670,14 +690,14 @@ export function FleetScreen() {
                       {instance.state === 'running' ? (
                         <>
                           <Button size="sm" disabled={action.busy} onClick={() => void fleetLifecycle(instance, 'stop')}>Stop</Button>
-                          <Button size="sm" disabled={action.busy} onClick={() => void fleetLifecycle(instance, 'restart')}>Restart</Button>
+                          <Button size="sm" disabled={action.busy || openAi.blocksStart || stopBusy} onClick={() => void fleetLifecycle(instance, 'restart')}>Restart</Button>
                         </>
                       ) : (
                         <Button
                           size="sm"
                           variant="primary"
-                          disabled={action.busy || instance.state === 'starting' || openAiRunning}
-                          title={openAiRunning ? 'Stop the OpenAI tunnel supervisor first' : undefined}
+                          disabled={action.busy || instance.state === 'starting' || openAi.blocksStart || stopBusy}
+                          title={openAi.blocksStart ? 'Verify the OpenAI tunnel supervisor has stopped first' : undefined}
                           onClick={() => void fleetLifecycle(instance, 'start')}
                         >
                           Start local
@@ -734,6 +754,9 @@ export function FleetScreen() {
                     <div className="rounded-lg border border-[#6b3535] bg-[#2b1414]/60 px-2.5 py-2 text-xs text-[#f09a9a]">
                       <span className="font-medium">Last error: </span>{instance.lastError}
                     </div>
+                  ) : null}
+                  {openAi.stopping ? (
+                    <Banner tone="warn">OpenAI tunnel termination unverified. Retry Stop OpenAI before starting another runtime.</Banner>
                   ) : null}
                   {instance.openAiTunnel?.lastError ? (
                     <div className="rounded-lg border border-[#6b3535] bg-[#2b1414]/60 px-2.5 py-2 text-xs text-[#f09a9a]">
@@ -802,7 +825,7 @@ export function FleetScreen() {
                         size="sm"
                         variant="primary"
                         busy={quickAccessBusy === instance.id}
-                        disabled={quickAccessBusy !== null || ownerSessionVerified !== true}
+                        disabled={quickAccessBusy !== null || ownerSessionVerified !== true || openAi.stopping || stopBusy}
                         onClick={() => void enableFullAiAccess(instance)}
                       >
                         <ShieldCheck size={13} aria-hidden /> {needsOwnerVerification
@@ -828,20 +851,21 @@ export function FleetScreen() {
                         <Share2 size={13} aria-hidden /> Cloudflare
                       </Button>
                     ) : null}
-                    {openAiRunning ? (
+                    {openAi.canStop ? (
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={action.busy}
-                        onClick={() => void call(`/fleet/${encodeURIComponent(instance.id)}/openai-tunnel/stop`, undefined, `OpenAI tunnel stopped for ${instance.id}`)}
+                        disabled={action.busy || openAiStopBusy !== null}
+                        busy={stopBusy}
+                        onClick={() => void stopOpenAi(instance)}
                       >
-                        <RadioTower size={13} aria-hidden /> Stop OpenAI
+                        <RadioTower size={13} aria-hidden /> {openAi.stopping ? 'Retry Stop OpenAI' : 'Stop OpenAI'}
                       </Button>
                     ) : (
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={action.busy || instance.state === 'running' || instance.state === 'starting'}
+                        disabled={action.busy || stopBusy || instance.state === 'running' || instance.state === 'starting' || instance.state === 'stopping'}
                         title={instance.state === 'running' ? 'Stop the local instance first; OpenAI Tunnel supervises its own local MCP child' : undefined}
                         onClick={() => setOpenAiFor(instance)}
                       >
@@ -886,7 +910,7 @@ export function FleetScreen() {
 
       {configFor ? (
         <ConfigModal
-          instance={configFor}
+          instance={instances.find(instance => instance.id === configFor.id) ?? configFor}
           ownerSessionVerified={ownerSessionVerified}
           onClose={() => setConfigFor(null)}
           onSaved={() => { setConfigFor(null); fleet.reload(); }}
@@ -925,12 +949,12 @@ export function FleetScreen() {
       ) : null}
       {openAiFor ? (
         <OpenAiTunnelModal
-          instance={openAiFor}
+          instance={instances.find(instance => instance.id === openAiFor.id) ?? openAiFor}
           onClose={() => setOpenAiFor(null)}
           onStarted={() => { setOpenAiFor(null); fleet.reload(); }}
         />
       ) : null}
-      {logsFor ? <LogsModal instance={logsFor} onClose={() => setLogsFor(null)} /> : null}
+      {logsFor ? <LogsModal instance={instances.find(instance => instance.id === logsFor.id) ?? logsFor} onClose={() => setLogsFor(null)} /> : null}
       {connectFor ? (
         <ConnectModal instance={connectFor} publicUrl={tunnelByPort.get(connectFor.port)?.publicUrl} onClose={() => setConnectFor(null)} />
       ) : null}
@@ -976,6 +1000,7 @@ function ConfigModal(props: {
   const [needsReverification, setNeedsReverification] = useState(false);
   // A saved Fleet grant is not itself an authenticated Dashboard admin capability.
   const ownerProofRequired = props.ownerSessionVerified !== true || needsReverification;
+  const stopUnverified = openAiTunnelUiState(props.instance).stopping;
   const advancedHostChange = terminalExecution === 'trusted-host' &&
     (preset !== props.instance.toolsPreset || policy !== props.instance.policyMode ||
       terminalExecution !== (props.instance.terminalExecution ?? 'sandbox-required'));
@@ -986,6 +1011,10 @@ function ConfigModal(props: {
   const applyFromVerifiedOwnerSession = async (
     tuple: { toolsPreset: string; policyMode: string; terminalExecution: 'trusted-host' },
   ) => {
+    if (stopUnverified) {
+      setHostError('Retry Stop OpenAI before starting another runtime.');
+      return;
+    }
     if (ownerProofRequired) {
       setHostError('Open the signed Dashboard owner link and retry.');
       return;
@@ -1085,11 +1114,12 @@ function ConfigModal(props: {
               and remain revocable.
             </p>
           ) : null}
+          {stopUnverified ? <Banner tone="warn">OpenAI tunnel termination unverified. Retry Stop OpenAI first.</Banner> : null}
           <div className="mt-3">
             <Button
               variant="primary"
               busy={hostBusy}
-              disabled={hostBusy || ownerProofRequired}
+              disabled={hostBusy || ownerProofRequired || stopUnverified}
               onClick={() => void applyFromVerifiedOwnerSession({
                 toolsPreset: 'full', policyMode: 'danger', terminalExecution: 'trusted-host',
               })}
@@ -1137,7 +1167,7 @@ function ConfigModal(props: {
             <Button
               variant="primary"
               busy={action.busy || hostBusy}
-              disabled={advancedHostChange && ownerProofRequired}
+              disabled={advancedHostChange && (ownerProofRequired || stopUnverified)}
               onClick={() => void saveAdvanced()}
             >
               {advancedHostChange && ownerProofRequired
@@ -1273,7 +1303,10 @@ function OpenAiTunnelModal(props: { instance: FleetInstance; onClose: () => void
   const [oauth, setOauth] = useState(props.instance.authMode === 'oauth');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const startBlocked = openAiTunnelUiState(props.instance).blocksStart ||
+    ['running', 'starting', 'stopping'].includes(props.instance.state);
   const start = async () => {
+    if (startBlocked) return;
     setBusy(true);
     setError(null);
     try {
@@ -1332,7 +1365,7 @@ function OpenAiTunnelModal(props: { instance: FleetInstance; onClose: () => void
           <ErrorNote message={verify?.text ?? null} />
         )}
         <ErrorNote message={error} />
-        <div className="flex justify-end gap-2"><Button variant="ghost" disabled={!apiKey.trim() || busy} busy={busy} onClick={() => void verifyKey()}>Verify key</Button><Button variant="ghost" onClick={props.onClose}>Cancel</Button><Button variant="primary" busy={busy} disabled={!tunnelId.trim() || !apiKeyEnv.trim()} onClick={() => void start()}><RadioTower size={13} aria-hidden /> Start OpenAI Tunnel</Button></div>
+        <div className="flex justify-end gap-2"><Button variant="ghost" disabled={!apiKey.trim() || busy} busy={busy} onClick={() => void verifyKey()}>Verify key</Button><Button variant="ghost" onClick={props.onClose}>Cancel</Button><Button variant="primary" busy={busy} disabled={startBlocked || !tunnelId.trim() || !apiKeyEnv.trim()} onClick={() => void start()}><RadioTower size={13} aria-hidden /> Start OpenAI Tunnel</Button></div>
       </div>
     </Modal>
   );
@@ -1344,7 +1377,7 @@ function LogsModal(props: { instance: FleetInstance; onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(async () => {
     try {
-      if (props.instance.openAiTunnel?.state === 'running' || props.instance.openAiTunnel?.state === 'starting') {
+      if (openAiTunnelUiState(props.instance).canStop) {
         setOpenAiLogs(await api<{ output?: string }>(`/fleet/${encodeURIComponent(props.instance.id)}/openai-tunnel/logs`));
         setLogs(null);
       } else {
@@ -1357,7 +1390,7 @@ function LogsModal(props: { instance: FleetInstance; onClose: () => void }) {
       setOpenAiLogs(null);
       setError(caught instanceof Error ? caught.message : String(caught));
     }
-  }, [props.instance.id, props.instance.openAiTunnel?.state]);
+  }, [props.instance.id, props.instance.openAiTunnel?.state, props.instance.openAiTunnel?.lastError]);
   useEffect(() => { void load(); }, [load]);
   const output = openAiLogs?.output ?? logs?.output ?? '';
   return (
