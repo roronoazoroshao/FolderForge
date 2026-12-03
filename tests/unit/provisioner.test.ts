@@ -90,23 +90,108 @@ describe('FleetManager', () => {
     expect(() => fleet.create({ projectPath: join(root, 'missing') })).toThrow(/Not a project folder/);
   });
 
-  it('enforces the operator-configured fleet cap', () => {
+  it('ignores obsolete fleet-count settings and preserves provisioned instances on reload', () => {
     const { root, project } = fixture();
-    const fleet = new FleetManager(root, { maxFleet: 1 });
-    fleet.create({ projectPath: project });
+    const legacyOptions = { maxFleet: 1, now: Date.now };
+    const fleet = new FleetManager(root, legacyOptions);
+    const first = fleet.create({ projectPath: project }).instance;
     const extra = join(root, 'project-b');
     mkdirSync(extra);
-    expect(() => fleet.create({ projectPath: extra })).toThrow(/cap/);
+    const second = fleet.create({ projectPath: extra }).instance;
+    const reloaded = new FleetManager(root, legacyOptions);
+    expect(reloaded.get(first.id).projectPath).toBe(project);
+    expect(reloaded.get(second.id).projectPath).toBe(extra);
   });
 
-  it('has no default fleet cap — operators may still set one', () => {
+  it('continues allocating ports beyond the legacy default 90-instance range', () => {
     const { root } = fixture();
     const fleet = new FleetManager(root);
-    for (let index = 0; index < 9; index += 1) {
+    for (let index = 0; index < 91; index += 1) {
       const dir = join(root, `p${index}`);
       mkdirSync(dir);
-      expect(() => fleet.create({ projectPath: dir, port: 7410 + index })).not.toThrow();
+      expect(fleet.create({ projectPath: dir }).instance.port).toBe(7410 + index);
     }
+    expect(new FleetManager(root).list()).toHaveLength(91);
+  });
+
+  it('requires explicit current owner consent for uncapped trusted-host vibe-lite startup despite legacy host opt-in', () => {
+    const { root, project } = fixture();
+    const calls: string[] = [];
+    const fleet = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner(calls), allowTrustedHostExecution: true,
+    });
+    const { instance } = fleet.create({ projectPath: project, toolsPreset: 'vibe-lite' });
+    expect(instance.terminalExecution).toBe('trusted-host');
+    expect(() => fleet.start(instance.id)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    expect(fleet.get(instance.id).state).toBe('stopped');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('requires explicit current owner consent for the uncapped trusted-host vibe-lite tunnel despite legacy host opt-in', () => {
+    const { root, project } = fixture();
+    const calls: string[] = [];
+    const fleet = new FleetManager(root, {
+      mainJs: HERE, spawn: stubSpawner(calls), allowTrustedHostExecution: true,
+    });
+    const { instance } = fleet.create({ projectPath: project, toolsPreset: 'vibe-lite' });
+    expect(() => fleet.startOpenAiTunnel(instance.id, {
+      tunnelId: 'tunnel_' + '1'.repeat(32), apiKey: 'fixture-key',
+    })).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    expect(fleet.get(instance.id).state).toBe('stopped');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('requires the scoped owner transaction before direct setters enter uncapped trusted-host vibe-lite', () => {
+    const { root, project } = fixture();
+    const fleet = new FleetManager(root, { allowTrustedHostExecution: true });
+    const host = fleet.create({ projectPath: project }).instance;
+    const extra = join(root, 'second');
+    mkdirSync(extra);
+    const sandbox = fleet.create({
+      projectPath: extra, toolsPreset: 'vibe-lite', terminalExecution: 'sandbox-required',
+    }).instance;
+    expect(() => fleet.setToolsPreset(host.id, 'vibe-lite')).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    expect(fleet.get(host.id).toolsPreset).toBe('vibe');
+    expect(() => fleet.setTerminalExecution(sandbox.id, 'trusted-host')).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    expect(fleet.get(sandbox.id).terminalExecution).toBe('sandbox-required');
+  });
+
+  it('does not hide a running uncapped trusted-host child through direct profile downgrade', () => {
+    const { root, project } = fixture();
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner([]),
+      allowTrustedHostExecution: true,
+    });
+    fleet.bindTrustedHostConsent({ assertAuthorized: () => {} } as Parameters<FleetManager['bindTrustedHostConsent']>[0]);
+    const { instance } = fleet.create({ projectPath: project, toolsPreset: 'vibe-lite' });
+    fleet.start(instance.id);
+    expect(() => fleet.setTerminalExecution(instance.id, 'sandbox-required')).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    expect(fleet.get(instance.id)).toMatchObject({ state: 'running', terminalExecution: 'trusted-host' });
+  });
+
+  it('supervises loss of uncapped vibe-lite owner consent despite legacy host opt-in', () => {
+    const { root, project } = fixture();
+    const calls: string[] = [];
+    let approved = true;
+    const fleet = new FleetManager(root, {
+      mainJs: HERE,
+      spawn: stubSpawner(calls),
+      stopSession: (id) => { calls.push(`stop ${id}`); },
+      isAlive: () => false,
+      allowTrustedHostExecution: true,
+    });
+    fleet.bindTrustedHostConsent({
+      assertAuthorized: () => {
+        if (!approved) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+      },
+    } as Parameters<FleetManager['bindTrustedHostConsent']>[0]);
+    const { instance } = fleet.create({ projectPath: project, toolsPreset: 'vibe-lite' });
+    fleet.start(instance.id);
+    approved = false;
+    expect(fleet.reconcileRevokedTrustedHosts()).toContain(instance.id);
+    expect(fleet.get(instance.id).state).toBe('stopped');
+    expect(calls).toContain('stop proc_stub_1');
   });
 
   it('starts and stops instances through the injected process spawner', () => {

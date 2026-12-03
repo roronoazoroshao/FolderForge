@@ -26,7 +26,6 @@ interface DashboardHarness {
 async function startHarness(): Promise<DashboardHarness> {
   const root = mkdtempSync(join(tmpdir(), "folderforge-dashboard-chatgpt-"));
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const registry = buildRegistry(container);
   const server = startDashboard(container, registry, {

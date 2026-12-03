@@ -23,7 +23,6 @@ async function setup() {
   const root = mkdtempSync(join(tmpdir(), 'ff-dash-ssh-'));
   roots.push(root);
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const broker = new SshSessionBroker({
     serviceUid: process.getuid?.() ?? 0, installationId: 'dash-ssh-fixture',

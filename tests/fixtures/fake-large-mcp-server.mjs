@@ -9,7 +9,7 @@
  *   - danger_eval        a deliberately dangerous op used to assert governance
  *   - compile_shader     a distinctively-named op used to assert query ranking
  *   - inspect_state      a LOW/read-only op for readonly/OAuth regression coverage
- *   - sensitive_write   a HIGH op for exact approval/quota regression coverage
+ *   - sensitive_write   a HIGH op for exact approval regression coverage
  *
  * Run: node fake-large-mcp-server.mjs   (communicates on stdin/stdout)
  */

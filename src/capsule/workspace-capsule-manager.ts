@@ -26,8 +26,6 @@ export type CapsuleNetworkPolicy = 'none' | 'restricted';
 export type ClientCompatibilityProfile = 'chatgpt' | 'claude' | 'generic';
 
 export interface CapsuleLimits {
-  maxCalls: number;
-  maxMutations: number;
   maxFilesPerCall: number;
   maxCommandLength: number;
 }
@@ -42,6 +40,8 @@ export interface WorkspaceCapsule {
   clientId?: string;
   taskId?: string;
   profile: PermissionProfile;
+  /** Explicit deny-only authority from a legacy complete or mutation prohibition. */
+  authorityRestriction?: 'blocked' | 'read-only';
   grantedScopes: string[];
   createdAt: string;
   expiresAt: string;
@@ -52,6 +52,7 @@ export interface WorkspaceCapsule {
   limits: CapsuleLimits;
   evidenceDestination: string;
   clientCompatibility: ClientCompatibilityProfile;
+  /** Observational counters only; never a condition of authorization. */
   usage: {
     calls: number;
     mutations: number;
@@ -95,22 +96,22 @@ const PROFILE_DEFAULTS: Record<PermissionProfile, {
   observe: {
     isolation: 'direct',
     networkPolicy: 'none',
-    limits: { maxCalls: 500, maxMutations: 0, maxFilesPerCall: 25, maxCommandLength: 0 },
+    limits: { maxFilesPerCall: 25, maxCommandLength: 0 },
   },
   propose: {
     isolation: 'worktree',
     networkPolicy: 'none',
-    limits: { maxCalls: 1_500, maxMutations: 300, maxFilesPerCall: 50, maxCommandLength: 2_000 },
+    limits: { maxFilesPerCall: 50, maxCommandLength: 2_000 },
   },
   develop: {
     isolation: 'checkpoint',
     networkPolicy: 'restricted',
-    limits: { maxCalls: 3_000, maxMutations: 1_000, maxFilesPerCall: 100, maxCommandLength: 8_000 },
+    limits: { maxFilesPerCall: 100, maxCommandLength: 8_000 },
   },
   autopilot: {
     isolation: 'worktree',
     networkPolicy: 'restricted',
-    limits: { maxCalls: 5_000, maxMutations: 2_000, maxFilesPerCall: 150, maxCommandLength: 8_000 },
+    limits: { maxFilesPerCall: 150, maxCommandLength: 8_000 },
   },
 };
 
@@ -147,6 +148,25 @@ function validDate(value: unknown): value is string {
 
 function nonNegativeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && Number(value) >= 0;
+}
+
+/** Retire positive metering, but never convert an explicit zero authorization
+ * into additional authority. These legacy-only fields are not persisted again. */
+function legacyAuthorityRestriction(
+  limits: Partial<CapsuleLimits>, profile: PermissionProfile,
+): WorkspaceCapsule['authorityRestriction'] {
+  const legacy = limits as Record<string, unknown>;
+  for (const key of ['maxCalls', 'maxMutations']) {
+    if (Object.hasOwn(legacy, key) && !nonNegativeInteger(legacy[key])) {
+      throw new Error('Invalid legacy capsule authority settings.');
+    }
+  }
+  if (profile === 'observe' && legacy.maxMutations !== undefined && legacy.maxMutations !== 0) {
+    throw new Error('Observe profile blocks all mutations.');
+  }
+  if (legacy.maxCalls === 0) return 'blocked';
+  if (legacy.maxMutations === 0 && profile !== 'observe') return 'read-only';
+  return undefined;
 }
 
 function pathLikeValues(value: unknown, key = ''): string[] {
@@ -203,14 +223,19 @@ export class WorkspaceCapsuleManager {
     if (!['chatgpt', 'claude', 'generic'].includes(clientCompatibility)) {
       throw new Error(`Unknown client compatibility profile: ${String(clientCompatibility)}`);
     }
-    const limits = { ...defaults.limits, ...(input.limits ?? {}) };
+    if (input.limits && legacyAuthorityRestriction(input.limits, input.profile)) {
+      throw new Error('Legacy zero capsule count settings deny authority; request explicit new owner authorization.');
+    }
+    const limits: CapsuleLimits = {
+      maxFilesPerCall: input.limits?.maxFilesPerCall !== undefined
+        ? input.limits.maxFilesPerCall : defaults.limits.maxFilesPerCall,
+      maxCommandLength: input.limits?.maxCommandLength !== undefined
+        ? input.limits.maxCommandLength : defaults.limits.maxCommandLength,
+    };
     for (const [name, value] of Object.entries(limits)) {
       if (!Number.isInteger(value) || value < 0) {
         throw new Error(`limits.${name} must be a non-negative integer.`);
       }
-    }
-    if (input.profile === 'observe' && limits.maxMutations !== 0) {
-      throw new Error('Observe capsules must have maxMutations=0.');
     }
     const createdAt = new Date();
     const capsule: WorkspaceCapsule = {
@@ -304,6 +329,9 @@ export class WorkspaceCapsuleManager {
       }
     }
 
+    if (capsule.authorityRestriction === 'read-only' && call.mutates) {
+      return { kind: 'deny', capsule, reason: 'Legacy capsule authority permits reads only.' };
+    }
     if (capsule.profile === 'observe' && call.mutates) {
       return { kind: 'deny', capsule, reason: 'Observe profile blocks all mutations.' };
     }
@@ -331,12 +359,6 @@ export class WorkspaceCapsuleManager {
         capsule,
         reason: 'Autopilot capsules cannot execute CRITICAL operations.',
       };
-    }
-    if (capsule.usage.calls >= capsule.limits.maxCalls) {
-      return { kind: 'deny', capsule, reason: 'Capsule call budget exhausted.' };
-    }
-    if (call.mutates && capsule.usage.mutations >= capsule.limits.maxMutations) {
-      return { kind: 'deny', capsule, reason: 'Capsule mutation budget exhausted.' };
     }
     const referencedPaths = [...new Set(pathLikeValues(call.args))];
     const capsuleRoot = canonicalCandidatePath(capsule.workspaceRoot);
@@ -406,14 +428,15 @@ export class WorkspaceCapsuleManager {
   reserve(id: string, mutates: boolean): WorkspaceCapsule {
     const capsule = this.capsules.get(id);
     if (!capsule) throw new Error(`Capsule not found: ${id}`);
-    if (capsule.usage.calls >= capsule.limits.maxCalls) {
-      throw new Error('Capsule call budget exhausted.');
-    }
-    if (mutates && capsule.usage.mutations >= capsule.limits.maxMutations) {
-      throw new Error('Capsule mutation budget exhausted.');
-    }
-    capsule.usage.calls += 1;
-    if (mutates) capsule.usage.mutations += 1;
+    // Recheck the authorization state after asynchronous policy/approval steps.
+    if (capsule.revokedAt) throw new Error('Workspace Capsule has been revoked.');
+    if (Date.parse(capsule.expiresAt) <= Date.now()) throw new Error('Workspace Capsule has expired.');
+    if (capsule.authorityRestriction === 'blocked') throw new Error('Legacy capsule authority requires fresh owner approval.');
+    if (capsule.authorityRestriction === 'read-only' && mutates) throw new Error('Legacy capsule authority permits reads only.');
+    if (capsule.profile === 'observe' && mutates) throw new Error('Observe profile blocks all mutations.');
+    // Telemetry cannot exhaust authority, even if a counter reaches numeric precision.
+    capsule.usage.calls = Math.min(Number.MAX_SAFE_INTEGER, capsule.usage.calls + 1);
+    if (mutates) capsule.usage.mutations = Math.min(Number.MAX_SAFE_INTEGER, capsule.usage.mutations + 1);
     capsule.usage.lastUsedAt = new Date().toISOString();
     this.persist();
     return cloneCapsule(capsule);
@@ -423,6 +446,7 @@ export class WorkspaceCapsuleManager {
     enforcement: CapsuleEnforcement;
     total: number;
     active: number;
+    blocked: number;
     expired: number;
     revoked: number;
   } {
@@ -431,7 +455,10 @@ export class WorkspaceCapsuleManager {
     return {
       enforcement: this.enforcement,
       total: values.length,
-      active: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) > now).length,
+      active: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) > now &&
+        item.authorityRestriction !== 'blocked').length,
+      blocked: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) > now &&
+        item.authorityRestriction === 'blocked').length,
       expired: values.filter((item) => !item.revokedAt && Date.parse(item.expiresAt) <= now).length,
       revoked: values.filter((item) => Boolean(item.revokedAt)).length,
     };
@@ -482,6 +509,9 @@ export class WorkspaceCapsuleManager {
     }
     if (Date.parse(bound.expiresAt) <= Date.now()) {
       return { kind: 'deny', capsule: bound, reason: 'Workspace Capsule has expired.' };
+    }
+    if (bound.authorityRestriction === 'blocked') {
+      return { kind: 'deny', capsule: bound, reason: 'Legacy capsule authority requires fresh owner approval.' };
     }
     return { kind: 'allow', capsule: bound };
   }
@@ -544,17 +574,25 @@ export class WorkspaceCapsuleManager {
       throw new Error('Capsule revocation timestamp is invalid.');
     }
     if (!capsule.limits || typeof capsule.limits !== 'object') throw new Error('Capsule limits are invalid.');
-    for (const [name, limit] of Object.entries(capsule.limits)) {
-      if (!nonNegativeInteger(limit)) throw new Error(`Capsule limit ${name} is invalid.`);
+    const { maxFilesPerCall, maxCommandLength } = capsule.limits;
+    if (!nonNegativeInteger(maxFilesPerCall) || !nonNegativeInteger(maxCommandLength)) {
+      throw new Error('Capsule per-call limits are invalid.');
     }
-    if (capsule.profile === 'observe' && capsule.limits.maxMutations !== 0) {
-      throw new Error('Observe capsule mutation limit is invalid.');
+    // The existing on-disk digest has already been checked. Preserve the grant,
+    // security limits, and usage history; retire the legacy lifetime quota keys.
+    // Absolute denies are authorization, not positive metering. Persist those
+    // as immutable deny-only authority on the next authorized store mutation.
+    if (capsule.authorityRestriction !== undefined &&
+        !['blocked', 'read-only'].includes(capsule.authorityRestriction)) {
+      throw new Error('Capsule authority restriction is invalid.');
     }
+    const restriction = legacyAuthorityRestriction(capsule.limits, capsule.profile);
+    if (restriction === 'blocked' || (restriction === 'read-only' && capsule.authorityRestriction !== 'blocked')) {
+      capsule.authorityRestriction = restriction;
+    }
+    capsule.limits = { maxFilesPerCall, maxCommandLength };
     if (!capsule.usage || !nonNegativeInteger(capsule.usage.calls) || !nonNegativeInteger(capsule.usage.mutations)) {
       throw new Error('Capsule usage counters are invalid.');
-    }
-    if (capsule.usage.calls > capsule.limits.maxCalls || capsule.usage.mutations > capsule.limits.maxMutations) {
-      throw new Error('Capsule usage exceeds its persisted limits.');
     }
     if (capsule.usage.lastUsedAt !== undefined && !validDate(capsule.usage.lastUsedAt)) {
       throw new Error('Capsule last-used timestamp is invalid.');

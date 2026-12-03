@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { browserTools } from '../../src/tools/browser-tools.js';
-import { agentTools } from '../../src/tools/agent-tools.js';
-import { workflowTools } from '../../src/tools/workflow-tools.js';
 import { loadConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { buildRegistry, resolveActiveTools, TASK_PRESETS } from '../../src/tools/index.js';
@@ -9,8 +7,6 @@ import { isolatedFixture } from '../integration/fixtures.js';
 
 describe('browser tool surface', () => {
   const tools = browserTools();
-  const agents = agentTools();
-  const workflows = workflowTools();
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
   it('exposes viewport resizing for responsive UI tests', () => {
@@ -42,41 +38,32 @@ describe('browser tool surface', () => {
     ]);
   });
 
-  it('keeps every browser wrapper inside the 50-tool vibe-lite cap', () => {
+  it('advertises every tool in selected vibe-lite groups without dropping tools by count', () => {
     const config = loadConfig({ projectRoot: isolatedFixture() });
     const registry = buildRegistry(new Container(config));
     const active = resolveActiveTools(registry, { preset: 'vibe-lite' });
 
     expect(active).not.toBeNull();
-    expect(active).toHaveLength(50);
-    for (const tool of [...workflows, ...agents, ...tools]) {
+    expect(active!.length).toBeGreaterThan(50);
+    const selectedGroups = new Set(['workflow', 'agent', 'file', 'search', 'code', 'terminal', 'build', 'git', 'process', 'browser']);
+    const selected = registry.listAll().filter((tool) => selectedGroups.has(tool.group));
+    for (const tool of selected) {
       expect(active, `${tool.name} missing from vibe-lite`).toContain(tool.name);
     }
-    expect(active).toEqual(
-      expect.arrayContaining([
-        'workspace_status',
-        'workspace_activate',
-        'process_start',
-        'process_read',
-        'process_tail',
-        'process_stop',
-        'process_list',
-      ])
-    );
-    expect(active).not.toContain('code_find_implementations');
-    expect(active).not.toContain('code_rename_symbol');
+    expect(active).toEqual(expect.arrayContaining(['workspace_status', 'workspace_activate']));
 
-    // Re-enable one default-disabled tool to force the cap path. The pinned
-    // browser group must still survive intact while the explicit tool is kept.
-    const pressured = resolveActiveTools(registry, {
+    // Explicit enable/disable remains an owner-selected scope, not a count quota.
+    const scoped = resolveActiveTools(registry, {
       preset: 'vibe-lite',
       enabled: ['run_coverage'],
+      disabled: ['file_write'],
     });
-    expect(pressured).toHaveLength(50);
-    expect(pressured).toContain('run_coverage');
-    for (const tool of [...workflows, ...agents, ...tools]) {
-      expect(pressured, `${tool.name} evicted under cap pressure`).toContain(tool.name);
+    expect(scoped).toContain('run_coverage');
+    expect(scoped).not.toContain('file_write');
+    for (const tool of selected.filter((tool) => tool.name !== 'file_write')) {
+      expect(scoped, `${tool.name} evicted`).toContain(tool.name);
     }
+    expect(scoped).not.toContain('db_write');
   });
 
   it('routes the complete browser workflow through the run_ui task preset', () => {

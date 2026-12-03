@@ -58,7 +58,6 @@ export type ChildFailureKind =
   | 'unsupported_protocol_version'
   | 'tools_list_failure'
   | 'tools_list_timeout'
-  | 'tools_list_limit_exceeded'
   | 'tools_list_pagination_cycle'
   | 'request_timeout'
   | 'json_rpc_error'
@@ -96,7 +95,6 @@ export function classifyChildFailureDisposition(kind: ChildFailureKind): ChildFa
       return 'configuration';
     case 'unsupported_protocol_version':
     case 'tools_list_failure':
-    case 'tools_list_limit_exceeded':
     case 'tools_list_pagination_cycle':
     case 'malformed_json_rpc':
       return 'compatibility';
@@ -178,8 +176,6 @@ export interface StdioChildClientOptions {
   inheritEnv?: boolean;
   requestTimeoutMs?: number;
   stderrLimit?: number;
-  maxCatalogTools?: number;
-  maxCatalogPages?: number;
   maxJsonRpcMessageBytes?: number;
   maxStdoutBufferBytes?: number;
   maxPendingRequests?: number;
@@ -192,8 +188,6 @@ export interface StdioChildClientOptions {
 
 const DEFAULT_STDERR_LIMIT = 16 * 1024;
 const DEFAULT_REQUEST_TIMEOUT = 30_000;
-const DEFAULT_MAX_CATALOG_TOOLS = 10_000;
-const DEFAULT_MAX_CATALOG_PAGES = 1_000;
 const DEFAULT_MAX_JSON_RPC_MESSAGE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_STDOUT_BUFFER_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_PENDING_REQUESTS = 256;
@@ -285,9 +279,8 @@ function remediationFor(kind: ChildFailureKind): string {
       return 'Run `folderforge doctor` and inspect the bounded child stderr diagnostic; verify the adapter is not blocked by security software.';
     case 'unsupported_protocol_version':
       return 'Upgrade FolderForge or use a child MCP server that negotiates one of the protocol versions supported by the installed MCP SDK.';
-    case 'tools_list_limit_exceeded':
     case 'tools_list_pagination_cycle':
-      return 'Review the child MCP catalog pagination. FolderForge stopped discovery to avoid an unbounded or cyclic tools/list response.';
+      return 'Review the child MCP catalog pagination. FolderForge stopped discovery to avoid a cyclic tools/list response.';
     case 'request_timeout':
       return 'Retry the operation. FolderForge cancelled the timed-out child request without tearing down unrelated in-flight work.';
     case 'json_rpc_error':
@@ -382,8 +375,6 @@ export class StdioChildClient {
   private transport = emptyTransportStats();
   private readonly requestTimeoutMs: number;
   private readonly stderrLimit: number;
-  private readonly maxCatalogTools: number;
-  private readonly maxCatalogPages: number;
   private readonly maxJsonRpcMessageBytes: number;
   private readonly maxStdoutBufferBytes: number;
   private readonly maxPendingRequests: number;
@@ -400,14 +391,6 @@ export class StdioChildClient {
     this.stderrLimit = positiveSafeInteger(
       options.stderrLimit ?? DEFAULT_STDERR_LIMIT,
       'stderrLimit'
-    );
-    this.maxCatalogTools = positiveSafeInteger(
-      options.maxCatalogTools ?? DEFAULT_MAX_CATALOG_TOOLS,
-      'maxCatalogTools'
-    );
-    this.maxCatalogPages = positiveSafeInteger(
-      options.maxCatalogPages ?? DEFAULT_MAX_CATALOG_PAGES,
-      'maxCatalogPages'
     );
     this.maxJsonRpcMessageBytes = positiveSafeInteger(
       options.maxJsonRpcMessageBytes ?? DEFAULT_MAX_JSON_RPC_MESSAGE_BYTES,
@@ -936,15 +919,25 @@ export class StdioChildClient {
       ? { timeoutMs: timeoutOrOptions }
       : timeoutOrOptions;
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1) {
+      throw new RangeError('timeoutMs must be a positive finite number.');
+    }
+    // Discovery time is bounded as a single operation, including a child
+    // returning endlessly unique cursors. No tool or page count controls access.
+    const deadline = performance.now() + timeoutMs;
     const tools: ChildToolDescriptor[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
 
-    for (let page = 1; ; page += 1) {
+    for (;;) {
+      const remainingMs = Math.ceil(deadline - performance.now());
+      if (remainingMs <= 0) {
+        throw this.requestFailure('tools/list', 'child catalog discovery timed out', { timedOut: true });
+      }
       const res = (await this.request(
         'tools/list',
         cursor === undefined ? {} : { cursor },
-        timeoutMs,
+        remainingMs,
         'tools/list',
         options.signal
       )) as { tools?: unknown; nextCursor?: unknown };
@@ -964,13 +957,6 @@ export class StdioChildClient {
         });
       }
       tools.push(...res.tools);
-      if (tools.length > this.maxCatalogTools) {
-        throw this.failConnection(
-          'tools/list',
-          `child catalog exceeded ${this.maxCatalogTools} tools`,
-          { kind: 'tools_list_limit_exceeded' }
-        );
-      }
       if (res.nextCursor === undefined) return tools;
       if (typeof res.nextCursor !== 'string' || res.nextCursor.length === 0) {
         throw this.failConnection('tools/list', 'tools/list returned an invalid nextCursor.', {
@@ -981,13 +967,6 @@ export class StdioChildClient {
         throw this.failConnection('tools/list', `tools/list repeated cursor: ${res.nextCursor}`, {
           kind: 'tools_list_pagination_cycle',
         });
-      }
-      if (page >= this.maxCatalogPages) {
-        throw this.failConnection(
-          'tools/list',
-          `child catalog exceeded ${this.maxCatalogPages} pages`,
-          { kind: 'tools_list_limit_exceeded' }
-        );
       }
       seenCursors.add(res.nextCursor);
       cursor = res.nextCursor;

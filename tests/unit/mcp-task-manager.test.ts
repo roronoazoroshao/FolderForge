@@ -109,6 +109,38 @@ describe('McpTaskManager', () => {
     expect(persisted).toMatch(/"argsSha256": "[a-f0-9]{64}"/);
   });
 
+  it('permits new tasks with a retained history exceeding the former record count cap', async () => {
+    const project = root();
+    const directory = join(project, '.folderforge', 'mcp-tasks');
+    mkdirSync(directory, { recursive: true });
+    const now = new Date().toISOString();
+    for (let index = 0; index < 1000; index += 1) {
+      const taskId = `task_history_${index}`;
+      writeFileSync(join(directory, `${taskId}.json`), JSON.stringify({
+        schemaVersion: 1,
+        task: { taskId, status: 'completed', ttl: 60_000, createdAt: now, lastUpdatedAt: now, pollInterval: 1000 },
+        ownerId: owner.id, tool: 'demo', argsSha256: '0'.repeat(64),
+        argsSummary: {}, hasOutputSchema: false, result: { ok: true },
+      }));
+    }
+    const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));
+    const created = await manager.createToolTask({
+      registry: registry(async () => ({ ok: true })),
+      principal: owner, tool: 'demo', args: {},
+    });
+    expect(await terminal(manager, created.taskId)).toMatchObject({ status: 'completed' });
+    expect(manager.get('task_history_0', owner)).toMatchObject({ status: 'completed' });
+    expect(() => manager.get('task_history_0', stranger)).toThrow(/not owned/i);
+    let count = 0;
+    let cursor: string | undefined;
+    do {
+      const page = manager.list(owner, cursor);
+      count += page.tasks.length;
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(count).toBe(1001);
+  });
+
   it('binds task status, result, and cancellation to the creating principal', async () => {
     const project = root();
     const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));

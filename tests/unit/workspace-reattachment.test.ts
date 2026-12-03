@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { FleetManager } from '../../src/provisioner/fleet-manager.js';
 import { TrustedHostStore } from '../../src/operator/trusted-host-store.js';
 import { TrustedHostConsentService } from '../../src/operator/trusted-host-consent.js';
+import type { FleetProfileTuple } from '../../src/operator/trusted-host-scope.js';
 import { WorkspaceContextResolver } from '../../src/workspace/workspace-context.js';
 import { agentPrincipalFromCredential } from '../../src/core/principal.js';
 
@@ -14,7 +16,7 @@ const tuple = { toolsPreset: 'full', policyMode: 'danger', terminalExecution: 't
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-function fixture(authMode: 'token' | 'api-key' = 'token', failAudit = false) {
+function fixture(authMode: 'token' | 'api-key' = 'token', failAudit = false, profile: FleetProfileTuple = tuple) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ff-reattach-')));
   roots.push(root);
   const project = join(root, 'project');
@@ -35,10 +37,10 @@ function fixture(authMode: 'token' | 'api-key' = 'token', failAudit = false) {
     } });
   fleet.bindTrustedHostConsent(service);
   const id = created.instance.id;
-  const request = service.requestProfile(id, tuple, owner);
+  const request = service.requestProfile(id, profile, owner);
   const pending = store.readPending(request.requestId)!;
   store.consumeLocalApproval(pending.requestId, pending.scopeHash);
-  fleet.updateProfileAtomically(id, tuple, service);
+  fleet.updateProfileAtomically(id, profile, service);
   const principal = agentPrincipalFromCredential(created.apiKey ?? created.token);
   const resolver = new WorkspaceContextResolver(fleet, service);
   return { root, project, destination, fleet, store, service, id, pending, principal, resolver,
@@ -72,6 +74,50 @@ describe.skipIf(process.platform === 'win32')('owner-approved workspace reattach
     expect(() => h.resolver.bind(h.id, h.principal)).toThrow('WORKSPACE_CREDENTIAL_REQUIRED');
     const principal = agentPrincipalFromCredential(result.credential);
     expect(h.resolver.resolve(h.resolver.bind(h.id, principal), principal).canonicalRoot).toBe(h.destination);
+  });
+
+  it('rejects a legacy vibe-lite grant before any reattachment fencing, then accepts fresh owner authority', () => {
+    const profile = { ...tuple, toolsPreset: 'vibe-lite' };
+    const h = fixture('token', false, profile);
+    const { vibeLiteSurfaceRevision: _legacy, ...identity } = h.pending.identity;
+    const oldHash = createHash('sha256').update(JSON.stringify([
+      'folderforge-trusted-host-scope-v2',
+      identity.installationId, identity.serviceUid, identity.instanceId,
+      identity.workspaceRealpath, identity.authMode, identity.revocationGeneration,
+      profile.toolsPreset, profile.policyMode, profile.terminalExecution, identity.workspaceFingerprint,
+    ])).digest('hex');
+    const legacyId = 'req_legacy-vibe-reattach';
+    const operatorRoot = join(h.root, 'operator');
+    writeFileSync(join(operatorRoot, 'pending', legacyId + '.json'), JSON.stringify({
+      ...h.pending, identity, requestId: legacyId, scopeHash: oldHash, consumedAt: h.pending.createdAt,
+    }), { mode: 0o600 });
+    writeFileSync(join(operatorRoot, 'grants', oldHash + '.json'), JSON.stringify({
+      schemaVersion: 1, requestId: legacyId, instanceId: h.id, scopeHash: oldHash,
+      tuple: profile, identity, approvedAt: h.pending.createdAt,
+    }), { mode: 0o600 });
+    expect(h.store.readGrantByScope(oldHash)?.requestId).toBe(legacyId);
+    const fleetState = join(h.root, '.folderforge', 'fleet.json');
+    const fleetConfig = join(h.root, '.folderforge', 'fleet', h.id + '.yaml');
+    const stateBefore = readFileSync(fleetState, 'utf8');
+    const configBefore = readFileSync(fleetConfig, 'utf8');
+    renameSync(h.project, h.destination);
+
+    expect(() => h.service.reattachAuthenticatedDashboard(h.id, legacyId, h.destination, owner))
+      .toThrow('CONSENT_GRANT_UNAVAILABLE');
+    expect(h.store.readGrantByScope(oldHash)?.requestId).toBe(legacyId);
+    expect(h.store.currentRevocationGeneration(identity)).toBe(identity.revocationGeneration);
+    expect(readFileSync(fleetState, 'utf8')).toBe(stateBefore);
+    expect(readFileSync(fleetConfig, 'utf8')).toBe(configBefore);
+    expect(new FleetManager(h.root).get(h.id)).toMatchObject({ projectPath: h.project });
+    expect(new FleetManager(h.root).get(h.id).workspaceReattached).toBeUndefined();
+
+    const attached = h.reattach();
+    expect(attached.instance).toMatchObject({ id: h.id, projectPath: h.destination, workspaceReattached: true });
+    expect(h.service.resolveWorkspaceGrant(h.id, profile, true)).toMatchObject({
+      grantId: attached.grantId, grantRevision: identity.revocationGeneration + 1,
+    });
+    expect(h.store.readGrantByScope(oldHash)).toBeNull();
+    expect(readFileSync(join(h.destination, 'sentinel'), 'utf8')).toBe('same directory');
   });
 
   it('does not adopt a newer independent revoke while creating fresh authority', () => {

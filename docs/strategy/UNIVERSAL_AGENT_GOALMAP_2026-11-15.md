@@ -1,8 +1,8 @@
 # FolderForge — Universal Agent Work Environment GOAL MAP
 
-**Decision:** owner-approved product direction 2026-11-15; revised 2026-12-03 after owner vision audit. **Source baseline:** main@eb8467c23298844c38f7116290e4b96500b62ba6 (PR #254). **Status:** product design target, not implementation certification, release approval or permission to mutate a live host. Prior revisions and evidence remain in Git.
+**Decision:** owner-approved product direction 2026-11-15; revised 2026-12-03 after owner vision audit. **Source baseline:** main@ac531e5062067da0a3013b5e4bd21b4d97e76751 (PR #258; P0 design revision). **Status:** product design target, not implementation certification, release approval or permission to mutate a live host. Prior revisions and evidence remain in Git.
 
-> **North Star:** The Universal Body for Any AI Agent.
+> **North Star:** The Universal Body for Any AI Agent — Free, Unlimited, Full Access.
 >
 > **Any brain · Any supported tool · Any owner-authorized workflow · Observe → Act → Verify → Improve.**
 
@@ -18,12 +18,12 @@ The AI agent is the brain; FolderForge provides the eyes, hands, senses, tools a
 
 Primary personas: developer, solo maker, digital artist and game developer using ChatGPT/Claude or another compatible client. Additional isolated principals and teams are supported progressively, not a prerequisite for one owner using their own workstation.
 
-## 2. Free & Full Access contract
+## 2. Free, Unlimited & Full Access contract
 
-- FolderForge is Apache-2.0, self-hosted and intended to remain free with no FolderForge paywall, premium tool tier, per-call charge or artificially imposed per-window/day tool quota on the owner-authorized Full Access profile. The target applies across all granted tools, including browser, build, creative and game tools, not only terminal. Not an implemented behavior claim.
+- FolderForge is Apache-2.0 and self-hosted: no FolderForge paywall, premium tier, feature gate based on usage, artificial usage budget, count quota, or total inventory cap in **any** runtime profile. Owner-authorized tools must not stop working after a number of calls, requests, sessions, executions or tasks; workspaces, projects, Fleet/agent instances, tools and inventory entries are not subject to an artificial cardinality ceiling. P0 removes the mechanism and management surfaces entirely, not by setting higher values or adding bypasses. This is an architectural requirement; evidence of implementation and integration belongs to the P0 receipt.
 - Signed authenticated owner creates a Fleet and grants access to the selected workspace; use the existing one-click trusted-host Danger flow by default for this explicitly authorized owner scenario. No separate routine enable-AI or per-tool approval loop for ordinary already-authorized actions. A caller cannot self-grant, change scope or impersonate the owner.
 - Full Access means all installed, supported and granted capabilities, subject to actual OS permissions, provider terms, tool protocol, hard security boundaries, audit, cancellation and revocation. Typed API targets remain grant-checked; direct arbitrary subprocesses can reach resources accessible to their service UID. A cwd/path policy is not a subprocess sandbox; the owner knowingly trusts that UID, and hard filesystem/process/network isolation requires a verified capsule. It does not mean unconditional root, access to other principals' secrets, unsafe public exposure or removing containment. No silent narrowing of features: surface reasons for denied/unavailable/degraded tools.
-- Resource safety (CPU/RAM/disk/ports, finite transport payload, process cancellation and operator-configured capacity limits) is distinct from artificial tool-call quotas. Keep finite request/output sizes and safe process lifecycle; provide managed long-running jobs, pagination and artifacts so normal work can continue. Owner-configured limits are explicit; no hidden commercial throttling.
+- Resource safety (actual CPU/RAM/disk/ports, finite transport payload, process cancellation, bounded in-flight queues and enforceable resource ceilings) is distinct from arbitrary usage or inventory counts. Preserve protocol, resource and integrity protections with truthful overload/failure reasons; use pagination or streaming to discover every authorized inventory entry. No hidden commercial throttling, renamed quota or resource-count gate.
 - Models, chat-provider connectivity, licensed applications, third-party APIs, servers, storage and GPU may have their own eligibility, costs or limits. No promise to override them. Prefer free/local tools: Playwright, Blender, Godot, Krita, Inkscape, GIMP; commercial adapters optional.
 
 ## 3. Outcome map — from goal to proof
@@ -58,7 +58,7 @@ Primary personas: developer, solo maker, digital artist and game developer using
 | Creative golden workflow | Real Blender .blend + inspected mesh/material, render, visible feedback revision, re-open/export .glb; then import and playtest in Godot |
 | 2D creative output | Native layered/vector source plus rendered/exported asset and editable revision; distinguish procedural vs external generation |
 | Desktop operation | Real authorized local/headless display, window selection, input and after-action screenshot; wrong-window/unauthorized access denied |
-| Free Full Access | Repeated authorized calls beyond legacy window/day limits across eligible groups, without billing/premium gating; denied scopes and resource controls still work |
+| Free, Unlimited, Full Access | P0 regression proof of removal of artificial calls/requests/session/project/tool/inventory quotas and quota management; UA-019 separately demonstrates actual external-agent use across installed and granted groups without premium gating; denied scopes and resource constraints still work |
 | Independent slots | 2 then 10 authenticated principals, OS-isolated writable roots/process/net/secrets, fairness/capacity evidence |
 | Production readiness | Exact source/artifact/process, backup restore, canary/rollback and owner authorization; C0 operational risks tracked independently |
 

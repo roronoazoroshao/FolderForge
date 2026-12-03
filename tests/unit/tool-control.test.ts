@@ -4,7 +4,7 @@ import type { ToolCallControl, ToolContext } from '../../src/core/types.js';
 
 /**
  * Minimal fake container: the protocol-control plumbing (P4/P6/P8) does not
- * touch policy/audit/rate-limit semantics, so we stub just enough of the
+ * touch policy/audit semantics, so we stub just enough of the
  * container surface that ToolRegistry.call() reads. Everything is permissive
  * and records nothing, which keeps the test focused on `control` propagation.
  */
@@ -13,7 +13,6 @@ function fakeContainer() {
     config: {},
     projectRoot: () => '/tmp',
     audit: { record() {} },
-    rateLimiter: { hit: () => ({ allowed: true }) },
     policy: {
       evaluate: () => ({ kind: 'allow' as const }),
       command: { classify: () => ({ risk: 'LOW' as const }) },

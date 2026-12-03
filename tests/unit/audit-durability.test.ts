@@ -72,7 +72,6 @@ function registryFor(
     config: { audit: auditConfig() },
     projectRoot: () => root,
     audit,
-    rateLimiter: { hit: () => ({ allowed: true }) },
     policy: {
       evaluate: () => ({ kind: "allow" as const }),
       command: { classify: () => ({ risk: "LOW" as const }) },

@@ -14,8 +14,6 @@ import { PNG } from 'pngjs';
 import type { ArtifactStorePort } from '../evidence/ports.js';
 
 const DEFAULT_MAX_ARTIFACT_BYTES = 20 * 1024 * 1024;
-const DEFAULT_MAX_TOTAL_BYTES = 500 * 1024 * 1024;
-const DEFAULT_MAX_ARTIFACTS = 1000;
 const ARTIFACT_ID = /^art_([a-f0-9]{64})$/;
 
 export interface ArtifactMetadata {
@@ -47,8 +45,6 @@ export interface ArtifactComparison {
 
 export interface ArtifactStoreOptions {
   maxArtifactBytes?: number;
-  maxTotalBytes?: number;
-  maxArtifacts?: number;
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {
@@ -81,8 +77,6 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
   private readonly objectsDir: string;
   private readonly metadataDir: string;
   private readonly maxArtifactBytes: number;
-  private readonly maxTotalBytes: number;
-  private readonly maxArtifacts: number;
 
   constructor(projectRoot: string, options: ArtifactStoreOptions = {}) {
     this.root = join(projectRoot, '.folderforge', 'artifacts');
@@ -93,12 +87,6 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
       DEFAULT_MAX_ARTIFACT_BYTES,
       'maxArtifactBytes'
     );
-    this.maxTotalBytes = positiveInteger(
-      options.maxTotalBytes,
-      DEFAULT_MAX_TOTAL_BYTES,
-      'maxTotalBytes'
-    );
-    this.maxArtifacts = positiveInteger(options.maxArtifacts, DEFAULT_MAX_ARTIFACTS, 'maxArtifacts');
   }
 
   put(
@@ -119,13 +107,6 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
     const id = `art_${sha256}`;
     const existing = this.tryMetadata(id);
     if (existing) return existing;
-
-    const current = this.list();
-    const totalBytes = current.reduce((sum, artifact) => sum + artifact.bytes, 0);
-    if (current.length >= this.maxArtifacts) throw new Error('Artifact count quota exceeded.');
-    if (totalBytes + data.byteLength > this.maxTotalBytes) {
-      throw new Error('Artifact total byte quota exceeded.');
-    }
 
     mkdirSync(this.objectsDir, { recursive: true, mode: 0o700 });
     mkdirSync(this.metadataDir, { recursive: true, mode: 0o700 });
@@ -154,13 +135,17 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
   list(limit = 100, offset = 0): ArtifactMetadata[] {
     const safeLimit = Math.max(0, Math.min(1000, Math.trunc(limit)));
     const safeOffset = Math.max(0, Math.trunc(offset));
+    return this.allMetadata()
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+      .slice(safeOffset, safeOffset + safeLimit);
+  }
+
+  private allMetadata(): ArtifactMetadata[] {
     if (!existsSync(this.metadataDir)) return [];
     return readdirSync(this.metadataDir)
       .filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
       .map((name) => this.readMetadataFile(join(this.metadataDir, name)))
-      .filter((value): value is ArtifactMetadata => value !== null)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
-      .slice(safeOffset, safeOffset + safeLimit);
+      .filter((value): value is ArtifactMetadata => value !== null);
   }
 
   metadata(id: string): ArtifactMetadata {
@@ -312,13 +297,11 @@ export class ArtifactStore implements ArtifactStorePort<ArtifactMetadata> {
     if (process.platform !== 'win32' && existsSync(this.root)) chmodSync(this.root, 0o700);
   }
 
-  stats(): { count: number; bytes: number; maxArtifacts: number; maxTotalBytes: number } {
-    const artifacts = this.list(1000, 0);
+  stats(): { count: number; bytes: number } {
+    const artifacts = this.allMetadata();
     return {
       count: artifacts.length,
       bytes: artifacts.reduce((sum, item) => sum + item.bytes, 0),
-      maxArtifacts: this.maxArtifacts,
-      maxTotalBytes: this.maxTotalBytes,
     };
   }
 }

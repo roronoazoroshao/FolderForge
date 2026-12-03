@@ -20,7 +20,6 @@ interface TunnelHarness {
 async function startHarness(): Promise<TunnelHarness> {
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-tunnels-'));
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const registry = buildRegistry(container);

@@ -33,8 +33,8 @@ export function distributedTools(): ToolDefinition[] {
           args: { type: 'object', additionalProperties: true },
           idempotencyKey: { type: 'string', maxLength: 256 },
           replayPolicy: { type: 'string', enum: ['idempotent', 'no-replay'], default: 'no-replay' },
-          requiredCapabilities: { type: 'array', maxItems: 32, items: { type: 'string' } },
-          inputArtifacts: { type: 'array', maxItems: 64, items: { type: 'string', pattern: '^art_[a-f0-9]{64}$' } },
+          requiredCapabilities: { type: 'array', items: { type: 'string' } },
+          inputArtifacts: { type: 'array', items: { type: 'string', pattern: '^art_[a-f0-9]{64}$' } },
         },
         required: ['tool', 'args'],
       },
@@ -78,15 +78,15 @@ export function distributedTools(): ToolDefinition[] {
     }),
     defineTool({
       name: 'distributed_job_list',
-      description: 'List recent durable distributed jobs without decrypted payloads.',
+      description: 'Page through durable distributed jobs without decrypted payloads.',
       group: 'distributed',
       mutates: false,
       risk: 'LOW',
-      inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 1000 } } },
+      inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 1000 }, offset: { type: 'integer', minimum: 0, default: 0 } } },
       outputSchema: objectOutput,
       handler: async (args, ctx) => ({
         ok: true,
-        data: { jobs: ctx.container.distributed.listJobs(Number(args.limit ?? 100)) },
+        data: { jobs: ctx.container.distributed.listJobs(Number(args.limit ?? 100), Number(args.offset ?? 0)) },
       }),
     }),
     defineTool({
@@ -155,7 +155,7 @@ export function distributedTools(): ToolDefinition[] {
         type: 'object',
         properties: {
           name: { type: 'string', maxLength: 128 },
-          capabilities: { type: 'array', maxItems: 32, items: { type: 'string' } },
+          capabilities: { type: 'array', items: { type: 'string' } },
           publicKeyPem: { type: 'string', maxLength: 16384 },
           tokenTtlMs: { type: 'integer', minimum: 1000, maximum: 900000 },
         },

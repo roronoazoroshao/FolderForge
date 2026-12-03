@@ -1,5 +1,7 @@
 # Source-only changes since v3.2.4 — NOT A PUBLISHED RELEASE
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 This is a **draft for root `CHANGELOG.md`** constrained to `docs/` for Phases 0–4. The package source version is still `3.2.4` (`package.json:2-3`); no npm publish, tag, provenance attestations or production deployment is implied.
 
 ## [Unreleased] — source integrated Nov 6–10, 2026

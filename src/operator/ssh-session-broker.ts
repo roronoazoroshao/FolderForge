@@ -86,8 +86,10 @@ export class SshSessionBroker implements SshHelperBroker {
     if (!['ssh-remote-exec', 'local-operator-launch'].includes(source)) {
       throw new Error('INVALID_OPERATOR_PROOF_SOURCE');
     }
-    if (this.leases.size >= 128) {
-      throw new Error('SSH_SESSION_CAPACITY_EXCEEDED');
+    // Reclaim only expired authority, not live leases to enforce an arbitrary count.
+    const now = this.now();
+    for (const [leaseId, lease] of this.leases) {
+      if (lease.expiresAt <= now) this.revokeLease(leaseId);
     }
     const secret = randomBytes(32).toString('base64url');
     const leaseId = randomUUID();

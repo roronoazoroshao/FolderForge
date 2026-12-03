@@ -7,7 +7,7 @@
 
 FolderForge already had path policy, approvals, workflows, HTTP identity, and
 checkpoint artifacts, but no single server-owned object bound workspace,
-principal/session, permission profile, budgets, expiry, revocation, isolation,
+principal/session, permission profile, per-call safety protections, expiry, revocation, isolation,
 and task evidence. A profile label without runtime worktree proof would be easy
 to bypass, and applying task output directly onto a dirty workspace could destroy
 user work.

@@ -53,7 +53,6 @@ function freshRoot(prefix: string): string {
 function buildSandboxedRegistry(root: string, sandbox: Record<string, unknown>) {
   const config = defaultConfig(root);
   config.policy.defaultMode = 'danger';
-  config.rateLimit.enabled = false;
   config.terminal.sandbox = sandbox as unknown as typeof config.terminal.sandbox;
   return buildRegistry(new Container(config));
 }
@@ -102,7 +101,6 @@ describe('danger command execution never falls back to the host', () => {
   it('denies shell_exec in danger without a container sandbox and runs nothing on the host', async () => {
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
-    config.rateLimit.enabled = false;
     const registry = buildRegistry(new Container(config));
 
     const marker = join(root, 'host-ran.txt');
@@ -116,7 +114,6 @@ describe('danger command execution never falls back to the host', () => {
   it('denies process_start in danger without a container sandbox and starts nothing', async () => {
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
-    config.rateLimit.enabled = false;
     const registry = buildRegistry(new Container(config));
 
     const marker = join(root, 'host-proc.txt');
@@ -147,7 +144,6 @@ describe('danger command execution never falls back to the host', () => {
   it('keeps hard-deny precedence when the trusted-host escape hatch is enabled', async () => {
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
-    config.rateLimit.enabled = false;
     config.terminal.sandbox = { mode: 'process', requireInDanger: false };
     const registry = buildRegistry(new Container(config));
 

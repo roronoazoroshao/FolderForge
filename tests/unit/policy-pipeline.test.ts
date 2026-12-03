@@ -4,7 +4,7 @@ import { Container } from '../../src/runtime/container.js';
 import { buildRegistry } from '../../src/tools/index.js';
 import type { PolicyMode } from '../../src/core/types.js';
 import { TS_FIXTURE } from '../integration/fixtures.js';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,7 +13,7 @@ import { join } from 'node:path';
  *
  * Exercises the full decision path that runs on every `registry.call()`:
  * risk classification -> mode gating (readonly/safe/dev/danger) -> approval
- * queue (creation, once vs session scope) -> rate-limit interaction -> audit
+ * queue (creation, once vs session scope) -> audit
  * recording. Unit-level behavior of each policy lives in its own test file;
  * this file proves they compose correctly through the registry.
  */
@@ -55,11 +55,6 @@ function setup(mode: PolicyMode, allowHostDangerTerminal = false) {
   container.policy.setMode(mode);
   const registry = buildRegistry(container);
   return { container, registry };
-}
-
-function dailyCount(container: Container, tool: string): number {
-  const row = container.rateLimiter.snapshot().find((r) => r.tool === tool);
-  return row ? row.dailyCount : 0;
 }
 
 describe('policy pipeline: mode gating', () => {
@@ -188,7 +183,7 @@ describe('policy pipeline: shell_exec runtime risk classification', () => {
   });
 });
 
-describe('policy pipeline: audit + rate-limit interaction', () => {
+describe('policy pipeline: audit and prohibited side effects', () => {
   it('records a tool_call and a terminal event for an allowed call', async () => {
     const { container, registry } = setup('safe');
     await registry.call('workspace_status', {});
@@ -204,18 +199,25 @@ describe('policy pipeline: audit + rate-limit interaction', () => {
     expect(events).toContain('policy_deny');
   });
 
-  it('denied calls do not consume rate-limit quota', async () => {
+  it('denied calls do not execute or produce a success audit event', async () => {
     const { container, registry } = setup('readonly');
-    const before = dailyCount(container, 'file_write');
-    await registry.call('file_write', { path: 'x.txt', content: 'hi' });
-    expect(dailyCount(container, 'file_write')).toBe(before);
+    const result = await registry.call('file_write', { path: 'x.txt', content: 'hi' });
+    expect(result.execution).toBe('not_started');
+    expect(existsSync(join(container.projectRoot(), 'x.txt'))).toBe(false);
+    expect(container.audit.recent(20)).not.toContainEqual(expect.objectContaining({
+      type: 'tool_result', tool: 'file_write',
+    }));
   });
 
-  it('approval-gated calls do not consume rate-limit quota', async () => {
+  it('approval-gated calls do not execute or produce a success audit event', async () => {
     const { container, registry } = setup('safe');
-    const before = dailyCount(container, 'file_delete');
-    await registry.call('file_delete', { path: 'src/calculator.ts' });
-    expect(dailyCount(container, 'file_delete')).toBe(before);
+    const result = await registry.call('file_delete', { path: 'src/calculator.ts' });
+    expect(result.execution).toBe('not_started');
+    expect(result.approvalId).toBeDefined();
+    expect(existsSync(join(container.projectRoot(), 'src/calculator.ts'))).toBe(true);
+    const events = container.audit.recent(20);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'approval_request', tool: 'file_delete' }));
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'tool_result', tool: 'file_delete' }));
   });
 });
 

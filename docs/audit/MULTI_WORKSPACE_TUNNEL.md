@@ -1,5 +1,7 @@
 # One tunnel, many child workspaces — concurrency and isolation audit
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 **Snapshot:** `main@8c00b15ff7d34dedfd8f50e46066ad0a3defc23c`, source audit 2026-11-10. **Later status:** owner approved F14/F15 MVP source work (2026-11-10); see [Draft PR #156](https://github.com/roronoazoroshao/FolderForge/pull/156) and [Draft PR #157](https://github.com/roronoazoroshao/FolderForge/pull/157). Neither is merged or deployed. No real public tunnel, production traffic, credentials, request payloads, or live process were inspected. This is a **design-level confirmed shared-state weakness** plus **[UNVERIFIED]** real-world impact/performance. The 11 existing targeted multi-project/MCP protocol tests passed; they are not a concurrent different-workspace guarantee.
 
 ## User scenario and boundary

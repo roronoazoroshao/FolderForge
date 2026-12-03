@@ -48,7 +48,6 @@ export const TOOL_RISK: Record<string, RiskLevel> = {
   workspace_route: 'LOW',
   policy_get: 'LOW',
   policy_explain: 'LOW',
-  policy_ratelimits: 'LOW',
   audit_recent: 'LOW',
   memory_list: 'LOW',
   memory_read: 'LOW',

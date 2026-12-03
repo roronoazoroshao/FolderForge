@@ -5,7 +5,7 @@ Baseline `main@8c00b15`. **Do not** paste actual tokens, signing URLs, env value
 ## Precedence and defaults
 1. CLI explicit config/project arguments, then `FOLDERFORGE_CONFIG`, then `folderforge.yaml` / `.folderforge.yaml` / `.folderforge/config.yaml` in the project; first existing config is merged with defaults (`src/runtime/config.ts:312-339`). YAML parse failure logs a warning and defaults are used (`src/runtime/config.ts:327-334`).
 2. Environment overrides and HTTP-auth defaults are applied **after** file config (`src/runtime/config.ts:339-340`).
-3. Defaults include stdio, HTTP loopback `127.0.0.1:7331`, Dashboard `127.0.0.1:7332`, project-only allowed root, `safe` policy, approvals and quota (`src/runtime/config.ts:202-267`).
+3. Defaults include stdio, HTTP loopback `127.0.0.1:7331`, Dashboard `127.0.0.1:7332`, project-only allowed root, `safe` policy and approvals (`src/runtime/config.ts:202-267`).
 4. The Dashboard owner flow and managed Control CLI use a **per-project** state; `--project` must be explicit in automation (`README.md:145-149`; `src/control/cli.ts:1350`).
 
 ## User-facing environment variables, exact source references
@@ -51,16 +51,22 @@ Complete **static** environment reference covering 38 tracked source/script name
 | Audit | `best-effort`; require high risk/auth HTTP | `src/runtime/config.ts:230-234` |
 | Capsule enforcement | `optional` | `src/runtime/config.ts:235-239` |
 | Terminal sandbox mode | `process`; require sandbox in danger | `src/runtime/config.ts:240-248` |
-| Tool call default | 60 calls / 10s | `src/runtime/config.ts:255-259` |
-| `shell_exec` | 20 calls / 10s, 1000/day | `src/runtime/config.ts:260-266` |
 | Optional child servers | Serena, Playwright, Desktop Commander, Godot disabled by default | `src/runtime/config.ts:274-278` |
-| D1 Configuration inventory | **4 allowlisted read-only descriptors**, source provenance unknown | `src/operator/config-descriptors.ts:4-60` |
-| D2 Web quota editor | Only parent `shell_exec` and three bounded integer values; revision required | `src/operator/rate-limit-settings.ts:20-30,51-55,184-196` |
 
-**Critical caveat:** the Dashboard does not expose a generic editable configuration object. No settings UI action grants OS root or bypasses owner auth (`src/operator/config-descriptors.ts:18-24`; `src/operator/rate-limit-settings.ts:64-70`).
+**Critical caveat:** the Dashboard does not expose a generic editable configuration object. No settings UI action grants OS root or bypasses owner auth. Only the existing typed runtime/owner settings and security controls remain supported.
+
+## P0 usage-control retirement and migration
+
+Legacy `rateLimit` YAML configuration and `.folderforge/rate-limit-settings.json` (including any stale lock) are no longer used by the source runtime. Old files remain untouched; they do not prevent startup or authorize broader access. The quota-only Dashboard Settings inventory and its four `/operator/config*` routes are removed, as is the agent quota-report tool. No configuration flag restores the retired mechanism. Do not delete or overwrite project data to migrate. Old audit evidence is preserved.
+
+Legacy multi-project manifest request-window/count and worker/session-count settings are ignored; see [gateway configuration](multi-project-gateway.md). Capsule lifetime call and mutation counters are non-gating telemetry, not configured budgets. Legacy zero-call authority migrates to immutable blocked authorization, and zero-mutation to read-only authorization (Observe already denies mutations); fresh owner approval is required to widen the scope. Positive former count budgets are fully retired; see [Workspace Capsules](workspace-capsules.md). Per-message size, operation timeout, actual in-flight resource capacity and owner security controls are not cumulative quotas.
+
+Existing Trusted Host `vibe-lite` owner grants require fresh signed approval of the widened capability surface; audit/revocation records remain readable. No automatic owner grant expansion.
+
+This section documents the P0 source contract; verify the associated final integration receipt before upgrading a real host.
 
 ## Configuration lifecycle and safe verification
 - Use `folderforge --project <dir> --stdio` or `folderforge control start --project <dir> --auth token --no-open`; do not assume running services pick up a changed config automatically (`src/main.ts:98-155`; `src/control/cli.ts:1350`; `README.md:23-61`).
-- Inspect `GET /operator/config` and `GET /operator/config/quota` with authenticated owner credentials; validate/revise via `POST /operator/config/validate` and `POST /operator/config/apply`, **only** for bounded quota (`src/dashboard/server.ts:2899-2972`).
+- Inspect the effective typed terminal settings through the authenticated `GET /runtime/settings`; update only supported fields through the corresponding POST endpoint. See [Mission Control](mission-control.md).
 - Never put a signed Dashboard link in shell history, logs, screenshots, or public docs (`README.md:31-36`).
 - For production, verify actual process identity and host access separately; `docs/r14-kernel-registry-fence-migration.md:40-72` is the migration contract, not a run command.

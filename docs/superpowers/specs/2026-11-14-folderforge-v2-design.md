@@ -1,5 +1,7 @@
 # FolderForge v2 — Product & Architecture Specification
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 > **Strategic supersession (2026-11-15):** Retain as historical draft/contracts inventory. Owner-approved new reference is [Universal Agent Work Environment Spec](2026-11-15-universal-agent-work-environment-design.md); do not infer new runtime implementation or merge approval.
 
 **North Star:** [Vision 2027–2030](../../strategy/FOLDERFORGE_NORTH_STAR_2027_2030.md) · **Plan:** [Implementation Plan](../plans/2026-11-14-folderforge-v2-implementation.md) · **Task ledger:** [33 nhiệm vụ](../../../tasks/todo.md).

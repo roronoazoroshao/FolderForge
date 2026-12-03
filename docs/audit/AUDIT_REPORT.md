@@ -1,5 +1,7 @@
 # FolderForge — evidence-first engineering audit
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 Baseline: `main@8c00b15ff7d34dedfd8f50e46066ad0a3defc23c` (2026-11-10). Read-only source inspection, exact-baseline local tests, and documentation-only changes in `chore/audit-and-docs`. This is **not** a production security assessment or a deployment.
 
 ## Scope / assumptions

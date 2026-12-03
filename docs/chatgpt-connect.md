@@ -249,6 +249,24 @@ path.
 | `folderforge chatgpt prune-dcr`                      | Preview stale duplicate ChatGPT DCR clients without deleting remote Auth0 applications        |
 | `folderforge chatgpt prune-dcr --yes`                | Irreversibly delete only the reviewed safe candidates and verify the application count drops  |
 
+If an external ChatGPT MCP client limits the advertised tool list, explicitly
+choose the [adaptive surface](adaptive-surface.md). This addresses the
+external client's listing/context constraint without a FolderForge count
+ceiling, silent tool trimming, automatic profile downgrade or approval bypass:
+
+```bash
+folderforge connect chatgpt --quick --tools-preset adaptive
+folderforge connect chatgpt --secure --tools-preset adaptive
+folderforge connect chatgpt --openai-tunnel --tools-preset adaptive
+```
+
+Review the selected profile and actual capabilities. Existing generated OAuth
+configuration that selects `adaptive` is preserved on reconnect unless the
+owner explicitly changes it. Pass the flag explicitly on subsequent
+OpenAI-tunnel runs. Legacy profile defaults remain unchanged. These source
+configuration paths are not proof an external ChatGPT client actually
+connected; UA-006/019 still need a real verified client receipt.
+
 Useful lifecycle options:
 
 ```text
@@ -265,7 +283,7 @@ Useful lifecycle options:
 --profile safe|developer|full runtime profile persisted into generated YAML
 --full-access                 shortcut for full profile
 --policy <mode>               readonly|safe|dev|danger
---tools-preset <id>           vibe|vibe-lite|readonly|full|godot
+--tools-preset <id>           vibe|vibe-lite|readonly|full|godot|adaptive
 --adapters <list>             enabled child adapters
 --dashboard                   enable the local dashboard
 --dashboard-port <number>     dashboard port; default 7332
@@ -381,7 +399,7 @@ be shared by another environment or client.
 | `TOKEN_EXCHANGE_FAILED`                     | Review Auth0 logs for callback, PKCE, consent, resource, and refresh-token policy errors. Tokens are never written to FolderForge logs.                        |
 | `invalid_token` from `/mcp`                 | Check exact issuer, signature/key ID, asymmetric algorithm, expiry/not-before, and `aud` equal to the full public MCP URL.                                     |
 | `insufficient_scope`                        | Reconnect or consent with `folderforge:read`; mutations also require `folderforge:write`.                                                                      |
-| Too many tools in ChatGPT                   | Use a smaller `--tools-preset`, such as `vibe-lite`.                                                                                                           |
+| Too many tools in ChatGPT                   | Explicitly select `--tools-preset adaptive` (typed core plus governed gateway); review actual capabilities.                                                                                                           |
 
 Useful commands:
 
@@ -396,7 +414,7 @@ folderforge chatgpt repair --no-start
 
 The OAuth grant is necessary but never sufficient to execute a tool. Every call
 still passes through FolderForge workspace boundaries, command policy, risk
-classification, approvals, rate limits, and append-only audit.
+classification, approvals, and append-only audit.
 
 Additional boundaries:
 

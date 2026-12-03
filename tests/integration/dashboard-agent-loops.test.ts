@@ -46,7 +46,6 @@ async function startHarness(): Promise<Harness> {
   writeFileSync(record, before, { mode: 0o600 });
   const filenames = readdirSync(runsDir).sort();
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const server = startDashboard(container, buildRegistry(container), { host: '127.0.0.1', port: 0, requireAuth: true, token: 'retirement-fixture-token' });

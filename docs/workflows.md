@@ -14,7 +14,7 @@ and resumes without replaying successful steps.
 | `workflow_run` | Execute a newly created run | MEDIUM |
 | `workflow_resume` | Continue a paused checkpoint | MEDIUM |
 | `workflow_status` | Read one checkpoint | LOW |
-| `workflow_list` | List recent runs | LOW |
+| `workflow_list` | Page all persisted runs visible to the principal | LOW |
 | `workflow_cancel` | Cancel a non-terminal run | MEDIUM |
 | `workflow_report` | Produce a reproducible evidence report | LOW |
 
@@ -96,7 +96,7 @@ checkpoint; explicit `workflow_cancel` makes it terminal.
 ## Approval and resume
 
 Every child step calls `registry.call`, so its native risk, policy, approval,
-rate-limit, and audit semantics remain intact. When a child returns an
+and audit semantics remain intact. When a child returns an
 `approvalId`, the workflow becomes `paused` and the step becomes
 `awaiting_approval`.
 
@@ -125,13 +125,21 @@ Evidence rules:
 The definition hash is deterministic FNV-1a over canonical JSON. It is an
 integrity/reproducibility identifier, not a cryptographic signature.
 
+## Run inventory discovery
+
+`workflow_list({ "offset": 0, "limit": 200 })` returns `runs` with
+`total`, `count`, `offset`, `truncated` and `nextOffset`. Use the next offset
+until it is null to enumerate all authorized runs, with at most 200 results
+per response (default 50). This is a response-size control, not a total
+workflow count or creation cap. Lists remain owner/project/client scoped.
+Live inventory can change between pages.
+
 ## Presets
 
 The `workflow` group is included in `vibe`, `vibe-lite`, `readonly`, `full`, and
 `godot`. Policy still denies mutating lifecycle calls in modes that do not allow
-them. `vibe-lite` pins all seven workflow tools, all five agent tools, all fifteen
-browser wrappers, and process lifecycle tools in a 50-tool surface. Lower-priority
-primitives are trimmed deterministically before pinned groups.
+them. `vibe-lite` exposes selected workflow, agent, browser and process lifecycle
+groups without fixed-count trimming; explicit owner tool selections still apply.
 
 ## Live acceptance
 

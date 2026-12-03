@@ -31,7 +31,6 @@ async function startHarness(): Promise<DashboardHarness> {
   execFileSync('git', ['add', 'tracked.txt'], { cwd: root });
   execFileSync('git', ['commit', '-m', 'initial'], { cwd: root });
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const registry = buildRegistry(container);
   const server = startDashboard(container, registry, { host: '127.0.0.1', port: 0 });

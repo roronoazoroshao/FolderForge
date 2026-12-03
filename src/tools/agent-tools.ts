@@ -9,6 +9,7 @@ import type { PatchFileSnapshot, PatchTransactionView } from '../managers/patch-
 import type { ToolContentBlock, ToolDefinition, ToolPrincipal, ToolResult } from '../core/types.js';
 import { detectCommands } from '../workspace/project-detector.js';
 import { defineTool } from './registry.js';
+import { paginate, readPageParams } from './pagination.js';
 import { simpleDiff } from './diff-util.js';
 import { parseErrors } from './error-parser.js';
 import { shellCommandArgs, shellSpawnOptions } from '../core/shell.js';
@@ -460,12 +461,9 @@ async function projectVerify(
     }
   }
   if (action === 'list') {
-    return {
-      ok: true,
-      data: {
-        runs: manager.list(principal, Number(args.limit ?? 50)),
-      },
-    };
+    const { offset, limit } = readPageParams(args, 50);
+    const { items: runs, ...page } = paginate(manager.listAll(principal), offset, Math.min(200, limit));
+    return { ok: true, data: { runs, ...page } };
   }
   if (action === 'cancel') {
     const id = String(args.id ?? '');
@@ -848,6 +846,7 @@ export function agentTools(): ToolDefinition[] {
           action: { type: 'string', enum: ['run', 'plan', 'status', 'list', 'cancel'] },
           id: { type: 'string' },
           limit: { type: 'integer', minimum: 1, maximum: 200 },
+          offset: { type: 'integer', minimum: 0, description: 'With action=list, pass nextOffset to enumerate every authorized run.' },
           checks: { type: 'array', items: { type: 'string', enum: VERIFY_ORDER } },
           dryRun: { type: 'boolean', description: 'Backward-compatible alias for action=plan.' },
           stopOnFailure: { type: 'boolean' },

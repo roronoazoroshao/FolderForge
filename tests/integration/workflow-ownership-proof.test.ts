@@ -18,7 +18,6 @@ function setup() {
   const config = defaultConfig(root);
   config.policy.defaultMode = 'danger';
   config.policy.dangerouslyAllowCritical = true;
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const registry = buildRegistry(container);
   return { root, container, registry };

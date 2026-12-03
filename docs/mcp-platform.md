@@ -19,8 +19,9 @@ The following bounded JSON resources are available:
 
 `resources/subscribe` is supported for these exact URIs. FolderForge fingerprints
 the redacted resource representation and emits `notifications/resources/updated`
-only after the representation changes. Each connection may subscribe to at most
-32 resources. Polling is single-flight and is stopped when the connection closes
+only after the representation changes. Subscription is validated against the
+resource catalog without an artificial subscription count ceiling. Polling is
+single-flight and is stopped when the connection closes
 or the final subscription is removed.
 
 Resource content is recursively secret-redacted. FolderForge preserves only a
@@ -71,7 +72,7 @@ container is available. A client can request task execution through task-augment
 The task layer does **not** execute handlers directly. It invokes
 `ToolRegistry.callAgent` with the creating principal, original arguments,
 cancellation signal, and progress callback. OAuth scope checks occur before task
-creation, and the ordinary risk, policy, approval, rate-limit, path, command,
+creation, and the ordinary risk, policy, approval, path, command,
 secret, and audit pipeline still applies.
 
 ### Persistence and bounds
@@ -87,8 +88,8 @@ Records contain:
 - bounded, redacted result evidence.
 
 Raw arguments are never persisted. Results larger than 1 MiB after redaction are
-replaced with a structured failure instead of being written. At most 1,000 tasks
-are retained; listing is paginated in groups of 50. TTL is bounded from one minute
+replaced with a structured failure instead of being written. There is no total
+record-count ceiling; listing is paginated in groups of 50. TTL is bounded from one minute
 to 24 hours, expired records are removed, and status messages are capped.
 
 A non-admin principal can read, list, cancel, or retrieve results only for its own
@@ -101,6 +102,12 @@ stopped. On restart, persisted `working` or `input_required` records become
 `failed` with explicit no-replay evidence. This avoids duplicating a side effect
 whose completion state is uncertain. A caller may inspect the failure and create a
 new operation deliberately.
+
+**Deferred retention risk:** a task that is still executing past its retention TTL
+may complete after expiry cleanup and recreate a persisted record. TTL is not a
+usage quota or replay authorization. Keep no-automatic-replay semantics,
+monitor actual task/artifact retention and add an expiry-versus-completion
+regression before claiming operational retention closure.
 
 ## Compatibility and conformance
 

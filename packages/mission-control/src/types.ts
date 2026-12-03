@@ -145,4 +145,9 @@ export interface BrowseResult {
   home: string;
   root: string;
   directories: Array<{ name: string; path: string }>;
+  total: number;
+  offset: number;
+  count: number;
+  nextOffset: number | null;
+  truncated: boolean;
 }

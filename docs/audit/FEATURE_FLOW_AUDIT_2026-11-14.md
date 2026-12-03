@@ -1,5 +1,7 @@
 # FolderForge — Full Feature & Runtime Flow Audit
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 **Ngày:** 2026-11-14 (Asia/Ho_Chi_Minh)
 **Nguồn mã:** GitHub `main@5b588f7ac616eb05f8768960f24bfa3b6d46a2ad`, sau khi merge F14 PR #156 và F15 PR #157. Audit được biên soạn tại nhánh tài liệu, đối chiếu tree đã merge `origin/main`.
 **Mức chứng cứ:** Kiểm tra source + local merge build/lint/typecheck/docs/architecture + Vitest, **không phải kiểm thử production**. Không đụng đến tunnel, credentials, VPS process, Docker service, npm release hoặc registry phục hồi.

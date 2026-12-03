@@ -37,7 +37,6 @@ async function harness(auth: { token?: string; requireAuth?: boolean } = { token
   const root = mkdtempSync(join(tmpdir(), 'ff-host-api-'));
   roots.push(root);
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const project = join(realpathSync(root), 'project');
   mkdirSync(project);

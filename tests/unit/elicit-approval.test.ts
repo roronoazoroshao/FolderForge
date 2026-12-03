@@ -18,7 +18,6 @@ function fakeContainer(state: FakeApprovalState, auditSummaries: string[] = []) 
         if (event.summary) auditSummaries.push(event.summary);
       },
     },
-    rateLimiter: { hit: () => ({ allowed: true }) },
     policy: {
       evaluate: (_name: string, risk: string) => {
         const id = `appr_${++counter}`;

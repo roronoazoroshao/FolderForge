@@ -25,7 +25,6 @@ function setup() {
   git(root, 'commit', '-m', 'initial');
   const config = defaultConfig(root);
   config.policy.defaultMode = 'danger';
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const registry = buildRegistry(container);
   return { root, container, registry };

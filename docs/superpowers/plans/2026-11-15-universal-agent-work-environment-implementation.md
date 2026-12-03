@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (if an actual independent worker tool exists) or `superpowers:executing-plans`. Execute task-by-task, TDD first. **Never fabricate subagents, model run receipts, tests or PR review.**
 
-**Revision:** 2026-12-03. **Goal:** Deliver a free, full-capability execution body for actual external AI/chat-web agents: coding/live QA, computer use, Blender creative and Godot gameplay, then independent multi-agent extension. Every claim requires real evidence.
+**Revision:** 2026-12-03. **Goal:** Deliver a free, unlimited, full-capability execution body for actual external AI/chat-web agents: coding/live QA, computer use, Blender creative and Godot gameplay, then independent multi-agent extension. Every claim requires real evidence.
 
 **Architecture:** Keep FolderForge modular monolith control plane, MCP adapters, ToolRegistry, policy/audit, capsule/sandbox, Playwright and proof infrastructure. Bind verified principal+grant+workspace to the explicitly chosen trusted-host or verified isolated executor; route capability tools through existing policy and attach client-readable observation/outcome evidence. No new proprietary agent model loop or VM engine.
 
@@ -10,10 +10,10 @@
 
 ## Global Constraints
 
-- Planning baseline `main@eb8467c23298844c38f7116290e4b96500b62ba6`; re-read exact main, CI/branch/worktree and safe host capacity each task; old proposals #200/#203 are not shipped by implication. New source/test filenames are proposals; inspect existing files and reuse before creating.
+- Planning baseline `main@ac531e5062067da0a3013b5e4bd21b4d97e76751 (#258)`; re-read exact main, CI/branch/worktree and safe host capacity each task; old proposals #200/#203 are not shipped by implication. New source/test filenames are proposals; inspect existing files and reuse before creating.
 - One task = one reviewable vertical slice (typically ≤5 edited source/test files), one focused test cycle, one concrete done-or-blocked verdict, one handoff.
 - Every mutation through ToolRegistry/policy/audit; identity/grant resolved from authenticated store, never prompt text or mutable `WorkspaceManager.current`.
-- Owner-authorized Full Access means no paywall, billing or artificial per-window/day tool-call quotas on granted tools. Use explicit trusted-host Danger Fleet direct service UID (not isolated) or verified isolation for separate/untrusted principals. Preserve existing hard denies, authentication, scope, audit, revocation, cancellation and resource/protocol safety. Typed targets are grant-checked; arbitrary direct subprocesses have actual service-UID reach (cwd is not isolation). Host elevation stays separately scoped/authorized.
+- P0 first: remove paywalls, billing or artificial usage and inventory count quotas in **all** profiles, their config/API/UI and equivalent gating mechanisms; preserve all security controls and actual physical/protocol/integrity protection. Use explicit trusted-host Danger Fleet direct service UID (not isolated) or verified isolation for separate/untrusted principals. Preserve existing hard denies, authentication, scope, audit, revocation, cancellation and resource/protocol safety. Typed targets are grant-checked; arbitrary direct subprocesses have actual service-UID reach (cwd is not isolation). Host elevation stays separately scoped/authorized.
 - Never rewrite untouched subsystems, install unsolicited dependencies, bypass failing tests/branch protections, force-delete worktrees, or alter active isolation registry/recovery (#118). Relevant C0 blockers gate affected operations, not unrelated bounded source/fixture work; do not claim C0/C1/C2 passed without proof.
 - `npm run typecheck`, `npm run lint`, `npm run architecture:check`, `npm run docs:check`, focused Vitest, full CI on exact SHA before merging production code. Heavy build on CI/isolated runner when host capacity is unsafe.
 - Keep git `main` as **one canonical integrated branch**, not as an excuse to discard WIP. Short-lived feature branches allowed. Merge only with current HEAD review/CI/security gates; delete a merged remote branch only after proven ancestry and recovery safety. Archived detached worktrees are not equivalent to branches.
@@ -26,14 +26,14 @@
 3. **Browser transitive bypass:** arbitrary Chromium download/loopback/internal URL or cookies shared across slots. Test UA-007 with denied origins and cross-profile state.
 4. **False visual PASS:** screenshot looks right but console/network/API/functional assertion failed. Test UA-009/UA-010 seeded regressions and `unknown` outcomes.
 5. **Native design fake editability:** only PNG or a mocked Blender adapter while user expects editable geometry/material. UA-011/012 must re-open .blend, inspect named object, change and render; UA-022 must re-open 2D source.
-6. **Quota or privilege creep:** terminal quota exemption reused incorrectly for anonymous/other profiles, or arbitrary quotas remain on granted browser/creative/game tools. UA-019 checks all eligible groups and negative auth/revoke/owner-limit behavior.
+6. **Artificial-limit regression or privilege creep:** a count ceiling, tier, hidden budget or bypass reappears, or a security boundary is mistaken for quota. P0 must remove mechanisms across profiles while preserving negative authorization and revocation behavior; UA-019 provides real-client conformance across applicable installed/granted groups.
 7. **Blind external brain:** screenshot path, metadata-only flow, or simulated client counted as seeing actual pixels. UA-006/007/009/012/020/021 verify actual supported client image consumption and honest unavailable otherwise.
 8. **Wrong desktop/process/asset:** window changed between observation and input, absent display/GPU, foreign port, corrupted GLB or mock playtest. UA-008/020/021 test these failures and real target ownership.
 
 ## Task DAG / stage gates
 
 ```text
-UA-001 baseline → UA-002 context+grants → UA-003 authenticated MCP binding
+UA-001 baseline recheck → P0 artificial-limit removal → UA-002 context+grants → UA-003 authenticated MCP binding
 UA-003 → UA-006 real chat connection; UA-003 → UA-019 Full Access conformance
 UA-006 (+ relevant mode proof) → UA-007 browser → UA-008 preview → UA-009 E2E → UA-010 repair
 UA-006 (+ relevant mode proof) → UA-020 desktop capability (native/GUI, optional for headless)
@@ -47,11 +47,19 @@ UA-010 + UA-012 + UA-021 + UA-014 → UA-016 handoff → UA-017 benchmark
 UA-013 + UA-014 + UA-017 + UA-019/020/022 + ops signoff → UA-018 full release
 ```
 
-**Mode prerequisite:** UA-004/005 are mandatory for isolated/multi-principal claims, not the explicitly granted single-owner direct host baseline. UA-019 required to claim free/unmetered Full Access across eligible groups; existing tool quotas are not assumed removed. UA-006/007 and UA-011 may use current trusted-host capabilities while UA-019 is progressed, but must report limits. Desktop GUI is not required for headless Blender. Prioritize UA-010 Golden A and UA-021 Golden B before optional Figma, ten-agent scale and benchmark; native creative work may proceed in parallel after UA-006.
+**Mode prerequisite:** UA-004/005 are mandatory for isolated/multi-principal claims, not the explicitly granted single-owner direct host baseline. P0 is the mandatory first source task, before other roadmap implementation. UA-019 is still required to claim actual external-agent Full Access across granted and supported groups; P0 source tests alone do not establish that claim. Report actual host/provider capability constraints. Desktop GUI is not required for headless Blender. Prioritize UA-010 Golden A and UA-021 Golden B before optional Figma, ten-agent scale and benchmark; native creative work may proceed in parallel after UA-006.
 
 **Checkpoints:** C0 UA-001; C1 UA-002/003/005; C2 UA-004/005; C3 UA-006/019; C4 UA-007–010; C5 UA-011/012/022; C6 UA-014; C7 UA-020/021/016/017; C8 UA-018 with owner signoff. Individual named slices can be verified without promoting an incomplete gate. All existing FF/UA and AC identities preserved; use ledger for exact status.
 
 ## Execution cards — use with [task tracker](../../../tasks/universal-agent-todo.md)
+
+### P0: Remove all artificial limits before roadmap work
+
+- [ ] AUDIT: inventory all code, API, config/env, UI, test and documentation paths for usage quotas, request/call/session/execution/task budgets, inventory/count caps and premium tiers. Classify retained bounds by their physical, protocol, external-service or integrity purpose.
+- [ ] RED: reproduce old count ceilings through actual runtime paths and verify legacy restrictive config parsing/migration; cover denied/ungranted scope, cancellation, isolation and true overload as negative controls.
+- [ ] GREEN: delete the artificial limit mechanism, its dependencies/settings/API/UI, obsolete tests and docs; ignore retired legacy settings safely without rewriting or deleting unrelated owner data. No giant numeric substitute, unlimited flag or special-profile bypass.
+- [ ] VERIFY: repeated authorized calls past old limits; all authorized inventory entries discoverable without count-based creation denial; old settings cannot reintroduce limits; authentication, authorization, grants, containment, audit and finite requests are preserved. Page all authorized workflow, verification, folder and tool inventories beyond first-page sizes; check complete summary totals, cross-principal/root denial and explicit client compatibility surfaces. Verify legacy zero-authority denials and old signed grant non-expansion. Run focused/repeated regression, full test/build/static checks and independent review.
+- [ ] COMMIT/REVIEW: exact PR head CI, approved normal main integration, exact main CI, main-only cleanup and receipt. P0 evidence is independent of C0/C1/C2 or production certification; do not report complete before all acceptance checks.
 
 ### Task UA-001: Freeze current baseline and compatibility matrix
 
@@ -215,12 +223,12 @@ UA-013 + UA-014 + UA-017 + UA-019/020/022 + ops signoff → UA-018 full release
 
 ### Task UA-019: Free Full Access across owner-granted capability groups
 
-**Files:** `src/tools/registry.ts`, `src/policy/rate-limiter.ts`, existing trusted-host tests, proposed `tests/integration/fleet-full-access-conformance.test.ts`, existing effective policy diagnostics. **Interfaces:** server-resolved Full Access based on signed persisted Fleet grant and profile; effective call-quota status, owner resource limits and denied/unavailable reason. **Depends:** UA-003; UA-006 actual client evidence to certify C3.
+**Files:** existing registry, Fleet and adapter runtime tests, proposed `tests/integration/fleet-full-access-conformance.test.ts`, effective capability diagnostics. **Interfaces:** server-resolved authority and effective installed/granted capabilities, owner resource constraints and denied/unavailable reason. **Depends:** P0, UA-003; UA-006 actual client evidence to certify C3.
 
-- [ ] RED: finite test clock and repeated authorized calls above existing window/day counter across all advertised eligible groups (terminal, code/file/git/build, browser/artifact, plugin, creative/game where available); demonstrate legacy quota still blocks some. Anonymous, ordinary/readonly profile, ungranted root, revoked grant and hard deny must not acquire exemption.
-- [ ] GREEN: extend existing authenticated trusted-host Danger exemption narrowly to owner-authorized Full Access tools; apply consistently to nested dispatch, child/native adapter and diagnostics, without changing auth, containment, hard denies or metered profiles. Inspect and remove only artificial call quotas on that path; preserve finite payload, pagination, explicit owner limits and managed-process/cancel/health protections. No billing tier or per-call charge.
-- [ ] VERIFY: focused rate/auth/revoke/nested/tool-group matrix, representative real client calls and diagnostics; unsupported capabilities stay unavailable. Check audit, typed tool target outside-grant denial, bounded request/output and capacity behavior; distinguish direct subprocess UID reach from OS isolation; document real provider limits; do not claim all tools work on unsupported host.
-- [ ] COMMIT/REVIEW: C3 Full Access evidence with UA-006; no silent change to rate-limited non-Full profiles.
+- [ ] RED: design a real-client conformance matrix across all applicable installed/granted groups (terminal, code/file/git/build, browser/artifact, plugin, creative/game where available); identify unproven availability or capability gaps. Verify unauthorized/anonymous mutations, readonly policy, ungranted root, revoked grant and hard denies remain refused.
+- [ ] GREEN: verify real-client repeated operations past former usage thresholds, direct/nested dispatch and available child/native tools under the actual grant; resolve only demonstrated discovery/authority/capability gaps. Do not reintroduce usage settings or profile-specific quota exemptions after P0. Preserve auth, containment, hard denies, finite payload, pagination and managed-process/cancel/health protections.
+- [ ] VERIFY: focused repeated-call/auth/revoke/nested/tool-group matrix, representative real client calls and diagnostics; unsupported capabilities stay unavailable. Check audit, typed tool target outside-grant denial, bounded request/output and capacity behavior; distinguish direct subprocess UID reach from OS isolation; document real provider limits; do not claim all tools work on unsupported host.
+- [ ] COMMIT/REVIEW: C3 Full Access evidence with UA-006; no new quota or unauthorized privilege change.
 
 ### Task UA-020: Authorized computer use on local or headless display
 

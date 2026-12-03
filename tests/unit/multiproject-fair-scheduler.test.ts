@@ -9,9 +9,6 @@ describe("F15 fair per-project admission (TDD)", () => {
       { maxQueuedPerProject: 1_000_000 },
       { maxQueuedBytes: 2 ** 36 },
       { queueTimeoutMs: 86_400_000 },
-      { maxRequestsGlobal: 10_000_000 },
-      { maxRequestsPerProject: 10_000_000 },
-      { rateWindowMs: 86_400_000 },
     ];
     invalid.forEach((options) => {
       expect(() => new FairProjectScheduler(options)).toThrow(/limit|cap/i);
@@ -41,32 +38,23 @@ describe("F15 fair per-project admission (TDD)", () => {
     expect(scheduler.snapshot()).toMatchObject({ active: 0, queued: 0 });
   });
 
-  it("enforces separate project quotas plus a retained global abuse cap", async () => {
-    let now = 10_000;
+  it("admits more completed requests than the former per-project and global quotas", async () => {
     const scheduler = new FairProjectScheduler({
       globalConcurrency: 3, perProjectConcurrency: 2, maxQueuedPerProject: 5,
-      maxRequestsPerProject: 2, maxRequestsGlobal: 4, rateWindowMs: 60000,
-    }, () => now);
-    (await scheduler.acquire("project-a"))();
-    (await scheduler.acquire("project-a"))();
-    await expect(scheduler.acquire("project-a")).rejects.toMatchObject({
-      code: "project_rate_limited", status: 429,
     });
-    (await scheduler.acquire("project-b"))();
-    (await scheduler.acquire("project-b"))();
-    await expect(scheduler.acquire("project-c")).rejects.toMatchObject({
-      code: "global_rate_limited", status: 429,
-    });
-    now += 60001;
-    (await scheduler.acquire("project-a"))();
-    expect(scheduler.snapshot().active).toBe(0);
+    // Sequential releases never consume queue capacity. Completed work must
+    // not prevent the next authorized call, even within the same window.
+    for (let index = 0; index < 11_000; index++) {
+      (await scheduler.acquire(index < 2_000 ? "project-a" : "project-" + (index % 10)))();
+    }
+    expect(scheduler.snapshot()).toMatchObject({ active: 0, queued: 0, accepted: 11_000, rejected: 0 });
   });
 
   it("reserves queue bytes for a second authorized project when the first floods its backlog", async () => {
     const scheduler = new FairProjectScheduler({
       globalConcurrency: 1, perProjectConcurrency: 1,
       maxQueuedPerProject: 10, maxQueuedBytes: 64, queueTimeoutMs: 1000,
-    }, Date.now, 2);
+    }, 2);
     const a1 = await scheduler.acquire("project-a", 8);
     const a2 = scheduler.acquire("project-a", 32);
     await expect(scheduler.acquire("project-a", 32)).rejects.toMatchObject({
@@ -99,6 +87,29 @@ describe("F15 fair per-project admission (TDD)", () => {
     expect(scheduler.snapshot().queuedBytes).toBe(40);
     releaseFirst();
     (await pendingB)();
+    expect(scheduler.snapshot()).toMatchObject({ active: 0, queued: 0, queuedBytes: 0 });
+  });
+
+  it("bounds simultaneously retained zero-byte request metadata independently of project count", async () => {
+    const scheduler = new FairProjectScheduler({
+      globalConcurrency: 1, perProjectConcurrency: 1,
+      maxQueuedPerProject: 1024, queueTimeoutMs: 60000,
+    }, 40);
+    const active = await scheduler.acquire("project-" + 0);
+    const waiting: Promise<unknown>[] = [];
+    try {
+      for (let index = 0; index < 32_768; index++) {
+        waiting.push(scheduler.acquire("project-" + (index % 40)).catch((error: unknown) => error));
+      }
+      expect(scheduler.snapshot()).toMatchObject({ queued: 32_768, queuedBytes: 0 });
+      await expect(scheduler.acquire("project-39")).rejects.toMatchObject({
+        code: "queue_full", status: 503,
+      });
+    } finally {
+      scheduler.close();
+      active();
+      await Promise.all(waiting);
+    }
     expect(scheduler.snapshot()).toMatchObject({ active: 0, queued: 0, queuedBytes: 0 });
   });
 

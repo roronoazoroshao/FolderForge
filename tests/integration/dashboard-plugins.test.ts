@@ -20,7 +20,6 @@ interface PluginHarness {
 async function startHarness(): Promise<PluginHarness> {
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-plugins-'));
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const registry = buildRegistry(container);

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -101,6 +102,68 @@ describe('trusted host profile consent service', () => {
     expect(() => h.service.assertAuthorized(h.instance.id, tuple)).not.toThrow();
     expect(() => h.service.assertAuthorized(h.instance.id, { ...tuple, policyMode: 'safe' })).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
     expect(h.service.status(h.instance.id, issued.requestId).status).toBe('approved');
+  });
+
+  it('does not silently authorize the expanded vibe-lite preset using a legacy grant or pending approval', () => {
+    const h = harness();
+    const vibeLite = { ...tuple, toolsPreset: 'vibe-lite' };
+    const requested = h.service.requestProfile(h.instance.id, vibeLite, acceptedAdmin);
+    const pending = h.store.readPending(requested.requestId)!;
+    h.store.cancelPending(requested.requestId);
+    const { vibeLiteSurfaceRevision: _legacy, ...identity } = pending.identity;
+    // Reproduce the exact pre-P0 v2 scope hash independently of the new implementation.
+    const oldHash = createHash('sha256').update(JSON.stringify([
+      'folderforge-trusted-host-scope-v2',
+      identity.installationId, identity.serviceUid, identity.instanceId,
+      identity.workspaceRealpath, identity.authMode, identity.revocationGeneration,
+      vibeLite.toolsPreset, vibeLite.policyMode, vibeLite.terminalExecution, identity.workspaceFingerprint,
+    ])).digest('hex');
+    expect(scopeDigest(vibeLite, identity)).toBe(oldHash);
+    const grantId = 'req_legacy-vibe-approved';
+    const pendingId = 'req_legacy-vibe-pending';
+    const base = { ...pending, identity, scopeHash: oldHash };
+    const operatorRoot = join(h.root, 'operator-outside-project');
+    writeFileSync(join(operatorRoot, 'pending', grantId + '.json'), JSON.stringify({
+      ...base, requestId: grantId, consumedAt: pending.createdAt,
+    }), { mode: 0o600 });
+    writeFileSync(join(operatorRoot, 'pending', pendingId + '.json'), JSON.stringify({
+      ...base, requestId: pendingId,
+    }), { mode: 0o600 });
+    writeFileSync(join(operatorRoot, 'grants', oldHash + '.json'), JSON.stringify({
+      schemaVersion: 1, requestId: grantId, instanceId: h.instance.id,
+      scopeHash: oldHash, tuple: vibeLite, identity, approvedAt: pending.createdAt,
+    }), { mode: 0o600 });
+
+    expect(h.store.readGrantByScope(oldHash)?.requestId).toBe(grantId);
+    expect(h.store.readIntentRecord(pendingId)?.scopeHash).toBe(oldHash);
+    expect(h.store.validateGrant(identity, vibeLite)).toBe(false);
+    expect(() => h.store.consumeLocalApproval(pendingId, oldHash)).toThrow('CONSENT_REQUEST_UNAVAILABLE');
+    expect(() => h.service.assertAuthorized(h.instance.id, vibeLite)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    expect(h.service.status(h.instance.id, grantId).status).toBe('not_requested');
+    const fresh = h.service.requestProfile(h.instance.id, vibeLite, acceptedAdmin);
+    expect(fresh.status).toBe('pending');
+    expect(fresh.requestId).not.toBe(pendingId);
+    const current = h.store.readPending(fresh.requestId)!;
+    expect(current.scopeHash).not.toBe(oldHash);
+    h.store.consumeLocalApproval(fresh.requestId, current.scopeHash);
+    expect(h.service.resolveWorkspaceGrant(h.instance.id, vibeLite).grantId).toBe(fresh.requestId);
+    expect(h.store.readGrantByScope(oldHash)?.requestId).toBe(grantId);
+    h.store.revoke(identity);
+    expect(h.store.readGrantByScope(oldHash)).toBeNull();
+    expect(() => h.service.assertAuthorized(h.instance.id, vibeLite)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+  });
+
+  it('preserves exact unaffected preset grant scope after migrating surface semantics', () => {
+    const h = harness();
+    const issue = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    const pending = h.store.readPending(issue.requestId)!;
+    const { vibeLiteSurfaceRevision, ...legacyIdentity } = pending.identity;
+    expect(vibeLiteSurfaceRevision).toBe(1);
+    expect(scopeDigest(tuple, pending.identity)).toBe(scopeDigest(tuple, legacyIdentity));
+    h.store.cancelPending(issue.requestId);
+    h.store.createPending({ ...pending, requestId: 'req_legacy-full', identity: legacyIdentity });
+    h.store.consumeLocalApproval('req_legacy-full', pending.scopeHash);
+    expect(h.service.resolveWorkspaceGrant(h.instance.id, tuple).grantId).toBe('req_legacy-full');
   });
 
   it('enforces pending request revision CAS at apply time but keeps stable grant identity', () => {

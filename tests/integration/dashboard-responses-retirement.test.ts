@@ -18,7 +18,6 @@ describe('dashboard Responses gateway retirement', () => {
     mkdirSync(historyDir, { recursive: true });
     writeFileSync(history, before, { mode: 0o600 });
     const config = defaultConfig(root);
-    config.rateLimit.enabled = false;
     config.policy.defaultMode = 'dev';
     const container = new Container(config);
     const server = startDashboard(container, buildRegistry(container), {

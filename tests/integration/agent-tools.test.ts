@@ -48,7 +48,6 @@ function initFixture(root: string): void {
 function registryFor(root: string, mode: 'readonly' | 'danger' = 'danger') {
   const config = defaultConfig(root);
   config.policy.defaultMode = mode;
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   return { container, registry: buildRegistry(container) };
 }

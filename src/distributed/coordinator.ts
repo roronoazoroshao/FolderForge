@@ -156,7 +156,6 @@ interface TokenClaims {
 export interface DistributedCoordinatorOptions {
   now?: () => number;
   artifactExists?: (id: string) => boolean;
-  maxQueuedJobs?: number;
   maxTokenTtlMs?: number;
   maxLeaseTtlMs?: number;
 }
@@ -167,9 +166,6 @@ const CAPABILITY = /^[a-z][a-z0-9_.:-]{0,63}$/i;
 const WORKER_ID = /^wrk_[a-f0-9]{12}$/;
 const JOB_ID = /^job_[a-f0-9]{16}$/;
 const MAX_ARGS_BYTES = 256_000;
-const MAX_CAPABILITIES = 32;
-const MAX_ARTIFACTS = 64;
-const DEFAULT_MAX_QUEUED = 1000;
 const DEFAULT_TOKEN_TTL = 15 * 60_000;
 const DEFAULT_LEASE_TTL = 60_000;
 const LOCK_STALE_MS = 30_000;
@@ -224,9 +220,7 @@ function boundedString(value: unknown, label: string, max = 256): string {
 }
 
 function uniqueCapabilities(value: unknown, label = 'capabilities'): string[] {
-  if (!Array.isArray(value) || value.length > MAX_CAPABILITIES) {
-    throw new Error(`${label} must be an array with at most ${MAX_CAPABILITIES} entries.`);
-  }
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array.`);
   const result = [...new Set(value.map((item) => String(item).trim()))].sort();
   if (!result.every((item) => CAPABILITY.test(item))) {
     throw new Error(`${label} contains an invalid capability.`);
@@ -240,9 +234,7 @@ function validateArtifactIds(
   label: string,
 ): string[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > MAX_ARTIFACTS) {
-    throw new Error(`${label} must contain at most ${MAX_ARTIFACTS} artifact ids.`);
-  }
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array of artifact ids.`);
   const ids = [...new Set(value.map((item) => String(item)))];
   for (const id of ids) {
     if (!ARTIFACT_ID.test(id)) throw new Error(`${label} contains an invalid artifact id: ${id}`);
@@ -289,7 +281,6 @@ export class DistributedCoordinator {
   private readonly payloadKeyPath: string;
   private readonly now: () => number;
   private readonly artifactExists: (id: string) => boolean;
-  private readonly maxQueuedJobs: number;
   private readonly maxTokenTtlMs: number;
   private readonly maxLeaseTtlMs: number;
 
@@ -302,7 +293,6 @@ export class DistributedCoordinator {
     this.payloadKeyPath = join(this.root, 'payload.key');
     this.now = options.now ?? Date.now;
     this.artifactExists = options.artifactExists ?? (() => true);
-    this.maxQueuedJobs = options.maxQueuedJobs ?? DEFAULT_MAX_QUEUED;
     this.maxTokenTtlMs = options.maxTokenTtlMs ?? DEFAULT_TOKEN_TTL;
     this.maxLeaseTtlMs = options.maxLeaseTtlMs ?? DEFAULT_LEASE_TTL;
   }
@@ -414,8 +404,6 @@ export class DistributedCoordinator {
         }
         return { job: cloneJob(duplicate), duplicate: true };
       }
-      const activeCount = store.jobs.filter((job) => !['completed', 'failed', 'cancelled'].includes(job.state)).length;
-      if (activeCount >= this.maxQueuedJobs) throw new Error(`Coordinator active-job quota reached (${this.maxQueuedJobs}).`);
       const now = this.now();
       const job: JobRecord = {
         id: `job_${randomUUID().replaceAll('-', '').slice(0, 16)}`,
@@ -588,9 +576,6 @@ export class DistributedCoordinator {
       const [validated] = validateArtifactIds([artifactId], this.artifactExists, 'outputArtifacts');
       const outputArtifacts = new Set(job.leaseOutputArtifacts ?? []);
       outputArtifacts.add(validated!);
-      if (outputArtifacts.size > MAX_ARTIFACTS) {
-        throw new Error(`outputArtifacts must contain at most ${MAX_ARTIFACTS} artifact ids.`);
-      }
       job.leaseOutputArtifacts = [...outputArtifacts].sort();
       job.updatedAt = this.now();
       return cloneJob(job);
@@ -645,9 +630,13 @@ export class DistributedCoordinator {
     return this.read((store) => cloneJob(this.job(store, jobId)));
   }
 
-  listJobs(limit = 100): DistributedJobView[] {
+  listJobs(limit = 100, offset = 0): DistributedJobView[] {
     const bounded = Math.max(1, Math.min(1000, Math.floor(limit)));
-    return this.read((store) => store.jobs.map(cloneJob).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, bounded));
+    const start = Math.max(0, Math.floor(offset));
+    return this.read((store) => store.jobs
+      .map(cloneJob)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+      .slice(start, start + bounded));
   }
 
   recoverExpiredLeases(): { requeued: string[]; blocked: string[] } {

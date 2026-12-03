@@ -33,7 +33,6 @@ interface FleetToolResult {
 async function startHarness(): Promise<ToolsHarness> {
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-tools-'));
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const registry = buildRegistry(container);

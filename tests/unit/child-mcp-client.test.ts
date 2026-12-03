@@ -27,8 +27,6 @@ interface ClientOptions {
   pidFile?: string;
   auxiliaryFile?: string;
   cwd?: string;
-  maxCatalogTools?: number;
-  maxCatalogPages?: number;
   maxJsonRpcMessageBytes?: number;
   maxStdoutBufferBytes?: number;
   maxPendingRequests?: number;
@@ -61,12 +59,6 @@ function client(mode: string, options: ClientOptions = {}): StdioChildClient {
     ...(options.cwd ? { cwd: options.cwd } : {}),
     requestTimeoutMs: options.timeout ?? 1000,
     stderrLimit: options.stderrLimit ?? 16 * 1024,
-    ...(options.maxCatalogTools !== undefined
-      ? { maxCatalogTools: options.maxCatalogTools }
-      : {}),
-    ...(options.maxCatalogPages !== undefined
-      ? { maxCatalogPages: options.maxCatalogPages }
-      : {}),
     ...(options.maxJsonRpcMessageBytes !== undefined
       ? { maxJsonRpcMessageBytes: options.maxJsonRpcMessageBytes }
       : {}),
@@ -191,27 +183,32 @@ describe('StdioChildClient diagnostics and protocol handling', () => {
     ]);
   });
 
-  it('fails closed when a child catalog exceeds the tool bound', async () => {
-    const child = client('paginated-tools', { maxCatalogTools: 2 });
+  it('discovers every tool in a catalog above the former 10,000-tool cap', async () => {
+    const child = client('large-tool-catalog');
     await child.start();
-
-    const diagnostic = await failure(() => child.listTools());
-    expect(diagnostic).toMatchObject({
-      phase: 'tools/list',
-      kind: 'tools_list_limit_exceeded',
-    });
-    expect(child.isReady()).toBe(false);
+    const tools = await child.listTools();
+    expect(tools).toHaveLength(10_010);
+    expect(tools.at(-1)?.name).toBe('tool-9-1000');
+    expect(child.isReady()).toBe(true);
   });
 
-  it('fails closed when a child catalog exceeds the page bound', async () => {
-    const child = client('paginated-tools', { maxCatalogPages: 2 });
+  it('follows a finite catalog beyond the former 1,000-page cap', async () => {
+    const child = client('large-page-catalog', { timeout: 5000 });
     await child.start();
+    const tools = await child.listTools();
+    expect(tools).toHaveLength(1001);
+    expect(tools.at(-1)?.name).toBe('tool-1000-0');
+    expect(child.isReady()).toBe(true);
+  });
 
-    const diagnostic = await failure(() => child.listTools());
+  it('fails closed on endless unique cursors using a whole-discovery deadline', async () => {
+    const child = client('infinite-pagination');
+    await child.start();
+    const diagnostic = await failure(() => child.listTools(100));
     expect(diagnostic).toMatchObject({
-      phase: 'tools/list',
-      kind: 'tools_list_limit_exceeded',
+      phase: 'tools/list', kind: 'tools_list_timeout',
     });
+    expect(child.isReady()).toBe(true);
   });
 
   it('detects a repeated tools/list cursor', async () => {

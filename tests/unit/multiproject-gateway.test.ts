@@ -38,11 +38,11 @@ async function fakeWorker(id: string): Promise<ProjectWorker> {
   if (!addr || typeof addr === "string") throw new Error("test listener");
   return { port: addr.port, token: "internal-" + id, close: async () => undefined };
 }
-async function gateway(projectRoots: ReturnType<typeof projects>, options: { maxWorkers?: number } = {}) {
+async function gateway(projectRoots: ReturnType<typeof projects>) {
   const starts: string[] = [];
   const g = await createProjectGateway({
     parentRoot: projectRoots.parent, host: "127.0.0.1", port: 0,
-    token: secret, maxWorkers: options.maxWorkers ?? 2,
+    token: secret,
     projects: [
       { id: "frontend", root: projectRoots.frontend },
       { id: "backend", root: projectRoots.backend },
@@ -62,7 +62,7 @@ async function call(url: string, path: string, headers: Record<string, string> =
 }
 
 describe("F14 approved independent-project gateway (test-first)", () => {
-  it("separates project request quotas at the authenticated HTTP gateway", async () => {
+  it("admits repeated authorized requests without legacy quotas at the HTTP gateway", async () => {
     const p = projects();
     const started: string[] = [];
     const g = await createProjectGateway({
@@ -70,7 +70,7 @@ describe("F14 approved independent-project gateway (test-first)", () => {
       projects: [{ id: "frontend", root: p.frontend }, { id: "backend", root: p.backend }],
       scheduling: {
         globalConcurrency: 2, perProjectConcurrency: 1,
-        maxRequestsPerProject: 1, maxRequestsGlobal: 10,
+        ...{ maxRequestsPerProject: 1, maxRequestsGlobal: 1 },
       },
     }, async ({ id }) => {
       started.push(id);
@@ -85,7 +85,7 @@ describe("F14 approved independent-project gateway (test-first)", () => {
       call(url, "/mcp", { "x-folderforge-project": "frontend" }),
       call(url, "/mcp", { "x-folderforge-project": "backend" }),
     ]);
-    expect(results.slice(0, 2).map((r) => r.status).sort()).toEqual([200, 429]);
+    expect(results.slice(0, 2).map((r) => r.status).sort()).toEqual([200, 200]);
     expect(results[2]!.status).toBe(200);
     expect(started.sort()).toEqual(["backend", "frontend"]);
     expect(g.snapshot()).toMatchObject({ active: 0, queued: 0 });
@@ -211,7 +211,7 @@ describe("F14 approved independent-project gateway (test-first)", () => {
       parentRoot: p.parent, host: "127.0.0.1", port: 0, token: secret,
       projects: [{ id: "frontend", root: p.frontend }],
       scheduling: { globalConcurrency: 4, perProjectConcurrency: 1,
-        maxQueuedPerProject: 32, maxRequestsPerProject: 40 },
+        maxQueuedPerProject: 32 },
     }, async ({ id }) => {
       const server = createServer((_req, res) => {
         active++;
@@ -286,13 +286,13 @@ describe("F14 approved independent-project gateway (test-first)", () => {
     expect(starts).toEqual([]);
   });
 
-  it("caps authenticated MCP session identities and reclaims expired sessions", async () => {
+  it("admits sessions beyond legacy limits and rejects expired session identities", async () => {
     const p = projects();
     let counter = 0;
     const g = await createProjectGateway({
       parentRoot: p.parent, host: "127.0.0.1", port: 0, token: secret,
       projects: [{ id: "frontend", root: p.frontend }],
-      maxSessions: 2, sessionTtlMs: 1000,
+      ...{ maxSessions: 2 }, sessionTtlMs: 1000,
     }, async ({ id }) => {
       const server = createServer((_req, res) => {
         res.setHeader("content-type", "application/json");
@@ -313,22 +313,40 @@ describe("F14 approved independent-project gateway (test-first)", () => {
     const second = await call(url, "/mcp");
     expect(first.session).toBe("session-frontend-1");
     expect(second.session).toBe("session-frontend-2");
-    expect((await call(url, "/mcp")).status).toBe(503);
+    expect((await call(url, "/mcp")).status).toBe(200);
     await new Promise((resolve) => setTimeout(resolve, 1100));
     const afterExpiration = await call(url, "/mcp");
     expect(afterExpiration.status).toBe(200);
-    expect(afterExpiration.session).toBe("session-frontend-3");
+    expect(afterExpiration.session).toBe("session-frontend-4");
     expect((await call(url, "/mcp", { "mcp-session-id": first.session! })).status).toBe(404);
   }, 10000);
 
-  it("refuses invalid session-capacity settings before gateway bind", async () => {
+  it("accepts more than 32 authorized projects without launching workers during discovery", async () => {
     const p = projects();
-    for (const maxSessions of [0, -1, 100000, 1.5]) {
-      await expect(createProjectGateway({
-        parentRoot: p.parent, host: "127.0.0.1", port: 0, token: secret,
-        maxSessions, projects: [{ id: "frontend", root: p.frontend }],
-      }, fakeWorker)).rejects.toThrow(/session|capacity/i);
+    const allowlist = Array.from({ length: 40 }, (_, i) => {
+      const id = "project-" + i;
+      const root = join(p.parent, id);
+      mkdirSync(root);
+      return { id, root };
+    });
+    const started: string[] = [];
+    const g = await createProjectGateway({
+      parentRoot: p.parent, host: "127.0.0.1", port: 0, token: secret,
+      projects: allowlist,
+    }, ({ id }) => { started.push(id); return fakeWorker(id); });
+    created.push(g.server);
+    expect(started).toEqual([]);
+    const addr = g.server.address();
+    if (!addr || typeof addr === "string") throw new Error("gateway listener");
+    const url = "http://127.0.0.1:" + addr.port;
+    // Keep the preceding workers alive: the former default rejected the ninth project.
+    const targets = ["project-39", ...allowlist.slice(0, 9).map((project) => project.id)];
+    for (const id of targets) {
+      expect(await call(url, "/projects/" + id + "/mcp")).toMatchObject({
+        status: 200, body: { id }, session: "session-" + id,
+      });
     }
+    expect(started).toEqual(targets);
   });
 
   it("rejects symlink-backed project roots and never starts workers during discovery", async () => {
@@ -340,12 +358,12 @@ describe("F14 approved independent-project gateway (test-first)", () => {
     }, async () => { throw new Error("must not spawn"); })).rejects.toThrow(/symlink|canonical|root/i);
   });
 
-  it("forgets a dead worker's session and releases its worker slot for an authorized project", async () => {
+  it("forgets a dead worker's session without affecting other authorized workers", async () => {
     const p = projects();
     const exit: Array<() => void> = [];
     const starts: string[] = [];
     const g = await createProjectGateway({
-      parentRoot: p.parent, host: "127.0.0.1", port: 0, token: secret, maxWorkers: 1,
+      parentRoot: p.parent, host: "127.0.0.1", port: 0, token: secret,
       projects: [{ id: "frontend", root: p.frontend }, { id: "backend", root: p.backend }],
     }, async ({ id }) => {
       starts.push(id);
@@ -357,20 +375,30 @@ describe("F14 approved independent-project gateway (test-first)", () => {
     if (!addr || typeof addr === "string") throw new Error("gateway listener");
     const url = "http://127.0.0.1:" + addr.port;
     expect((await call(url, "/mcp", { "x-folderforge-project": "frontend" })).status).toBe(200);
+    expect((await call(url, "/mcp", { "x-folderforge-project": "backend" })).status).toBe(200);
     exit[0]!();
     expect((await call(url, "/mcp", { "mcp-session-id": "session-frontend" })).status).toBe(404);
-    expect((await call(url, "/mcp", { "x-folderforge-project": "backend" })).status).toBe(200);
+    expect((await call(url, "/mcp", { "mcp-session-id": "session-backend" })).status).toBe(200);
     expect(starts).toEqual(["frontend", "backend"]);
   });
 
-  it("refuses public binds, weak gateway tokens, and more than the allowed worker count", async () => {
+  it("refuses public binds and weak gateway tokens but ignores legacy worker count", async () => {
     const p = projects();
     const base = { parentRoot: p.parent, port: 0, token: secret, projects: [{ id: "frontend", root: p.frontend }] };
     await expect(createProjectGateway({ ...base, host: "0.0.0.0" }, fakeWorker)).rejects.toThrow(/loopback/i);
     await expect(createProjectGateway({ ...base, host: "127.0.0.1", token: "short" }, fakeWorker)).rejects.toThrow(/token/i);
-    const { url, starts } = await gateway(p, { maxWorkers: 1 });
+    const legacy = { maxWorkers: 1 };
+    const starts: string[] = [];
+    const g = await createProjectGateway({
+      ...legacy, ...base, host: "127.0.0.1",
+      projects: [{ id: "frontend", root: p.frontend }, { id: "backend", root: p.backend }],
+    }, async ({ id }) => { starts.push(id); return fakeWorker(id); });
+    created.push(g.server);
+    const addr = g.server.address();
+    if (!addr || typeof addr === "string") throw new Error("gateway listener");
+    const url = "http://127.0.0.1:" + addr.port;
     expect((await call(url, "/mcp", { "x-folderforge-project": "frontend" })).status).toBe(200);
-    expect((await call(url, "/mcp", { "x-folderforge-project": "backend" })).status).toBe(503);
-    expect(starts).toEqual(["frontend"]);
+    expect((await call(url, "/mcp", { "x-folderforge-project": "backend" })).status).toBe(200);
+    expect(starts).toEqual(["frontend", "backend"]);
   });
 });

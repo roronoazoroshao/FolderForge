@@ -12,15 +12,25 @@ A persisted capsule binds all of the following:
 - principal identity, with optional OAuth client and session binding;
 - optional durable task identity;
 - permission profile, granted scopes, expiry, and revocation state;
-- isolation strategy, network policy, call/mutation/file/command budgets;
+- isolation strategy, network policy, per-call file-count and command-length protections;
 - evidence destination and client compatibility profile.
 
 The store is written atomically with mode `0600` at
 `.folderforge/capsules.json` and carries a SHA-256 integrity digest over the
 canonical capsule array. Native file tools deny access to this control-plane
 file. Corrupt or schema-invalid state fails closed at startup. A matching capsule is evaluated in `ToolRegistry` before ordinary policy
-and approval handling, and its budget is reserved immediately before handler
-execution.
+and approval handling. Call/mutation totals are non-gating telemetry; file and
+command checks apply to the operation before execution. Legacy capsule records
+are verified against their existing digest before retired lifetime-count fields
+are normalized in memory, and are persisted only on a subsequent authorized
+mutation. Positive former lifetime counts (including exhausted counters)
+do not gate new operations. A legacy zero-call value becomes an immutable
+`blocked` authority restriction; a zero-mutation value on a non-Observe
+profile becomes immutable `read-only` authority. Observe already denies
+mutations. These restrictions preserve intentional owner denial without
+counting usage; a new owner-authorized capsule is needed to widen authority.
+New zero-count requests in the old input shape are rejected rather than
+silently creating broader grants.
 
 ## Enforcement modes
 
@@ -41,7 +51,7 @@ remain separately authorized and audited.
 | --- | --- | --- |
 | Observe | Read/search/inspect only | Every mutating tool and command is denied. |
 | Propose | Edit only inside an isolated task worktree | Mutation requires a worktree registered by `WorktreeManager`; network-capable and unsandboxed command tools are denied. |
-| Develop | Bounded direct/checkpoint development | File mutations use existing policy/approval gates and capsule budgets; push/reset and selected publish operations remain outside the capsule boundary. |
+| Develop | Bounded direct/checkpoint development | File mutations use existing policy/approval gates and capsule scope; push/reset and selected publish operations remain outside the capsule boundary. |
 | Autopilot | Bounded autonomous worktree execution | Requires a managed worktree; CRITICAL and publication operations are denied. Command execution remains disabled until the process sandbox is connected to capsule enforcement. |
 
 The profile name is not trusted as evidence. For Propose and Autopilot,
@@ -52,11 +62,11 @@ FolderForge checks the current root against its persisted worktree registry.
 Capsule matching fails closed on:
 
 - principal, project, session, or OAuth client mismatch;
-- expiry or revocation;
+- expiry, revocation or migrated blocked authority;
+- mutations under an explicitly read-only authority;
 - path arguments that resolve outside the capsule root, including nearest-existing
   ancestor symlink resolution;
-- exhausted call or mutation budgets;
-- file-count and command-length limits;
+- per-call file-count and command-length protections;
 - optional tool/group/read/write scope allowlists;
 - crossing from a source capsule into a different managed worktree;
 - profile, network, worktree, or hard autonomous exclusions.

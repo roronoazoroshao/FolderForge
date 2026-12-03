@@ -81,6 +81,15 @@ describe('facade adapter (MCP-in-MCP)', () => {
     expect(pdata.nextCursor).toBe(5);
   });
 
+  it('runs the same granted child sub-op beyond the former default window', async () => {
+    const { container, registry } = await setupFacade('readonly');
+    teardown = () => container.adapters.stopAll();
+    for (let i = 0; i < 65; i++) {
+      const result = await registry.call('serena__call_tool', { tool: 'inspect_state', args: {} });
+      expect(result.ok, result.error).toBe(true);
+    }
+  });
+
   it('dispatches through one governance pipeline and one sub-op audit identity', async () => {
     const { container, registry } = await setupFacade();
     teardown = () => container.adapters.stopAll();
@@ -95,12 +104,11 @@ describe('facade adapter (MCP-in-MCP)', () => {
 
     const calls = facadeAudit(container).filter((event) => event.type === 'tool_call');
     expect(calls.map((event) => event.tool)).toEqual(['serena__call_tool:op_042']);
-    const usage = container.rateLimiter.snapshot();
-    expect(usage.find((item) => item.tool === 'serena__call_tool')).toBeUndefined();
-    expect(usage.find((item) => item.tool === 'serena__call_tool:op_042')?.windowCount).toBe(1);
+    const results = facadeAudit(container).filter((event) => event.type === 'tool_result');
+    expect(results.map((event) => event.tool)).toEqual(['serena__call_tool:op_042']);
   });
 
-  it('denies a CRITICAL sub-op in safe mode without consuming quota', async () => {
+  it('denies a CRITICAL sub-op in safe mode without executing', async () => {
     const { container, registry } = await setupFacade('safe');
     teardown = () => container.adapters.stopAll();
 
@@ -117,9 +125,7 @@ describe('facade adapter (MCP-in-MCP)', () => {
       type: 'policy_deny',
       tool: 'serena__call_tool:danger_eval',
     }));
-    expect(container.rateLimiter.snapshot().some((item) =>
-      item.tool.startsWith('serena__call_tool')
-    )).toBe(false);
+    expect(facadeAudit(container).some(event => event.type === 'tool_result')).toBe(false);
   });
 
   it('list_tools ranks by relevance when a query is given', async () => {
@@ -181,16 +187,14 @@ describe('facade adapter (MCP-in-MCP)', () => {
     )).toBe(true);
   });
 
-  it('blocks a mutating sub-op in readonly mode without consuming quota', async () => {
+  it('blocks a mutating sub-op in readonly mode without executing', async () => {
     const { container, registry } = await setupFacade('readonly');
     teardown = () => container.adapters.stopAll();
 
     const res = await registry.call('serena__call_tool', { tool: 'op_001', args: {} });
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/readonly/i);
-    expect(container.rateLimiter.snapshot().some((item) =>
-      item.tool.startsWith('serena__call_tool')
-    )).toBe(false);
+    expect(facadeAudit(container).some(event => event.type === 'tool_result')).toBe(false);
   });
 
   it('policy_explain reports the same effective sub-op identity and decision', async () => {
@@ -220,7 +224,7 @@ describe('facade adapter (MCP-in-MCP)', () => {
     });
   });
 
-  it('binds HIGH approval to exact sub-op args and charges quota only after execution', async () => {
+  it('binds HIGH approval to exact sub-op args and audits only authorized execution', async () => {
     const { container, registry } = await setupFacade('safe');
     teardown = () => container.adapters.stopAll();
     const control = { principal: { id: 'agent:facade-test', role: 'agent' as const } };
@@ -231,9 +235,7 @@ describe('facade adapter (MCP-in-MCP)', () => {
       control
     );
     expect(first.approvalId).toMatch(/^appr_/);
-    expect(container.rateLimiter.snapshot().some((item) =>
-      item.tool.startsWith('serena__call_tool')
-    )).toBe(false);
+    expect(facadeAudit(container).some(event => event.type === 'tool_result')).toBe(false);
 
     container.policy.approvals.approve(first.approvalId!, 'once', 'admin:reviewer');
     const wrongArgs = await registry.call(
@@ -250,10 +252,7 @@ describe('facade adapter (MCP-in-MCP)', () => {
       control
     );
     expect(approved.ok).toBe(true);
-    const usage = container.rateLimiter.snapshot();
-    expect(usage.find((item) => item.tool === 'serena__call_tool')).toBeUndefined();
-    expect(usage.find((item) =>
-      item.tool === 'serena__call_tool:sensitive_write'
-    )?.windowCount).toBe(1);
+    const results = facadeAudit(container).filter((event) => event.type === 'tool_result');
+    expect(results.map(event => event.tool)).toEqual(['serena__call_tool:sensitive_write']);
   });
 });

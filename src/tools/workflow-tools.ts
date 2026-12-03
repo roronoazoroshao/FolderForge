@@ -9,6 +9,7 @@ import {
   type WorkflowStepDefinition,
 } from '../workflows/workflow-manager.js';
 import { defineTool } from './registry.js';
+import { paginate, readPageParams } from './pagination.js';
 
 const runSchema = { type: 'object', additionalProperties: true } as const;
 
@@ -308,11 +309,27 @@ export function workflowTools(): ToolDefinition[] {
     }),
     defineTool({
       name: 'workflow_list',
-      description: 'List recent persisted workflow runs without exposing raw unredacted definitions.',
+      description: 'Page persisted workflow runs without exposing raw unredacted definitions. Pass nextOffset as offset to enumerate all authorized runs.',
       group: 'workflow', mutates: false, risk: 'LOW',
-      inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 200 } } },
-      outputSchema: { type: 'object', properties: { runs: { type: 'array', items: runSchema } }, required: ['runs'] },
-      handler: async (args, ctx) => ({ ok: true, data: { runs: ctx.container.workflows.list(workflowPrincipal(ctx), Number(args.limit ?? 50)) } }),
+      inputSchema: { type: 'object', properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+        offset: { type: 'integer', minimum: 0 },
+      } },
+      outputSchema: { type: 'object', properties: {
+        runs: { type: 'array', items: runSchema },
+        total: { type: 'integer', minimum: 0 },
+        offset: { type: 'integer', minimum: 0 },
+        count: { type: 'integer', minimum: 0 },
+        truncated: { type: 'boolean' },
+        nextOffset: { type: ['integer', 'null'], minimum: 0 },
+      }, required: ['runs', 'total', 'offset', 'count', 'truncated', 'nextOffset'] },
+      handler: async (args, ctx) => {
+        const { offset, limit } = readPageParams(args, 50);
+        const { items: runs, ...page } = paginate(
+          ctx.container.workflows.listAll(workflowPrincipal(ctx)), offset, Math.min(200, limit),
+        );
+        return { ok: true, data: { runs, ...page } };
+      },
     }),
     defineTool({
       name: 'workflow_cancel',

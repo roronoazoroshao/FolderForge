@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { lstatSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SshSessionBroker } from '../../src/operator/ssh-session-broker.js';
@@ -40,6 +40,33 @@ describe('host-only SSH operator session broker', () => {
     const h = harness();
     expect(() => h.broker.openFromHost(h.options.serviceUid + 1)).toThrow('WRONG_OPERATOR_UID');
     expect(() => h.broker.exchangeBootstrap('forged-secret')).toThrow('SSH_BOOTSTRAP_UNAVAILABLE');
+  });
+
+  it('admits authenticated host sessions beyond the former fixed lease count', () => {
+    const h = harness();
+    const sessions = Array.from({ length: 129 }, () => {
+      const lease = h.broker.openFromHost(h.options.serviceUid);
+      return h.broker.exchangeBootstrap(lease.bootstrapSecret);
+    });
+    expect(new Set(sessions.map(session => session.sessionId)).size).toBe(129);
+    expect(h.broker.assertLiveSession(sessions[128]!.sessionId).source).toBe('ssh-remote-exec');
+    expect(() => h.broker.openFromHost(h.options.serviceUid + 1)).toThrow('WRONG_OPERATOR_UID');
+    h.broker.revokeLease(sessions[0]!.leaseId);
+    expect(() => h.broker.assertLiveSession(sessions[0]!.sessionId)).toThrow('SSH_SESSION_UNAVAILABLE');
+  });
+
+  it('reclaims expired bootstrap state without evicting live authenticated sessions', () => {
+    const h = harness();
+    const expired = h.broker.openFromHost(h.options.serviceUid);
+    const active = h.broker.openFromHost(h.options.serviceUid);
+    const session = h.broker.exchangeBootstrap(active.bootstrapSecret);
+    const receipt = join(h.options.operatorRoot, 'bootstrap-' + expired.leaseId + '.json');
+    expect(existsSync(receipt)).toBe(true);
+    h.now(h.epoch + 60_001);
+    h.broker.openFromHost(h.options.serviceUid);
+    expect(existsSync(receipt)).toBe(false);
+    expect(() => h.broker.exchangeBootstrap(expired.bootstrapSecret)).toThrow('SSH_BOOTSTRAP_UNAVAILABLE');
+    expect(h.broker.assertLiveSession(session.sessionId).source).toBe('ssh-remote-exec');
   });
 
   it('expires bootstrap in at most 60s and live sessions after 15m idle or 8h absolute', () => {

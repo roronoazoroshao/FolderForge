@@ -14,7 +14,12 @@ folderforge control start            # then pick the `adaptive` preset per insta
 ```
 
 `adaptive` is also a valid fleet tools preset (`FLEET_TOOLS_PRESETS`) and is
-offered in the Mission Control Fleet dropdown.
+offered in the Mission Control Fleet dropdown. It may also be explicitly
+selected in ChatGPT Quick, Secure OAuth and OpenAI-tunnel connections with
+`--tools-preset adaptive`; the preset is preserved when reusing generated OAuth
+configuration. Pass the flag on each OpenAI-tunnel run. This does not
+automatically change profile defaults or owner grants. See
+[ChatGPT connection](chatgpt-connect.md).
 
 At runtime an agent can route itself onto the adaptive surface without a
 restart: `workspace_route({ preset: "adaptive" })` switches the visible set to
@@ -31,6 +36,10 @@ the same core + gateway (keeping the recovery tools visible), and
   group, frozen risk/mutates, output-schema presence, and `availability`:
   `direct` (listed), `gateway` (callable only through the gateway), or
   `unavailable` (unknown or admin-only). Routing metadata, not authorization.
+  Batch lookup accepts `{ names: [...] }` without a tool-count cap. Large
+  responses include `nextOffset` and `truncated`; submit the same `names`
+  with `offset: nextOffset` until `nextOffset` is null. Paging protects
+  response size, not access to the tools.
 - `call_runtime_tool` — the gateway to every other registered agent-facing
   tool (including child-adapter wrappers): `{ name, arguments }`.
 
@@ -39,10 +48,10 @@ the same core + gateway (keeping the recovery tools visible), and
 The gateway is NOT a governance bypass. `call_runtime_tool`'s `classifyCall`
 delegates to the target tool's own classification — including dynamic
 re-classification such as `shell_exec`'s minimum HIGH — so the single policy +
-capsule + OAuth-scope + approval + rate-limit + audit pipeline runs exactly as
+capsule + OAuth-scope + approval + audit pipeline runs exactly as
 a direct call to that target, and the audit trail is keyed with the target's
 name. The handler then invokes the target handler directly; there is no nested
-second pipeline, so no double approvals or double rate-limit charges.
+second pipeline, so no duplicate approvals or audit events.
 
 Refusals are fail-closed: unknown names, admin-only tools, and the gateway pair
 itself (recursion) are rejected with an actionable error pointing at

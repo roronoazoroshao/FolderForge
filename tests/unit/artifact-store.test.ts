@@ -54,40 +54,41 @@ describe('ArtifactStore', () => {
     expect(() => store.read(artifact.id)).toThrow(/integrity mismatch/i);
   });
 
-  it('enforces per-object, total-byte, and count quotas', () => {
-    const objectBound = new ArtifactStore(root, {
-      maxArtifactBytes: 3,
-      maxTotalBytes: 10,
-      maxArtifacts: 10,
-    });
+  it('retains the per-object bound where data is loaded in memory', () => {
+    const objectBound = new ArtifactStore(root, { maxArtifactBytes: 3 });
     expect(() => objectBound.put(Buffer.from('four'), 'text/plain')).toThrow(/1-3 bytes/);
-
-    const totalRoot = mkdtempSync(join(tmpdir(), 'folderforge-artifacts-total-'));
-    try {
-      const total = new ArtifactStore(totalRoot, {
-        maxArtifactBytes: 10,
-        maxTotalBytes: 5,
-        maxArtifacts: 2,
-      });
-      total.put(Buffer.from('abc'), 'text/plain');
-      expect(() => total.put(Buffer.from('def'), 'text/plain')).toThrow(/total byte quota/i);
-    } finally {
-      rmSync(totalRoot, { recursive: true, force: true });
-    }
-
-    const countRoot = mkdtempSync(join(tmpdir(), 'folderforge-artifacts-count-'));
-    try {
-      const count = new ArtifactStore(countRoot, {
-        maxArtifactBytes: 10,
-        maxTotalBytes: 100,
-        maxArtifacts: 1,
-      });
-      count.put(Buffer.from('one'), 'text/plain');
-      expect(() => count.put(Buffer.from('two'), 'text/plain')).toThrow(/count quota/i);
-    } finally {
-      rmSync(countRoot, { recursive: true, force: true });
-    }
   });
+
+  it('ignores legacy count settings without losing existing artifacts', () => {
+    const oldOptions = { maxArtifactBytes: 10, maxArtifacts: 1 };
+    const store = new ArtifactStore(root, oldOptions);
+    const first = store.put(Buffer.from('abc'), 'text/plain');
+    const second = new ArtifactStore(root, oldOptions).put(Buffer.from('def'), 'text/plain');
+    expect(store.read(first.id).data.toString()).toBe('abc');
+    expect(store.read(second.id).data.toString()).toBe('def');
+    expect(store.stats()).toEqual({ count: 2, bytes: 6 });
+  });
+
+  it('continues saving artifacts beyond the retired aggregate-byte budget', () => {
+    const oldOptions = { maxArtifactBytes: 10, maxTotalBytes: 5 };
+    const store = new ArtifactStore(root, oldOptions);
+    const first = store.put(Buffer.from('abc'), 'text/plain');
+    const second = store.put(Buffer.from('def'), 'text/plain');
+    expect(store.read(first.id).data.toString()).toBe('abc');
+    expect(store.read(second.id).data.toString()).toBe('def');
+    expect(store.stats()).toEqual({ count: 2, bytes: 6 });
+  });
+
+  it('reports the whole inventory above the former 1000-entry ceiling with paginated retrieval', () => {
+    const store = new ArtifactStore(root);
+    for (let i = 0; i < 1001; i += 1) store.put(Buffer.from(String(i)), 'text/plain');
+    expect(store.stats().count).toBe(1001);
+    const page1 = store.list(1000, 0);
+    const page2 = store.list(1000, 1000);
+    expect(page1).toHaveLength(1000);
+    expect(page2).toHaveLength(1);
+    expect(page1.map((item) => item.id)).not.toContain(page2[0]!.id);
+  }, 60_000);
 
   it('compares PNG artifacts, reports exact pixel differences, and stores a diff', () => {
     const store = new ArtifactStore(root);

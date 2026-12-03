@@ -39,6 +39,7 @@ import { SshOperatorWebSessions } from "./ssh-operator-session.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { PolicyMode, ToolPrincipal } from "../core/types.js";
 import { adminPrincipalFromCredential } from "../core/principal.js";
+import { canonicalCandidatePath, isPathWithin } from "../core/path-identity.js";
 import { ApprovalResolutionError } from "../policy/approvals.js";
 import { makeCloudflareClient } from "../cloudflare/api-client.js";
 import {
@@ -61,9 +62,8 @@ import { verifyOpenAiKey } from "../control/openai-verify.js";
 import { defaultPidAlive, publicFleetInstance } from "../provisioner/fleet-manager.js";
 import { logger } from "../core/logger.js";
 import { MISSION_CONTROL_OPERATOR_ROLE } from "../operator/mission-control.js";
-import { describeConfig } from "../operator/config-descriptors.js";
-import { RateLimitSettingsError } from "../operator/rate-limit-settings.js";
 import { GROUP_PRESETS, resolveActiveTools } from "../tools/index.js";
+import { paginate } from "../tools/pagination.js";
 import { readFolderForgeVersion } from "../core/version.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -126,7 +126,7 @@ export function isLoopbackHost(host: string): boolean {
  * public binds and non-loopback peers are NEVER elevation authority.
  * This is an explicit privilege of the OS-owner-created 0600 admin token.
  */
-/** Strict browser origin check for signed-owner quota writes (no URL tokens). */
+/** Strict browser origin check for signed-owner mutations (no URL tokens). */
 function sameOriginOperatorMutation(req: IncomingMessage): boolean {
   const origin = req.headers.origin;
   const host = req.headers.host;
@@ -162,9 +162,6 @@ function authenticatedLoopbackDashboardOwner(req: IncomingMessage, opts: Dashboa
  *   POST /approvals/:id/approve  -> approve (body: { scope?: 'once'|'session' })
  *   POST /approvals/:id/deny     -> deny
  *   POST /policy/mode             -> change persistent runtime policy mode (admin only)
- *   GET  /operator/config      -> redacted read-only allowlisted configuration inventory
- *   GET  /operator/config/quota -> current parent shell_exec quota and usage
- *   POST /operator/config/validate|apply -> bounded owner-only quota validation/persistence
  *   GET/POST /runtime/settings    -> read/change persistent, bounded terminal limits (admin only)
  *   GET  /fleet                    -> provisioned per-folder MCP instances
  *   POST /fleet                    -> provision a folder (preset/policy + none|token|api-key|oauth auth)
@@ -212,9 +209,6 @@ export function startDashboard(
     throw new Error("Dashboard bound to a non-loopback host requires a token");
   }
 
-  // Load this Dashboard's persisted quota before serving any endpoint or
-  // tool call. Dashboardless Fleet children must not inherit parent quota.
-  void container.rateLimitSettings;
   const sshOperatorWebSessions = opts.sshOperatorBroker
     ? new SshOperatorWebSessions(opts.sshOperatorBroker) : null;
   const server = createServer((req, res) => {
@@ -369,9 +363,18 @@ function defaultBrowsePoint(): string {
 
 /** True when `target` equals or sits inside `root`. */
 function isWithinDir(root: string, target: string): boolean {
-  const from = resolve(root);
-  const to = resolve(target);
-  return to === from || to.startsWith(from + sep);
+  return isPathWithin(resolve(root), resolve(target));
+}
+
+/** Keep display roots lexical, but authorize against the pinned canonical grants. */
+function canonicalBrowseTarget(container: Container, roots: string[], target: string): string | undefined {
+  if (!roots.some(root => isWithinDir(root, target))) return undefined;
+  try {
+    const canonical = canonicalCandidatePath(target);
+    return container.policy.path.isInsideAllowed(canonical) ? canonical : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -844,13 +847,17 @@ function missionControlSnapshot(
   container: Container,
   registry: ToolRegistry,
   principal: ToolPrincipal,
+  taskOffset: number,
+  verificationOffset: number,
 ): Record<string, unknown> {
-  const tasks = container.workflows.list(principal, 100);
+  const allTasks = container.workflows.listAll(principal);
+  const { items: tasks, ...taskPage } = paginate(allTasks, taskOffset, 100);
   const capsules = container.capsules.list();
   const isolations = container.isolation.listObserved();
   const processes = container.processes.list();
   const approvals = container.policy.approvals.pending();
-  const verifications = container.verifications.list(principal, 100);
+  const allVerifications = container.verifications.listAll(principal);
+  const { items: verifications, ...verificationPage } = paginate(allVerifications, verificationOffset, 100);
   const activeCalls = registry.listActiveCalls();
   const recentActivity = container.audit
     .recent(100)
@@ -867,9 +874,10 @@ function missionControlSnapshot(
     .slice(0, 50);
   const activeCapsules = capsules.filter(
     (capsule) =>
+      capsule.authorityRestriction !== 'blocked' &&
       !capsule.revokedAt && Date.parse(capsule.expiresAt) > Date.now(),
   );
-  const proofPackCount = tasks.reduce(
+  const proofPackCount = allTasks.reduce(
     (count, task) => count + task.proofPacks.length,
     0,
   );
@@ -884,9 +892,9 @@ function missionControlSnapshot(
     summary: {
       activeCalls: activeCalls.length,
       authorizedSessions: activeCapsules.length,
-      tasks: tasks.length,
-      runningTasks: tasks.filter((task) => task.state === "running").length,
-      pausedTasks: tasks.filter((task) => task.state === "paused").length,
+      tasks: allTasks.length,
+      runningTasks: allTasks.filter((task) => task.state === "running").length,
+      pausedTasks: allTasks.filter((task) => task.state === "paused").length,
       pendingApprovals: approvals.length,
       managedProcesses: processes.length,
       activeProcesses: processes.filter(
@@ -894,11 +902,11 @@ function missionControlSnapshot(
       ).length,
       isolations: isolations.length,
       proofPacks: proofPackCount,
-      verificationRuns: verifications.length,
-      runningVerifications: verifications.filter(
+      verificationRuns: allVerifications.length,
+      runningVerifications: allVerifications.filter(
         (run) => run.state === "running",
       ).length,
-      verificationIssues: verifications.filter(
+      verificationIssues: allVerifications.filter(
         (run) => run.overall === "failed" || run.overall === "unavailable",
       ).length,
     },
@@ -913,10 +921,13 @@ function missionControlSnapshot(
       workspaceRoot: capsule.workspaceRoot,
       expiresAt: capsule.expiresAt,
       usage: capsule.usage,
+      authorityRestriction: capsule.authorityRestriction,
     })),
     tasks,
+    taskPage,
     approvals,
     verifications,
+    verificationPage,
     processes,
     isolations,
     recentActivity,
@@ -1319,7 +1330,8 @@ async function handle(
         ? body.path
         : roots[0]!,
     );
-    if (!roots.some((r) => isWithinDir(r, target))) {
+    const canonicalTarget = canonicalBrowseTarget(container, roots, target);
+    if (!canonicalTarget) {
       return sendJson(res, 403, {
         error: "forbidden",
         message: `Browsing is restricted to the allowed roots: ${roots.join(", ")}`,
@@ -1327,7 +1339,7 @@ async function handle(
     }
     let entries;
     try {
-      entries = readdirSync(target, { withFileTypes: true });
+      entries = readdirSync(canonicalTarget, { withFileTypes: true });
     } catch {
       return sendJson(res, 404, {
         error: "not_found",
@@ -1339,21 +1351,26 @@ async function handle(
         if (!e.isDirectory()) return false;
         if (e.name === "node_modules" || e.name.startsWith(".")) return false;
         try {
-          return !lstatSync(join(target, e.name)).isSymbolicLink();
+          return !lstatSync(join(canonicalTarget, e.name)).isSymbolicLink();
         } catch {
           return false;
         }
       })
       .map((e) => ({ name: e.name, path: join(target, e.name) }))
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .slice(0, 200);
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const offset = body?.offset ?? 0;
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      return sendJson(res, 400, { error: 'invalid_offset' });
+    }
+    const { items: folderPage, ...page } = paginate(directories, offset, 200);
     return sendJson(res, 200, {
       path: target,
       parent: dirname(target),
-      canGoUp: roots.some((r) => isWithinDir(r, dirname(target))),
+      canGoUp: canonicalBrowseTarget(container, roots, dirname(target)) !== undefined,
       home: homedir(),
       root: roots.find((r) => isWithinDir(r, target)) ?? roots[0],
-      directories,
+      directories: folderPage,
+      ...page,
     });
   }
 
@@ -1375,14 +1392,15 @@ async function handle(
       });
     }
     const target = join(parent, name);
-    if (!roots.some((r) => isWithinDir(r, target))) {
+    const canonicalTarget = canonicalBrowseTarget(container, roots, target);
+    if (!canonicalTarget) {
       return sendJson(res, 403, {
         error: "forbidden",
         message: `Creating folders is restricted to the allowed roots: ${roots.join(", ")}`,
       });
     }
     try {
-      mkdirSync(target, { recursive: true });
+      mkdirSync(canonicalTarget, { recursive: true });
     } catch (err) {
       return sendJson(res, 409, {
         error: "mkdir_failed",
@@ -1433,10 +1451,15 @@ async function handle(
   }
 
   if (method === "GET" && path === "/mission-control") {
+    const taskOffset = Number(url.searchParams.get("taskOffset") ?? 0);
+    const verificationOffset = Number(url.searchParams.get("verificationOffset") ?? 0);
+    if (![taskOffset, verificationOffset].every(offset => Number.isSafeInteger(offset) && offset >= 0)) {
+      return sendJson(res, 400, { error: "invalid_offset" });
+    }
     return sendJson(
       res,
       200,
-      missionControlSnapshot(container, registry, principal),
+      missionControlSnapshot(container, registry, principal, taskOffset, verificationOffset),
     );
   }
 
@@ -2681,82 +2704,6 @@ async function handle(
       detail: { approvalId: id, approverId: principal.id },
     });
     return sendJson(res, 200, { approval: result });
-  }
-
-  if (method === 'GET' && path === '/operator/config/quota') {
-    res.setHeader('cache-control', 'no-store');
-    return sendJson(res, 200, container.rateLimitSettings.describe(container.rateLimiter));
-  }
-
-  if (method === 'POST' &&
-      (path === '/operator/config/validate' || path === '/operator/config/apply')) {
-    if (!authenticatedLoopbackDashboardOwner(req, opts)) {
-      return sendJson(res, 403, { error: 'SIGNED_OWNER_REQUIRED' });
-    }
-    if (!sameOriginOperatorMutation(req)) {
-      return sendJson(res, 403, { error: 'CONFIG_ORIGIN_DENIED' });
-    }
-    if ((req.headers['content-type'] ?? '').toString().split(';')[0]?.trim().toLowerCase() !== 'application/json') {
-      return sendJson(res, 415, { error: 'INVALID_CONTENT_TYPE' });
-    }
-    if (container.missionControl.isWriteFreezeActive()) {
-      return sendJson(res, 409, { error: 'CONFIG_WRITE_FROZEN' });
-    }
-    const body = await readJsonBody(req);
-    try {
-      const preview = container.rateLimitSettings.validate(body);
-      if (path.endsWith('/validate')) {
-        return sendJson(res, 200, preview);
-      }
-      // Audit the exact allowlisted diff BEFORE a durable mutation. A failing
-      // audit store refuses the write rather than silently modifying policy.
-      const before = container.rateLimitSettings.describe(container.rateLimiter);
-      container.audit.record({
-        type: 'policy_change',
-        summary: 'shell_exec_quota_change_requested',
-        detail: {
-          actorId: principal.id, revision: before.revision,
-          before: before.effective, proposed: preview.effective,
-        },
-      }, { required: true });
-      const applied = container.rateLimitSettings.apply(body, principal.id, container.rateLimiter);
-      // The required pre-commit intent and the 0600 revisioned record are
-      // durable proof; this follow-up log is best-effort to avoid returning
-      // a false failure after the on-disk quota has already been committed.
-      try {
-        container.audit.record({
-          type: 'policy_change',
-          summary: 'shell_exec_quota_change_applied',
-          detail: {
-            actorId: principal.id, revision: applied.revision,
-            before: before.effective, after: applied.effective,
-          },
-        }, { required: false });
-      } catch (auditError) {
-        logger.warn({ err: String(auditError), revision: applied.revision },
-          'Quota post-commit audit unavailable');
-      }
-      res.setHeader('cache-control', 'no-store');
-      return sendJson(res, 200, applied);
-    } catch (error) {
-      if (error instanceof RateLimitSettingsError) {
-        const status = error.code === 'invalid_quota' ? 400
-          : error.code === 'quota_locked' ? 423
-          : error.code === 'commit_uncertain' ? 503 : 409;
-        return sendJson(res, status, { error: error.code, message: error.message });
-      }
-      // Filesystem/audit errors are never returned verbatim to the browser.
-      logger.error({ err: String(error) }, 'Quota edit failed; inspect host audit/storage state');
-      return sendJson(res, 503, { error: 'CONFIG_WRITE_UNAVAILABLE' });
-    }
-  }
-
-  if (method === "GET" && path === "/operator/config") {
-    return sendJson(res, 200, {
-      scope: "parent",
-      readOnly: true,
-      descriptors: describeConfig(container),
-    });
   }
 
   if (method === "GET" && path === "/runtime/settings") {

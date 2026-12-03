@@ -20,8 +20,7 @@ the effective sub-op risk is resolved per call via
 resolve the selected sub-tool's synthetic identity, risk, mutation flag, and
 approval arguments before OAuth and policy evaluation. The logical sub-tool then
 passes through one governance pipeline only. This prevents the facade envelope
-from blocking LOW reads in `readonly`, avoids consuming wrapper quota before a
-sub-tool denial/approval, and keeps one audit/rate-limit identity per operation.
+from blocking LOW reads in `readonly` and keeps one audit identity per operation.
 The public `call_tool` schema remains a conservative mutating envelope because MCP
 annotations and listed OAuth schemes cannot vary by arguments; request-time
 enforcement uses the narrower concrete classification.
@@ -32,16 +31,15 @@ FolderForge proxies child MCP servers by discovering their tools via `tools/list
 and re-exporting each one namespaced as `<adapter>__<tool>` (see
 `docs/adapters.md`, `src/tools/adapter-tools.ts`, `src/tools/index.ts`).
 
-Many agents/clients cap an integration at **~50 tools**. Native FolderForge is
-already tuned to that ceiling via `GROUP_PRESETS` + `PRESET_TOOL_CAP`
-(`vibe-lite` lands at exactly 50). But a single child server can be huge:
+Some external agents/clients cap an integration at **~50 tools**. FolderForge
+now uses relevance-based group selection without an artificial count ceiling.
+A single child server can still advertise many operations:
 
 - **Godot MCP** targets **149 tools** across 26 families (`docs/godot-mcp.md`).
 
-Namespacing all 149 out blows the cap instantly and crowds out every native
-tool. Today the only lever is to hide most of them — which means the child is
-never usable in full. We need a way to keep **all 100+ child ops reachable while
-consuming ~1 slot** on the agent side.
+Namespacing all 149 out may exceed a client-side discovery limit or crowd its
+context. The facade keeps **all child operations reachable** without consuming
+one advertised slot per operation and without enforcing an internal usage limit.
 
 The chosen shape (confirmed with the maintainer):
 
@@ -68,7 +66,7 @@ The chosen shape (confirmed with the maintainer):
   `mutates:true` default), routed through `ToolRegistry.call`.
 - `src/tools/registry.ts` — `ToolRegistry.call` runs the **whole governance
   pipeline per call**: audit record → `policy.evaluate(name, risk, mutates,
-args)` → approval (dashboard or elicitation) → rate limit → handler → audit
+args)` → approval (dashboard or elicitation) → handler → audit
   result. This is the pipeline we must keep hitting once per sub-op.
 - `src/server/mcp-server.ts` — `tools/list` returns `registry.listActive()`;
   `tools/call` delegates to `registry.call(name, args, control)`. `control`
@@ -136,7 +134,7 @@ step 2        ->  godot__call_tool({ tool:"open_scene", args:{ path:"..." } })
 - **Governance:** clean. Before the handler runs, `classifyCall` looks up the
   sub-tool's risk/mutation contract and supplies a synthetic per-sub-op identity
   (for example `godot__call_tool:open_scene`). Policy mode, OAuth step-up,
-  approval, rate-limit, handler execution, and audit then run once for that
+  approval, handler execution, and audit then run once for that
   logical sub-op. `list_tools` is LOW/read-only. The dispatcher cannot downgrade
   risk because classification comes from the adapter risk map, not caller args.
 - **Schema-lock:** the generated facade pair and child catalog are dynamic adapter
@@ -186,13 +184,13 @@ handler runs, `ToolDefinition.classifyCall` resolves the sub-tool's `risk` and
 `mutates` values (from a per-adapter risk map — for Godot, the 149-tool bands in
 `docs/godot-mcp.md`; default `MEDIUM`/`mutates:true` otherwise), its synthetic
 identity, and its approval arguments. OAuth → `PolicyEngine.evaluate` → approval
-→ rate-limit → handler → audit then runs once under that effective contract.
+→ handler → audit then runs once under that effective contract.
 Consequences:
 
 - `game_eval` (CRITICAL) still requires `danger` mode + approval even via facade.
 - Audit records the **real sub-tool** (`summary`/`detail` carry
   `godot:open_scene`), so the trail is not blurred to one dispatcher line.
-- Rate limits count per sub-op, not per dispatcher.
+- No artificial usage count is charged to either the sub-op or dispatcher.
 
 **Schema-lock & dynamic surface.** Facade tools are generated per adapter and
 are therefore excluded from `FROZEN_TOOLS`, like every other namespaced adapter
@@ -277,7 +275,7 @@ Steps are sequenced so each is independently reviewable and CI-green.
   only after pre-pipeline dynamic classification.
 - **[x] Step 5 — Single-pass governance.** Add `ToolDefinition.classifyCall` and
   resolve the sub-op identity/risk/mutation/approval args before OAuth and policy.
-  Registry, policy, approval, quota, handler, and audit execute once per sub-op.
+  Registry, policy, approval, handler, and audit execute once per sub-op.
 - **[x] Step 6 (see deviation note above) — Dynamic schema contract.** Keep
   generated adapter facade names outside `FROZEN_TOOLS`; pin their envelope and
   per-call behavior through builder code, integration tests, and docs.

@@ -57,8 +57,14 @@ export type RegistrationStrategy = "dcr" | "predefined";
 export type CheckState =
   "pass" | "pending" | "pending_user_login" | "fail" | "not_run";
 export type ChatGptPolicyMode = "readonly" | "safe" | "dev" | "danger";
-export type ChatGptToolsPreset =
-  "vibe" | "vibe-lite" | "readonly" | "full" | "godot";
+export const CHATGPT_TOOLS_PRESETS = [
+  "vibe", "vibe-lite", "readonly", "full", "godot", "adaptive",
+] as const;
+export type ChatGptToolsPreset = (typeof CHATGPT_TOOLS_PRESETS)[number];
+export const MCP_TOOL_LIST_COMPATIBILITY_HINT =
+  "If an external MCP client rejects the advertised tool list, explicitly choose --tools-preset adaptive. " +
+  "It lists a typed core and routes other registered agent tools through the governed gateway; " +
+  "review the selected capabilities. Policy and authorization still apply.";
 export type ChatGptProfile = "safe" | "developer" | "full";
 export type DcrClientPolicy = "allow-all" | "require-grant";
 export type ChatGptAdapter =
@@ -453,7 +459,7 @@ export function parseChatGptArgs(
       case "--tools-preset":
         options.toolsPreset = parseEnum(
           valueAfter(argv, index, arg),
-          ["vibe", "vibe-lite", "readonly", "full", "godot"] as const,
+          CHATGPT_TOOLS_PRESETS,
           arg,
         );
         index += 1;
@@ -569,7 +575,8 @@ export function chatGptHelp(): string {
     "      --profile <id>      safe|developer|full (default developer)",
     "      --full-access       Shortcut for --profile full (danger policy + full built-in tools)",
     "      --policy <mode>     readonly|safe|dev|danger; persisted to YAML",
-    "      --tools-preset <id> vibe|vibe-lite|readonly|full|godot; persisted to YAML",
+    `      --tools-preset <id> ${CHATGPT_TOOLS_PRESETS.join("|")}; persisted to YAML`,
+    "      adaptive lists a typed core plus the governed gateway for clients with listing constraints.",
     "      --adapters <list>   playwright,serena,desktop-commander,godot,all,none",
     "      --dashboard         Enable the local dashboard (disabled by default for ChatGPT)",
     "      --no-dashboard      Persistently disable the local dashboard",
@@ -1632,13 +1639,6 @@ function readExistingChatGptConfig(path: string): ExistingChatGptConfig {
       "dev",
       "danger",
     ];
-    const presets: ChatGptToolsPreset[] = [
-      "vibe",
-      "vibe-lite",
-      "readonly",
-      "full",
-      "godot",
-    ];
     const profiles: ChatGptProfile[] = ["safe", "developer", "full"];
     const adapters: ChatGptAdapter[] = [];
     if (config.adapters?.playwright?.enabled) adapters.push("playwright");
@@ -1654,7 +1654,7 @@ function readExistingChatGptConfig(path: string): ExistingChatGptConfig {
     )
       ? (config.policy?.defaultMode as ChatGptPolicyMode)
       : undefined;
-    const toolsPreset = presets.includes(
+    const toolsPreset = CHATGPT_TOOLS_PRESETS.includes(
       config.tools?.preset as ChatGptToolsPreset,
     )
       ? (config.tools?.preset as ChatGptToolsPreset)
@@ -2369,10 +2369,8 @@ async function connect(
     );
     if (settings.adapters.length > 0)
       sink.line(`✓ Adapters enabled: ${settings.adapters.join(", ")}`);
-    if (settings.toolsPreset === "full") {
-      warnings.push(
-        "The full tool preset may advertise more tools than some MCP clients accept. Use --tools-preset vibe-lite if ChatGPT rejects the tool list.",
-      );
+    if (settings.toolsPreset !== "adaptive") {
+      warnings.push(MCP_TOOL_LIST_COMPATIBILITY_HINT);
     }
     if (settings.policyMode === "danger") {
       warnings.push(

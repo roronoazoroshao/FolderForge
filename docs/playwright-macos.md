@@ -282,7 +282,7 @@ behavior and are reported as `source=custom`.
 `--policy danger` bypasses all manual approval requirements for authorized tools,
 including CRITICAL actions. With `--no-dashboard`, no approval channel is needed
 in danger mode; explicit denies, destructive-command blocks, containment,
-authorization, audit, and rate limits remain enforced. The legacy
+authorization, audit and resource/protocol protections remain enforced. The legacy
 `--dangerously-allow-critical` flag is a deprecated no-op.
 
 Use danger mode only on an isolated or tightly controlled development machine.

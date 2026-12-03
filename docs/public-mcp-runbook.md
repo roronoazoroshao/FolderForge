@@ -26,13 +26,13 @@ public bind). Read fully before the first exposure.
    `tunnel_start` — both are HIGH risk and audited. Note the tunnel id.
 5. **Audit**: confirm `audit_recent` shows the `tunnel_event` /
    `provision_event` entries you expect.
-6. **Rate limits**: keep `rateLimit.enabled = true` on public endpoints.
+6. **Resource safety**: monitor host capacity; keep finite request/output, concurrency/backpressure, transport validation and timeout protections. FolderForge does not meter authorized calls by usage count. Separate external infrastructure policies may still apply.
 
 ## Operating rules
 
 - Treat `policyMode: danger` itself as zero-manual-approval. On tunnel-exposed
   or otherwise public instances, use it only when the authentication, scope,
-  workspace containment, hard-deny rules, audit, and rate-limit posture are
+  workspace containment, hard-deny rules, audit, and resource/security posture are
   intentionally strong enough for autonomous HIGH/CRITICAL execution.
 - Rotate fleet tokens on suspicion or schedule; rotation restarts the
   instance (`restartRequired`).

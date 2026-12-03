@@ -10,7 +10,7 @@
  *    Its `classifyCall` delegates to the TARGET tool's own classification
  *    (including dynamic re-classification such as shell_exec's minimum HIGH),
  *    so the single governance pipeline — OAuth scope gate, workspace capsule,
- *    policy evaluate, approval, rate limit, audit — is keyed exactly as a
+ *    policy evaluate, approval, audit — is keyed exactly as a
  *    direct call to that target. The handler then invokes the target's
  *    handler with the same context: one pipeline, no nested dispatch, no
  *    bypass. Unknown names, admin-only tools, and the gateway pair itself
@@ -29,6 +29,10 @@ export const ADAPTIVE_PRESET = 'adaptive';
 
 export const GATEWAY_CALL_TOOL = 'call_runtime_tool';
 export const GATEWAY_MANIFEST_TOOL = 'tool_manifest';
+
+// Bound response amplification for large descriptions, not the number of
+// tools in the catalog or request. Every remaining name has a continuation.
+const MANIFEST_PAGE_BYTES = 256 * 1024;
 
 /**
  * High-frequency coding core advertised directly on the adaptive surface.
@@ -80,10 +84,14 @@ export const ADAPTIVE_SURFACE_TOOLS: readonly string[] = [
 export type ToolAvailability = 'direct' | 'gateway' | 'unavailable';
 
 /** Resolve how one tool is reachable from the current surface. */
-export function toolAvailability(registry: ToolRegistry, name: string): ToolAvailability {
+export function toolAvailability(
+  registry: ToolRegistry,
+  name: string,
+  activeNames?: ReadonlySet<string>,
+): ToolAvailability {
   const tool = registry.get(name);
   if (!tool || tool.audience !== 'agent') return 'unavailable';
-  const visible = registry.listAgentActive().some((entry) => entry.name === name);
+  const visible = activeNames?.has(name) ?? registry.listAgentActive().some((entry) => entry.name === name);
   return visible ? 'direct' : 'gateway';
 }
 
@@ -151,7 +159,7 @@ export function buildGatewayTools(registry: ToolRegistry): ToolDefinition[] {
       const targetArgs = targetArguments(args);
       // Delegate to the target's own classification (including dynamic ones
       // such as shell_exec's per-command minimum HIGH), so policy, OAuth scope
-      // checks, capsules, rate limits, and audit are keyed exactly as a direct
+      // checks, capsules, and audit are keyed exactly as a direct
       // call to that target.
       return (
         registry.classifyCall(target.name, targetArgs) ?? {
@@ -186,8 +194,9 @@ export function buildGatewayTools(registry: ToolRegistry): ToolDefinition[] {
       'group, risk/mutates, output-schema presence, and current routing ' +
       "(`availability`: 'direct' when listed, 'gateway' when callable only via " +
       `${GATEWAY_CALL_TOOL}, 'unavailable' otherwise). Describes invocation ` +
-      'routing, not authorization. Accepts "names" (array, max 50) to describe ' +
-      'several tools in one call.',
+      'routing, not authorization. Accepts "names" (array) to describe several ' +
+      'tools in one call; if metadata is large, pass the same names with the ' +
+      'returned nextOffset to continue until nextOffset is null.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,7 +204,12 @@ export function buildGatewayTools(registry: ToolRegistry): ToolDefinition[] {
         names: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Batch mode: describe several tools in one call (max 50).',
+          description: 'Batch mode: describe the requested tools with explicit continuation if needed.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Batch continuation offset from the previous response (default 0).',
         },
       },
       required: [],
@@ -206,16 +220,35 @@ export function buildGatewayTools(registry: ToolRegistry): ToolDefinition[] {
       properties: {
         name: { type: 'string' },
         availability: { type: 'string', enum: ['direct', 'gateway', 'unavailable'] },
+        manifests: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              availability: { type: 'string', enum: ['direct', 'gateway', 'unavailable'] },
+            },
+            required: ['name', 'availability'],
+          },
+        },
+        total: { type: 'integer', minimum: 0 },
+        offset: { type: 'integer', minimum: 0 },
+        nextOffset: { type: ['integer', 'null'], minimum: 0 },
+        truncated: { type: 'boolean' },
       },
-      required: ['name', 'availability'],
+      anyOf: [
+        { required: ['name', 'availability'] },
+        { required: ['manifests', 'total', 'offset', 'nextOffset', 'truncated'] },
+      ],
     },
     group: 'gateway',
     mutates: false,
     risk: 'LOW',
     handler: async (args): Promise<ToolResult> => {
+      const activeNames = new Set(registry.listAgentActive().map(tool => tool.name));
       const describeOne = (raw: unknown) => {
         const name = typeof raw === 'string' ? raw.trim() : '';
-        const availability = name ? toolAvailability(registry, name) : 'unavailable';
+        const availability = name ? toolAvailability(registry, name, activeNames) : 'unavailable';
         const tool = name ? registry.get(name) : undefined;
         if (!tool || availability === 'unavailable') {
           return { name, availability: 'unavailable' as ToolAvailability };
@@ -234,7 +267,34 @@ export function buildGatewayTools(registry: ToolRegistry): ToolDefinition[] {
         };
       };
       if (Array.isArray(args.names)) {
-        return { ok: true, data: { manifests: args.names.slice(0, 50).map(describeOne) } };
+        const requestedOffset = args.offset ?? 0;
+        if (typeof requestedOffset !== 'number' || !Number.isSafeInteger(requestedOffset) || requestedOffset < 0) {
+          return { ok: false, error: 'tool_manifest: "offset" must be a non-negative integer.' };
+        }
+        const total = args.names.length;
+        const offset = Math.min(requestedOffset, total);
+        const manifests: ReturnType<typeof describeOne>[] = [];
+        let bytes = 0;
+        let end = offset;
+        for (; end < total; end++) {
+          const manifest = describeOne(args.names[end]);
+          const addedBytes = Buffer.byteLength(JSON.stringify(manifest)) + 1;
+          // Keep at least one item even if its schema alone exceeds the page
+          // size: the existing single-name lookup returns that same schema.
+          if (manifests.length > 0 && bytes + addedBytes > MANIFEST_PAGE_BYTES) break;
+          manifests.push(manifest);
+          bytes += addedBytes;
+        }
+        return {
+          ok: true,
+          data: {
+            manifests,
+            total,
+            offset,
+            nextOffset: end < total ? end : null,
+            truncated: end < total,
+          },
+        };
       }
       const name = typeof args.name === 'string' ? args.name.trim() : '';
       if (!name) {

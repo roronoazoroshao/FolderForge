@@ -41,7 +41,7 @@ you need packet-level loss, jitter, DNS faults, or exact mobile-radio behavior.
 
 `browser_eval` and arbitrary JavaScript are deliberately excluded. Each browser
 action re-enters the normal agent registry, so it keeps its own policy,
-rate-limit, approval, cancellation, and audit event. The flow returns bounded
+approval, cancellation, and audit event. The flow returns bounded
 per-step evidence; image blocks are represented by MIME type and byte count
 rather than duplicating base64.
 

@@ -18,6 +18,7 @@ import {
   buildTunnelClientArgs,
   deriveOpenAiTunnelResource,
   executeOpenAiTunnelCli,
+  openAiTunnelHelp,
   parseOpenAiTunnelArgs,
   readOpenAiTunnelReceipt,
   selectTunnelClientReleaseAsset,
@@ -120,6 +121,21 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
         "/tmp/key",
       ]),
     ).toThrow(/only one/);
+  });
+
+  it("accepts an explicit adaptive surface and passes it unchanged to the authenticated child", () => {
+    const parsed = parseOpenAiTunnelArgs(["connect", "--openai-tunnel", "--tools-preset", "adaptive"]);
+    expect(parsed.toolsPreset).toBe("adaptive");
+    expect(parsed.profile).toBe("developer");
+    expect(parsed.policyMode).toBeUndefined();
+    expect(openAiTunnelHelp()).toContain("adaptive");
+    const args = buildFolderForgeServerArgs("/pkg/dist/main.js", {
+      projectRoot: "/workspace/project", dashboard: false,
+      mcpPort: 7417, policyMode: "dev", toolsPreset: parsed.toolsPreset!,
+    });
+    expect(args.slice(args.indexOf("--tools-preset"), args.indexOf("--tools-preset") + 2))
+      .toEqual(["--tools-preset", "adaptive"]);
+    expect(args).toContain("--require-auth");
   });
 
   it("parses OAuth tunnel controls and derives the public tunnel audience", () => {
@@ -645,6 +661,7 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
       argv: string[],
     ): Promise<ChatGptCliResult> => {
       const resource = argv[argv.indexOf("--public-url") + 1]!;
+      expect(argv[argv.indexOf("--tools-preset") + 1]).toBe("adaptive");
       const fakeReceipt = {
         provider: "auth0",
         tenant: "example.auth0.com",
@@ -663,6 +680,7 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
         "connect",
         "--openai-tunnel",
         "--oauth",
+        "--tools-preset", "adaptive",
         "--project",
         project,
         "--tunnel-id",
@@ -685,6 +703,8 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.output).toContain("OAuth + gateway guard");
+    expect(result.output).toContain("policy/tools: dev/adaptive");
+    expect(result.output).toContain("--tools-preset adaptive");
     expect(result.output).toContain(
       `https://api.openai.com/v1/mcp/${TUNNEL_ID}`,
     );
@@ -728,6 +748,8 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
     expect(result.exitCode).toBe(0);
     expect(result.output).toContain("env:CONTROL_PLANE_API_KEY");
     expect(result.output).toContain("token-authenticated");
+    expect(result.output).toContain("policy/tools: dev/full");
+    expect(result.output).toContain("--tools-preset adaptive");
     expect(result.output).not.toContain(secret);
     expect(result.output).not.toContain("--dangerously-allow-critical");
   });

@@ -1,5 +1,7 @@
 # Migrating to FolderForge 2.0
 
+> **Historical / superseded usage-control references (2026-12-03):** preserve the original evidence and design discussion below as of its recorded baseline. P0 owner direction supersedes any artificial usage, tool-count or inventory ceiling and quota-management recommendation; use the current Universal Agent Goal Map and verified P0 receipt instead. This does not supersede authorization, isolation, integrity, or actual resource/protocol safeguards.
+
 This historical migration guide covers the `2.0.0` stable release prepared from
 the validated RC.2 line. GitHub Actions run `29161853457` passed the complete
 supported matrix, and `2.0.0` was subsequently published. For a new installation,

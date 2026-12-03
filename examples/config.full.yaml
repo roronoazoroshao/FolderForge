@@ -96,29 +96,11 @@ git:
   allowPush: approval
   allowResetHard: false
 
-# Tool surface control. `vibe-lite` selects a folder-scoped coding tool set and
-# hard-caps it to 50 tools. With the code change in src/tools/index.ts, this
-# preset drops the whole workspace_* group (no activate/switch/route/onboard),
-# since the agent is pinned to the folders in workspace.allowedDirectories.
+# Tool surface control. `vibe-lite` selects the owner-configured coding tool
+# groups plus workspace recovery tools; it does not enforce a tool-count cap.
+# Explicit tool disables and workspace authorization still apply.
 tools:
   preset: vibe-lite
-
-# Per-tool rate limiting and quotas. Sliding window (maxCalls / windowMs) plus an
-# optional rolling 24h dailyQuota. Denied or approval-gated calls don't consume quota.
-rateLimit:
-  enabled: true
-  default:
-    maxCalls: 60
-    windowMs: 10000
-  overrides:
-    shell_exec:
-      maxCalls: 20
-      windowMs: 10000
-      dailyQuota: 1000
-    git_push:
-      maxCalls: 5
-      windowMs: 60000
-      dailyQuota: 50
 
 # Secret scanning. Beyond the built-in regex rules, entropy detection flags
 # bespoke high-entropy tokens (minEntropy is bits/char; minLength is the

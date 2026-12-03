@@ -6,21 +6,35 @@ All notable changes to FolderForge are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 semantic versioning.
 
-## [Unreleased] — F14 independent-project gateway (source-only)
+## [Unreleased] — P0 Unlimited contract and F14/F15 gateway (source candidate)
 
 ### Added
 - Opt-in authenticated loopback MCP gateway multiplexing individually approved
   child project roots to lazy separate MCP worker processes, with session affinity,
-  canonical root identity checks, request-size limits, bounded worker count,
-  and capped session-affinity map with expiry reclamation.
+  canonical root identity checks, request-size protections,
+  and session affinity with expiry reclamation.
 - Real MCP worker integration, 500-request interleaving and fail-closed tests.
 
 ### Added (F15 MVP)
-- Fair and bounded per-project request admission (independent quota and
-  concurrency, reserved queue-byte shares) with global abuse control,
-  cancellation/deadline failures, and HTTP overload retry hints.
+- Fair and bounded in-flight per-project request admission (concurrency and
+  reserved queue-byte shares), cancellation/deadline failures, and HTTP overload
+  retry hints for actual queue/resource safety.
 - Six-client, three-project, 1,200-request local regression; 20 same-project
-  operations serialized, no cross-project overquota coupling.
+  operations serialized; no cross-project usage coupling.
+
+### Removed (P0 source contract; verification pending final integration receipt)
+- Artificial cumulative usage and inventory-count gates, quota configuration and
+  management API/UI; legacy settings are retired without deleting owner data.
+- Fixed tool-surface ceilings, artifact total-size and object-count quotas,
+  Fleet and gateway total project/worker/session ceilings, cumulative capsule
+  count budgets, and child discovery/retention count caps.
+- Paginated authorized workflow, verification, tool and Folder Picker discovery
+  beyond prior first-page ceilings; Mission Control totals describe full inventory.
+- Preserve legacy explicit zero-access denials as authorization restrictions, and
+  require new signed owner grants for expanded Trusted Host `vibe-lite` surfaces.
+- No quota bypass flag or premium tier. Authentication, owner grants, revocation,
+  isolation, audit, cancellation, payload and real resource/integrity safeguards
+  remain.
 
 ### Limitations
 - Static token gateway only; existing OpenAI/Cloudflare tunnel targets are unchanged.

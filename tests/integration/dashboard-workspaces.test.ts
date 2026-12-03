@@ -20,7 +20,6 @@ interface WorkspaceHarness {
 async function startHarness(): Promise<WorkspaceHarness> {
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-workspaces-'));
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const registry = buildRegistry(container);
