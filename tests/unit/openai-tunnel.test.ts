@@ -358,6 +358,7 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
       {
         CONTROL_PLANE_API_KEY: "sk-control-plane-secret",
         FOLDERFORGE_HTTP_TOKEN: "stale-token",
+        FOLDERFORGE_HTTP_API_KEYS: "fixture-inherited-api-key",
       },
       "env:CONTROL_PLANE_API_KEY",
       "per-run-gateway-secret",
@@ -365,6 +366,9 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
     );
     expect(serverEnv.CONTROL_PLANE_API_KEY).toBeUndefined();
     expect(serverEnv.FOLDERFORGE_HTTP_TOKEN).toBeUndefined();
+    // Do not use the static tunnel credential reset in OAuth mode; conflicting
+    // inherited static credentials retain the runtime's existing fail-closed validation.
+    expect(serverEnv.FOLDERFORGE_HTTP_API_KEYS).toBe("fixture-inherited-api-key");
     expect(serverEnv.FOLDERFORGE_HTTP_GATEWAY_TOKEN).toBe(
       "per-run-gateway-secret",
     );
@@ -407,6 +411,7 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
       OPENAI_API_KEY: "sk-unrelated-openai-secret",
       OTHER_VALUE: "preserved",
       FOLDERFORGE_HTTP_TOKEN: "stale-token",
+      FOLDERFORGE_HTTP_API_KEYS: "fixture-inherited-api-key",
     };
 
     const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
@@ -418,6 +423,9 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
     expect(serverEnv.CONTROL_PLANE_API_KEY).toBeUndefined();
     expect(serverEnv.OPENAI_API_KEY).toBeUndefined();
     expect(serverEnv.FOLDERFORGE_HTTP_TOKEN).toBe("local-runtime-token");
+    // The explicit empty CSV overrides both configured YAML and inherited
+    // environment keys; omission would retain durable Fleet API keys.
+    expect(serverEnv.FOLDERFORGE_HTTP_API_KEYS).toBe("");
     expect(serverEnv.FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN).toBeUndefined();
     expect(serverEnv.OTHER_VALUE).toBe("preserved");
 
@@ -427,6 +435,44 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
       "local-runtime-token",
     );
     expect(tunnelEnv.FOLDERFORGE_HTTP_TOKEN).toBeUndefined();
+    expect(tunnelEnv.FOLDERFORGE_HTTP_API_KEYS).toBeUndefined();
+  });
+
+  it.each(["FOLDERFORGE_HTTP_TOKEN", "FOLDERFORGE_HTTP_API_KEYS"])(
+    "binds static local auth after sanitizing a control-plane key selected from %s",
+    (keyEnv) => {
+      const { serverEnv, tunnelEnv } = buildOpenAiTunnelChildEnvironments(
+        { [keyEnv]: "fixture-control-plane-key" },
+        `env:${keyEnv}`,
+        "fixture-per-run-token",
+      );
+      expect(serverEnv.FOLDERFORGE_HTTP_TOKEN).toBe("fixture-per-run-token");
+      expect(serverEnv.FOLDERFORGE_HTTP_API_KEYS).toBe("");
+      expect(JSON.stringify(serverEnv)).not.toContain("fixture-control-plane-key");
+      expect(tunnelEnv[keyEnv]).toBe("fixture-control-plane-key");
+      expect(tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN).toBe("fixture-per-run-token");
+    },
+  );
+
+  it("rejects a control-plane reference colliding with the generated local tunnel credential", () => {
+    const apiKeyRef = "env:FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN";
+    expect(() => buildTunnelClientArgs({
+      tunnelId: TUNNEL_ID,
+      apiKeyRef,
+      policyMode: "dev",
+      toolsPreset: "full",
+      tunnelClientPath: "/bin/tunnel-client",
+      tunnelClientVersion: "0.0.10",
+      mcpPort: 7331,
+      localMcpUrl: "http://127.0.0.1:7331/mcp",
+      healthUrlFile: "/tmp/health.url",
+      serverLog: "/tmp/server.log",
+    })).toThrow(/reserved.*local tunnel credential/i);
+    expect(() => buildOpenAiTunnelChildEnvironments(
+      { FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN: "fixture-control-plane-key" },
+      apiKeyRef,
+      "fixture-per-run-token",
+    )).toThrow(/reserved.*local tunnel credential/i);
   });
 
   it("stores a mode-0600 secret-free receipt", () => {

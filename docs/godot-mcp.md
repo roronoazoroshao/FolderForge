@@ -106,6 +106,31 @@ TCP autoload bridge, **PROC** = FolderForge process manager.
 `game_screenshot` (LOW/RUN), `game_click` (MEDIUM/RUN),
 `game_key_press` (MEDIUM/RUN), `game_mouse_move` (MEDIUM/RUN).
 
+**Read-only screenshot evidence:** Call `game_screenshot` without a `path`.
+The updated runtime addon captures the rendered viewport as an in-memory PNG
+via `capture_screenshot`. FolderForge validates the PNG and its payload size,
+stores it in the existing content-addressed artifact store, and returns one
+rich MCP image with parent-generated artifact metadata (including the hash and
+decoded dimensions). No raw base64 is duplicated in the text evidence. Use
+`artifact_get` for the stored image within its existing inline retrieval bound.
+
+This is an intentional compatibility/security correction: neither a caller
+output path nor the older file-writing `screenshot` bridge operation is
+accepted. Even older default captures wrote a file in `user://`, which was not
+consistent with the LOW/read-only contract. Upgrade both client and runtime
+addon; FolderForge does not silently fall back when the new operation is
+unavailable. Capture does not write a user-selected game/project path; saving
+the artifact as a project file is a separate, write-authorized operation.
+Headless mode or a missing/empty viewport reports an error, not a successful
+screenshot.
+
+Image integrity and per-payload memory/byte guards are not a usage quota.
+The runtime bridge still uses unauthenticated loopback TCP, including legacy
+pre-JSON response accumulation without a general framing bound. Matching
+request IDs and validating PNG bytes do not establish bridge identity or
+native-render provenance. SDK/TCP fixture evidence is not a native viewport
+playtest or external chat-web acceptance.
+
 ### 6. Runtime Inspection (3)
 `game_get_ui` (LOW/RUN), `game_get_scene_tree` (LOW/RUN),
 `game_get_node_info` (LOW/RUN).

@@ -1317,10 +1317,17 @@ export function buildFolderForgeServerArgs(
   ];
 }
 
+function assertDistinctLocalCredentialRef(apiKeyRef: string, auth: OpenAiTunnelAuthReceipt): void {
+  if (auth.mode === "token" && /^env:FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN$/i.test(apiKeyRef)) {
+    throw new Error("Control-plane API key environment name is reserved for the local tunnel credential");
+  }
+}
+
 export function buildTunnelClientArgs(
   runtime: Omit<ResolvedRuntime, "auth"> & { auth?: OpenAiTunnelAuthReceipt },
 ): string[] {
   const auth = runtime.auth ?? { mode: "token" };
+  assertDistinctLocalCredentialRef(runtime.apiKeyRef, auth);
   const header =
     auth.mode === "oauth"
       ? `${auth.gatewayHeader ?? DEFAULT_GATEWAY_HEADER}: env:FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN`
@@ -1354,6 +1361,7 @@ export function buildOpenAiTunnelChildEnvironments(
   localToken: string,
   auth: OpenAiTunnelAuthReceipt = { mode: "token" },
 ): { serverEnv: NodeJS.ProcessEnv; tunnelEnv: NodeJS.ProcessEnv } {
+  assertDistinctLocalCredentialRef(apiKeyRef, auth);
   const serverEnv: NodeJS.ProcessEnv = { ...baseEnv };
   const tunnelEnv: NodeJS.ProcessEnv = { ...baseEnv };
   if (auth.mode === "oauth") {
@@ -1362,7 +1370,6 @@ export function buildOpenAiTunnelChildEnvironments(
       auth.gatewayHeader ?? DEFAULT_GATEWAY_HEADER;
     tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_GATEWAY_TOKEN = localToken;
   } else {
-    serverEnv.FOLDERFORGE_HTTP_TOKEN = localToken;
     tunnelEnv.FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN = localToken;
   }
 
@@ -1395,7 +1402,6 @@ export function buildOpenAiTunnelChildEnvironments(
     ) {
       continue;
     }
-    if (auth.mode === "token" && name === "FOLDERFORGE_HTTP_TOKEN") continue;
     delete serverEnv[name];
   }
   for (const name of [
@@ -1413,11 +1419,21 @@ export function buildOpenAiTunnelChildEnvironments(
     }
     if (
       auth.mode === "token" &&
-      name === "FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN"
+      (name === "FOLDERFORGE_OPENAI_TUNNEL_LOCAL_TOKEN" || name === selectedApiKeyEnv)
     ) {
       continue;
     }
     delete tunnelEnv[name];
+  }
+
+  if (auth.mode === "token") {
+    // The per-run tunnel credential replaces, rather than supplements, the
+    // durable Fleet/YAML and inherited API keys. Set both overrides after
+    // sanitizing the selected control-plane credential, which may use either
+    // environment name. An empty CSV explicitly clears configured API keys.
+    serverEnv.FOLDERFORGE_HTTP_TOKEN = localToken;
+    serverEnv.FOLDERFORGE_HTTP_API_KEYS = "";
+    if (selectedApiKeyEnv !== "FOLDERFORGE_HTTP_API_KEYS") delete tunnelEnv.FOLDERFORGE_HTTP_API_KEYS;
   }
 
   return { serverEnv, tunnelEnv };

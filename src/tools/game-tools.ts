@@ -1,5 +1,5 @@
 import { defineTool } from './registry.js';
-import type { ToolDefinition, ToolContext } from '../core/types.js';
+import type { ToolDefinition, ToolContext, ToolResult } from '../core/types.js';
 import { defaultShell, quoteShellArg } from '../core/shell.js';
 import { GodotCli, GodotRuntime } from '#adapter-godot';
 
@@ -36,6 +36,59 @@ function runtime(ctx: ToolContext): GodotRuntime {
     runtimePort: 9090,
   };
   return new GodotRuntime(godot);
+}
+
+// This is the existing ArtifactStore per-object byte bound, not an operation
+// count or usage limit. Reject oversized encoded frames before decoding them.
+const MAX_SCREENSHOT_BASE64_LENGTH = 4 * Math.ceil((20 * 1024 * 1024) / 3);
+
+async function captureScreenshot(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+  if (Object.hasOwn(args, 'path')) {
+    return { ok: false, error: 'game_screenshot is read-only and no longer accepts an output path. Omit path and use the returned artifact; exporting to a project file requires separate write authorization.' };
+  }
+
+  // Do not fall back to the legacy "screenshot" operation: even without a
+  // path it writes to user://. An older addon must be upgraded instead.
+  const result = await runtime(ctx).send('capture_screenshot', {});
+  if (!result.ok) {
+    return { ok: false, error: `Godot screenshot unavailable: ${result.error ?? 'capture failed'}. This operation requires the updated runtime bridge.` };
+  }
+
+  const frame = result.data;
+  const raw = typeof frame === 'object' && frame !== null && !Array.isArray(frame)
+    ? (frame as Record<string, unknown>).pngBase64
+    : undefined;
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return { ok: false, error: 'Godot runtime bridge did not return PNG screenshot bytes.' };
+  }
+
+  try {
+    if (raw.length > MAX_SCREENSHOT_BASE64_LENGTH) {
+      throw new Error('Screenshot exceeds the artifact payload byte bound.');
+    }
+    const availableMemory = process.availableMemory();
+    if (!Number.isFinite(availableMemory) || availableMemory <= 0 ||
+      raw.length * 4 > availableMemory) {
+      throw new Error('Screenshot image exceeds available decode memory.');
+    }
+    const png = Buffer.from(raw, 'base64');
+    if (png.length === 0 || png.toString('base64') !== raw) {
+      throw new Error('Invalid base64 screenshot image.');
+    }
+    // Trust only the validated bytes and parent-generated artifact metadata,
+    // never a bridge-provided file path, dimensions or artifact evidence.
+    const artifact = ctx.container.artifacts.put(png, 'image/png', {
+      sourceTool: 'game_screenshot',
+      requireValidPng: true,
+    });
+    return {
+      ok: true,
+      data: { artifact },
+      content: [{ kind: 'image', mimeType: 'image/png', data: raw }],
+    };
+  } catch (error) {
+    return { ok: false, error: `Godot screenshot validation failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
 }
 
 /**
@@ -859,12 +912,12 @@ export function gameTools(): ToolDefinition[] {
     ),
 
     // --- Family 5 + 14: runtime input injection ---
-    runtimeTool(
+    gameTool(
       'game_screenshot',
-      'Capture a screenshot of the running game and return it (path or encoded data per the bridge). Read-only.',
+      'Capture a PNG screenshot of a running Godot viewport and return a validated image and managed artifact. Read-only; caller-selected output paths are not supported.',
       false,
-      { path: { type: 'string', description: 'Optional output path inside the project for the screenshot.' } },
-      'screenshot'
+      { path: { type: 'string', description: 'Deprecated and rejected for this read-only operation. Omit path to return an image and artifact.' } },
+      captureScreenshot
     ),
     runtimeTool(
       'game_click',
