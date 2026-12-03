@@ -33,7 +33,7 @@ Historical checkpoints below retain their original as-of-date facts; do not trea
 | ID / phase | One focused deliverable | Depends on | Gate / AC | Existing modules / FF mapping | State |
 | --- | --- | --- | --- | --- | --- |
 | UA-001 / M0 | Source+contract baseline/risk | — | C0 | FF-001–003 (#162–164) | SOURCE_TESTED + MERGED_MAIN #205; operational HOLD |
-| UA-002 / M1 | Immutable context + persisted owner grants | UA-001 | C1 / AC02 | FF-004–006/013 (#165–167, #174), current grant store | PLANNED |
+| UA-002 / M1 | Immutable context + persisted owner grants | UA-001 | C1 / AC02 | FF-004–006/013 (#165–167, #174), current grant store | IN_PROGRESS — directory-bound grant increment; remaining identity/session/capsule / safe reattach unresolved |
 | UA-003 / M1 | Authenticated MCP stdio/HTTP request scope | UA-002 | C1/C3 / AC01–03,05 | FF-007/008 (#168/169), transports | PLANNED |
 | UA-004 / M6 | Verified OS capsule or unavailable | UA-002 | C2 / AC04,16 | FF-009 (#170), sandbox/capsule | PLANNED |
 | UA-005 / M6 | Two-principal OS negative suite/revoke | UA-003, UA-004 | C1/C2 / AC02–04,06 | FF-009/013 (#170/#174) | PLANNED |

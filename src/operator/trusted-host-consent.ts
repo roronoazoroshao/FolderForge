@@ -4,12 +4,20 @@ import type { FleetInstance, FleetManager } from '../provisioner/fleet-manager.j
 import { FLEET_POLICY_MODES, FLEET_TOOLS_PRESETS } from '../provisioner/fleet-manager.js';
 import { TrustedHostStore } from './trusted-host-store.js';
 import type { SshSessionBroker, SshOperatorAuthority } from './ssh-session-broker.js';
-import { scopeDigest, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
+import { scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
 
 export interface OperatorPrincipal {
   id: string;
   role: string;
 }
+
+/** Fleet registry ID is stable independently of its filesystem attachment. */
+export type WorkspaceGrantContext = Readonly<{
+  workspaceId: string;
+  canonicalRoot: string;
+  grantId: string;
+  grantRevision: number;
+}>;
 
 export interface PendingView {
   status: 'pending' | 'approved';
@@ -55,11 +63,13 @@ export class TrustedHostConsentService {
     const record = this.deps.fleet.get(instanceId);
     if (record.authMode === 'none' && !tokenUpgrade) throw new Error('TRUSTED_HOST_AUTH_REQUIRED');
     if (tokenUpgrade && record.authMode !== 'none') throw new Error('INVALID_TOKEN_UPGRADE');
+    const workspaceRealpath = realpathSync(record.projectPath);
     const identity: ConsentIdentity = {
       installationId: this.deps.installationId,
       serviceUid: this.deps.serviceUid,
       instanceId: record.id,
-      workspaceRealpath: realpathSync(record.projectPath),
+      workspaceRealpath,
+      workspaceFingerprint: workspaceFingerprint(workspaceRealpath),
       authMode: tokenUpgrade ? 'token' : record.authMode,
       revocationGeneration: 0,
     };
@@ -165,9 +175,25 @@ export class TrustedHostConsentService {
     this.deps.store.cancelPending(requestId);
   }
 
-  assertAuthorized(instanceId: string, tuple: FleetProfileTuple): void {
+  /**
+   * Server-side grant resolution for a registry-selected Fleet. This does not
+   * authenticate a caller or accept principal/session claims from tool arguments.
+   * Transport binding is separate; never expose this as a client authority API.
+   */
+  resolveWorkspaceGrant(instanceId: string, tuple: FleetProfileTuple): WorkspaceGrantContext {
     const identity = this.identityFor(instanceId);
-    if (!this.deps.store.validateGrant(identity, tuple)) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+    const grant = this.deps.store.readGrantByScope(scopeDigest(tuple, identity));
+    if (!grant || grant.instanceId !== identity.instanceId) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
+    return Object.freeze({
+      workspaceId: grant.instanceId,
+      canonicalRoot: grant.identity.workspaceRealpath,
+      grantId: grant.requestId,
+      grantRevision: grant.identity.revocationGeneration,
+    });
+  }
+
+  assertAuthorized(instanceId: string, tuple: FleetProfileTuple): void {
+    this.resolveWorkspaceGrant(instanceId, tuple);
   }
 
   assertAuthorizedForIntent(instanceId: string, tuple: FleetProfileTuple, requestId: string): void {

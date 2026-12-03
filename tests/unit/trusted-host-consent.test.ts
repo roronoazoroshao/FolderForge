@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { FleetManager } from '../../src/provisioner/fleet-manager.js';
@@ -7,7 +7,7 @@ import { defaultConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { TrustedHostStore } from '../../src/operator/trusted-host-store.js';
 import { TrustedHostConsentService } from '../../src/operator/trusted-host-consent.js';
-import type { FleetProfileTuple } from '../../src/operator/trusted-host-scope.js';
+import { scopeDigest, type FleetProfileTuple } from '../../src/operator/trusted-host-scope.js';
 
 const tuple: FleetProfileTuple = { toolsPreset: 'full', policyMode: 'danger', terminalExecution: 'trusted-host' };
 const acceptedAdmin = { id: 'credential:operator-1', role: 'admin' as const };
@@ -121,6 +121,86 @@ describe('trusted host profile consent service', () => {
     const second = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
     h.setNow(1_800_000_601_000);
     expect(h.store.readPending(second.requestId)).toBeNull();
+  });
+
+  it('denies an approved scope after its directory is replaced at the same pathname', () => {
+    const h = harness();
+    const issued = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    h.store.consumeLocalApproval(issued.requestId, h.store.readPending(issued.requestId)!.scopeHash);
+    expect(() => h.service.assertAuthorized(h.instance.id, tuple)).not.toThrow();
+
+    const project = h.instance.projectPath;
+    renameSync(project, join(h.root, 'original'));
+    mkdirSync(project);
+    expect(() => h.service.assertAuthorized(h.instance.id, tuple)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+  });
+
+  it('denies applying an intent when the approved root was replaced before approval', () => {
+    const h = harness();
+    const issued = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    const pending = h.store.readPending(issued.requestId)!;
+    renameSync(h.instance.projectPath, join(h.root, 'original'));
+    mkdirSync(h.instance.projectPath);
+    expect(() => h.store.consumeLocalApproval(issued.requestId, pending.scopeHash)).toThrow('CONSENT_WORKSPACE_CHANGED');
+    expect(() => h.service.assertAuthorizedForIntent(h.instance.id, tuple, issued.requestId)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+  });
+
+  it('does not authorize a renamed root through a new symlink at its former path', () => {
+    const h = harness();
+    const issued = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    h.store.consumeLocalApproval(issued.requestId, h.store.readPending(issued.requestId)!.scopeHash);
+    const moved = join(h.root, 'moved');
+    renameSync(h.instance.projectPath, moved);
+    symlinkSync(moved, h.instance.projectPath, 'junction');
+    expect(() => h.service.assertAuthorized(h.instance.id, tuple)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+  });
+
+  it('resolves an immutable workspace grant from the persisted owner grant, not a path claim', () => {
+    const h = harness();
+    const issued = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    expect(() => h.service.resolveWorkspaceGrant(h.instance.id, tuple)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    const persisted = h.store.consumeLocalApproval(issued.requestId, h.store.readPending(issued.requestId)!.scopeHash);
+    const resolved = h.service.resolveWorkspaceGrant(h.instance.id, tuple);
+    expect(resolved).toMatchObject({
+      workspaceId: h.instance.id, grantId: persisted.requestId, grantRevision: 0,
+      canonicalRoot: persisted.identity.workspaceRealpath,
+    });
+    expect(Object.isFrozen(resolved)).toBe(true);
+    expect(() => h.service.resolveWorkspaceGrant(h.instance.id, { ...tuple, policyMode: 'safe' })).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    h.service.revokeFromLocal(h.instance.id);
+    expect(() => h.service.resolveWorkspaceGrant(h.instance.id, tuple)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+  });
+
+  it('keeps historical path-only grants revocable but never silently reauthorizes them', () => {
+    const h = harness();
+    const issued = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    const pending = h.store.readPending(issued.requestId)!;
+    h.store.cancelPending(issued.requestId);
+    const { workspaceFingerprint: _legacy, ...identity } = pending.identity;
+    const requestId = 'req_legacy-path';
+    const digest = scopeDigest(tuple, identity);
+    h.store.createPending({ ...pending, identity, requestId, scopeHash: digest });
+    h.store.consumeLocalApproval(requestId, digest);
+    expect(h.store.readGrantByScope(digest)?.requestId).toBe(requestId);
+    expect(() => h.service.assertAuthorized(h.instance.id, tuple)).toThrow('TRUSTED_HOST_CONSENT_REQUIRED');
+    h.store.revoke(identity);
+    expect(h.store.readGrantByScope(digest)).toBeNull();
+  });
+
+  it('keeps a resolved grant stable during ordinary edits and changes its revision on reapproval', () => {
+    const h = harness();
+    const issued = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    h.store.consumeLocalApproval(issued.requestId, h.store.readPending(issued.requestId)!.scopeHash);
+    const before = h.service.resolveWorkspaceGrant(h.instance.id, tuple);
+    writeFileSync(join(h.instance.projectPath, 'source.txt'), 'edit');
+    expect(h.service.resolveWorkspaceGrant(h.instance.id, tuple)).toEqual(before);
+    h.service.revokeFromLocal(h.instance.id);
+    const next = h.service.requestProfile(h.instance.id, tuple, acceptedAdmin);
+    h.store.consumeLocalApproval(next.requestId, h.store.readPending(next.requestId)!.scopeHash);
+    const after = h.service.resolveWorkspaceGrant(h.instance.id, tuple);
+    expect(after.workspaceId).toBe(before.workspaceId);
+    expect(after.grantId).not.toBe(before.grantId);
+    expect(after.grantRevision).toBe(1);
   });
 
   it('operator revocation invalidates an existing grant', () => {
