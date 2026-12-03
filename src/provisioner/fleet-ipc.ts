@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute, normalize } from 'node:path';
 import type { ToolPrincipal } from '../core/types.js';
 import type { ManagedAuthorizedRunContext, ManagedWorkspaceLaunch } from '../workspace/workspace-context.js';
 
@@ -25,6 +26,10 @@ export interface FleetIpcReady {
 export type FleetAuthorizeManaged = (
   launch: ManagedWorkspaceLaunch, credentialSha256: string, principal: ToolPrincipal,
 ) => ManagedAuthorizedRunContext;
+
+/** Parent-issued, immutable directory identity for pre-initialization checks. */
+export type FleetPreflightAttachment = Readonly<Pick<ManagedWorkspaceLaunch,
+  'canonicalRoot' | 'workspaceFingerprint'>>;
 
 export const FLEET_MANAGED_IPC_FLAG = '--fleet-managed-ipc';
 const PREFLIGHT = 'ff-fleet-preflight';
@@ -122,7 +127,10 @@ export class FleetIpcAuthority {
         }
         this.assertCurrent();
         this.preflightState = true;
-        this.respond({ type: RESPONSE, requestId, ok: true });
+        this.respond({ type: RESPONSE, requestId, ok: true, result: {
+          canonicalRoot: this.launch.canonicalRoot,
+          workspaceFingerprint: this.launch.workspaceFingerprint,
+        } satisfies FleetPreflightAttachment });
       } else if (request.type === READY) {
         if (!this.preflightState || this.readyState || !matchingReady(request.profile, this.launch, this.port, this.configSha256)) throw new Error(AUTHORITY_DENIED);
         this.assertCurrent();
@@ -170,11 +178,18 @@ export class FleetIpcClient {
   }
 
   /** Authorize exact snapshot bytes before parsing any runtime configuration. */
-  async preflight(configSha256: string): Promise<void> {
+  async preflight(configSha256: string): Promise<FleetPreflightAttachment> {
     if (this.preflightState || !SHA.test(configSha256)) throw new Error(AUTHORITY_DENIED);
-    await this.request(PREFLIGHT, { pid: process.pid, configSha256 });
+    const result = object(await this.request(PREFLIGHT, { pid: process.pid, configSha256 }));
     if (this.closed || !process.connected) throw new Error(IPC_UNAVAILABLE);
+    if (!result || Object.keys(result).length !== 2 ||
+        typeof result.canonicalRoot !== 'string' || !isAbsolute(result.canonicalRoot) ||
+        normalize(result.canonicalRoot) !== result.canonicalRoot ||
+        typeof result.workspaceFingerprint !== 'string' || !/^\d+:\d+:\d+$/.test(result.workspaceFingerprint)) {
+      throw new Error(AUTHORITY_DENIED);
+    }
     this.preflightState = true;
+    return Object.freeze({ canonicalRoot: result.canonicalRoot, workspaceFingerprint: result.workspaceFingerprint });
   }
 
   async ready(profile: FleetIpcReady): Promise<void> {

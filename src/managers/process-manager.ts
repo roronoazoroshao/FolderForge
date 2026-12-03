@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { shellCommandArgs, shellSpawnOptions } from '../core/shell.js';
 import { terminateChildProcessTree } from '../core/process-tree.js';
 
@@ -21,6 +20,8 @@ export interface IpcProcessSession extends ProcessSession {
 
 interface InternalSession extends ProcessSession {
   child: ChildProcessWithoutNullStreams;
+  /** Observed exit or spawn failure, not a request to terminate. */
+  settled: boolean;
   output: string;
   cursor: number;
   /** Resolvers waiting for new output or exit (long-poll / streaming tail). */
@@ -36,7 +37,18 @@ function wakeWaiters(session: InternalSession): void {
 }
 
 function hasExited(session: InternalSession): boolean {
-  return session.child.exitCode !== null || session.child.signalCode !== null;
+  return session.settled || session.child.exitCode !== null || session.child.signalCode !== null;
+}
+
+async function waitForExitObservations(sessions: InternalSession[], timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  // Bounded polling avoids adding another once('exit') listener per tick to
+  // each stubborn child, including children that fail to spawn.
+  while (sessions.some((session) => !hasExited(session))) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
+  }
 }
 
 /**
@@ -101,6 +113,7 @@ export class ProcessManager {
       exitCode: null,
       startedAt: Date.now(),
       child,
+      settled: false,
       output: '',
       cursor: 0,
       waiters: [],
@@ -116,22 +129,9 @@ export class ProcessManager {
     };
     child.stdout.on('data', append);
     child.stderr.on('data', append);
-    child.on('error', (error) => {
-      // A missing shell/binary (ENOENT) or permission error (EACCES) must never
-      // crash the host process: surface it on the session instead of throwing
-      // an unhandled 'error' event.
-      const detail = error instanceof Error ? error.message : String(error);
-      session.output += `[folderforge] failed to start: ${detail}\n`;
-      session.status = session.status === 'killed' ? 'killed' : 'exited';
-      session.exitCode = null;
-      wakeWaiters(session);
-      const listeners = this.exitListeners.get(sessionId);
-      if (listeners) {
-        this.exitListeners.delete(sessionId);
-        for (const listener of listeners) listener();
-      }
-    });
-    child.on('exit', (code) => {
+    const settle = (code: number | null) => {
+      if (session.settled) return;
+      session.settled = true;
       session.status = session.status === 'killed' ? 'killed' : 'exited';
       session.exitCode = code;
       wakeWaiters(session);
@@ -140,7 +140,18 @@ export class ProcessManager {
         this.exitListeners.delete(sessionId);
         for (const listener of listeners) listener();
       }
+    };
+    child.on('error', (error) => {
+      // Missing binaries and permission errors must surface as a terminal
+      // spawn failure instead of crashing the host. An IPC/signal error on a
+      // successfully spawned child is not evidence of process termination.
+      const detail = error instanceof Error ? error.message : String(error);
+      const spawnFailed = child.pid === undefined;
+      session.output += `[folderforge] ${spawnFailed ? 'failed to start' : 'process error'}: ${detail}\n`;
+      if (spawnFailed) settle(null);
+      else wakeWaiters(session);
     });
+    child.on('exit', settle);
 
     this.sessions.set(sessionId, session);
     return this.publicView(session);
@@ -153,7 +164,7 @@ export class ProcessManager {
    */
   onExit(sessionId: string, listener: () => void): () => void {
     const session = this.sessions.get(sessionId);
-    if (!session || session.status !== 'running') return () => {};
+    if (!session || hasExited(session)) return () => {};
     let set = this.exitListeners.get(sessionId);
     if (!set) {
       set = new Set();
@@ -229,7 +240,7 @@ export class ProcessManager {
 
   stop(sessionId: string): ProcessSession {
     const s = this.require(sessionId);
-    if (s.status === 'running') {
+    if (s.status === 'running' && !hasExited(s)) {
       s.status = 'killed';
       terminateChildProcessTree(s.child);
       wakeWaiters(s);
@@ -239,7 +250,7 @@ export class ProcessManager {
 
   kill(sessionId: string): ProcessSession {
     const s = this.require(sessionId);
-    if (s.status === 'running') {
+    if (!hasExited(s)) {
       s.status = 'killed';
       terminateChildProcessTree(s.child, true);
       void s.forceKill?.().catch(() => undefined);
@@ -249,30 +260,22 @@ export class ProcessManager {
   }
 
   /**
-   * Stop EVERY running session (control-plane shutdown path): SIGTERM all
-   * process trees, wait up to graceMs for exits, then escalate the survivors
-   * to SIGKILL. Resolves once every session exited or escalation was sent.
+   * Stop EVERY unsettled supervisor (control-plane shutdown path), including
+   * earlier stop requests: SIGTERM running sessions, wait up to graceMs for
+   * exits, then escalate the survivors to SIGKILL. Resolves once each
+   * supervisor exited or escalation was sent, not proof of descendant exit.
    */
   async stopAllAndWait(graceMs = 1_500): Promise<void> {
-    const running = [...this.sessions.values()].filter((s) => s.status === 'running');
-    if (running.length === 0) return;
-    for (const session of running) {
+    const pending = [...this.sessions.values()].filter((s) => !hasExited(s));
+    if (pending.length === 0) return;
+    for (const session of pending) {
+      if (session.status !== 'running') continue;
       session.status = 'killed';
       terminateChildProcessTree(session.child);
       wakeWaiters(session);
     }
-    const deadline = Date.now() + Math.max(0, graceMs);
-    while (running.some((s) => !hasExited(s))) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await Promise.race([
-        Promise.allSettled(
-          running.filter((s) => !hasExited(s)).map((s) => once(s.child, 'exit')),
-        ),
-        new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining))),
-      ]);
-    }
-    const stubborn = running.filter((s) => !hasExited(s));
+    await waitForExitObservations(pending, graceMs);
+    const stubborn = pending.filter((s) => !hasExited(s));
     for (const session of stubborn) {
       terminateChildProcessTree(session.child, true);
     }
@@ -280,10 +283,7 @@ export class ProcessManager {
       await Promise.allSettled(stubborn.map((s) => s.forceKill?.()));
       // Give the OS a short, bounded beat to reap SIGKILLed processes before
       // the caller proceeds with shutdown.
-      await Promise.race([
-        Promise.allSettled(stubborn.map((s) => once(s.child, 'exit'))),
-        new Promise((resolve) => setTimeout(resolve, 500)),
-      ]);
+      await waitForExitObservations(stubborn, 500);
     }
   }
 

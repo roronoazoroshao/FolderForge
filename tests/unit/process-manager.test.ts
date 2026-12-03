@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ProcessManager } from '../../src/managers/process-manager.js';
+import { ProcessManager, type IpcProcessSession } from '../../src/managers/process-manager.js';
 
 const itPosix = process.platform === 'win32' ? it.skip : it;
 const SHELL = process.platform === 'win32' ? (process.env.ComSpec ?? 'cmd.exe') : '/bin/sh';
@@ -30,6 +30,36 @@ async function waitUntil(check: () => boolean, timeoutMs = 3_000): Promise<boole
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return check();
+}
+
+function observedExit(session: IpcProcessSession): boolean {
+  return session.channel.exitCode !== null || session.channel.signalCode !== null;
+}
+
+/** A real, test-owned detached supervisor that acknowledges TERM without exiting. */
+async function withTermResistantSession(
+  test: (pm: ProcessManager, session: IpcProcessSession) => Promise<void>,
+): Promise<void> {
+  const pm = new ProcessManager();
+  const session = pm.startIpc(process.execPath, ['-e', [
+    "process.on('SIGTERM', () => console.log('TERM-received'));",
+    "console.log('ready-to-stop');",
+    'setInterval(() => {}, 1000);',
+  ].join(' ')], process.cwd(), 'test-owned TERM-resistant supervisor');
+  try {
+    // Wait for the handler to be installed before signalling: fixed sleeps
+    // could deliver TERM too soon on a loaded CI worker.
+    expect(await waitUntil(() => pm.peek(session.sessionId).output.includes('ready-to-stop'))).toBe(true);
+    pm.stop(session.sessionId);
+    expect(await waitUntil(() => pm.peek(session.sessionId).output.includes('TERM-received'))).toBe(true);
+    expect(observedExit(session)).toBe(false);
+    await test(pm, session);
+  } finally {
+    // Do not depend on the implementation under test to clean up a RED child.
+    // Signal only the direct ChildProcess we created, never a recycled PID.
+    if (!observedExit(session)) session.channel.kill('SIGKILL');
+    expect(await waitUntil(() => observedExit(session))).toBe(true);
+  }
 }
 
 describe('ProcessManager', () => {
@@ -90,6 +120,33 @@ describe('ProcessManager', () => {
     expect(await waitUntil(() => !pidAlive(second.pid!))).toBe(true);
     expect(await waitUntil(() => !groupAlive(first.pid!))).toBe(true);
     expect(await waitUntil(() => !groupAlive(second.pid!))).toBe(true);
+  });
+
+  itPosix('kill() escalates an earlier stop request when the supervisor is still alive', async () => {
+    await withTermResistantSession(async (pm, session) => {
+      pm.kill(session.sessionId);
+      expect(await waitUntil(() => observedExit(session))).toBe(true);
+      expect(session.channel.signalCode).toBe('SIGKILL');
+    });
+  });
+
+  itPosix('stopAllAndWait escalates a still-live supervisor after a previous stop request', async () => {
+    await withTermResistantSession(async (pm, session) => {
+      await pm.stopAllAndWait(0);
+      expect(await waitUntil(() => observedExit(session))).toBe(true);
+      expect(session.channel.signalCode).toBe('SIGKILL');
+    });
+  });
+
+  itPosix('onExit can subscribe after stop was requested but before an observed exit', async () => {
+    await withTermResistantSession(async (pm, session) => {
+      let exits = 0;
+      pm.onExit(session.sessionId, () => { exits += 1; });
+      // Independent of kill()/shutdown escalation, which has its own tests.
+      session.channel.kill('SIGKILL');
+      expect(await waitUntil(() => observedExit(session))).toBe(true);
+      expect(exits).toBe(1);
+    });
   });
 
   it('stopAllAndWait resolves immediately when nothing is running', async () => {

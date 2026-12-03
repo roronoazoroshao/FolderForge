@@ -24,6 +24,8 @@ const BIND_HOST := "127.0.0.1"
 const MAX_LOG := 500
 const MAX_ERRORS := 500
 const RECV_CHUNK := 65536
+# Match the parent ArtifactStore per-object byte bound. This is not a usage quota.
+const MAX_SCREENSHOT_PNG_BYTES := 20 * 1024 * 1024
 
 var _server := TCPServer.new()
 var _peers: Array[StreamPeerTCP] = []
@@ -218,8 +220,10 @@ func _dispatch(op: String, p: Dictionary):
 			return _op_instantiate_scene(p)
 		"change_scene":
 			return _op_change_scene(p)
+		"capture_screenshot":
+			return _op_capture_screenshot(p)
 		"screenshot":
-			return _op_screenshot(p)
+			return _err("Legacy screenshot output writes are no longer supported. Upgrade the FolderForge client to capture_screenshot.")
 
 		# -- signals --------------------------------------------------------
 		"connect_signal":
@@ -598,13 +602,26 @@ func _op_change_scene(p: Dictionary) -> Dictionary:
 	return _ok({"scene": scene_path})
 
 
-func _op_screenshot(p: Dictionary) -> Dictionary:
-	var img := get_viewport().get_texture().get_image()
-	var out_path := str(p.get("path", "user://folderforge_screenshot.png"))
-	var err := img.save_png(out_path)
-	if err != OK:
-		return _err("Could not save screenshot to %s (err %d)" % [out_path, err])
-	return _ok({"path": out_path, "width": img.get_width(), "height": img.get_height()})
+func _op_capture_screenshot(p: Dictionary) -> Dictionary:
+	if p.has("path"):
+		return _err("Read-only screenshot capture does not accept an output path.")
+	if DisplayServer.get_name() == "headless":
+		return _err("Viewport screenshot unavailable in headless mode.")
+	var viewport := get_viewport()
+	if viewport == null:
+		return _err("No running viewport to capture.")
+	var texture := viewport.get_texture()
+	if texture == null:
+		return _err("No viewport texture to capture.")
+	var img := texture.get_image()
+	if img == null or img.is_empty():
+		return _err("No rendered image available in the viewport.")
+	var png := img.save_png_to_buffer()
+	if png.is_empty():
+		return _err("Could not encode viewport as PNG.")
+	if png.size() > MAX_SCREENSHOT_PNG_BYTES:
+		return _err("Viewport PNG exceeds the artifact payload byte bound.")
+	return _ok({"pngBase64": Marshalls.raw_to_base64(png)})
 
 
 # --------------------------------------------------------------------------

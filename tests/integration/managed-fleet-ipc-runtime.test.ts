@@ -1,5 +1,5 @@
 import { type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -41,11 +41,15 @@ const sourceLoader = import.meta.resolve('tsx');
 
 /** Real runtime child and native IPC, fixture owner store under disposable root.
  * It proves production dispatch wiring, not owner-host or chat-web attestation. */
-async function fixture(authMode: 'token' | 'api-key' = 'token', beforeSpawn?: (configPath: string) => void, sharedRoot = false) {
+async function fixture(authMode: 'token' | 'api-key' = 'token', beforeSpawn?: (configPath: string) => void, sharedRoot = false, beforePreflightReply?: (project: string, parent: string) => void, workspaceAlias = false) {
   const parent = mkdtempSync(join(tmpdir(), 'ff-managed-runtime-'));
   const project = join(parent, 'project');
   const outside = join(parent, 'ungranted');
-  mkdirSync(project);
+  if (workspaceAlias) {
+    const target = join(parent, 'real-project');
+    mkdirSync(target);
+    symlinkSync(target, project, 'dir');
+  } else mkdirSync(project);
   mkdirSync(outside);
   writeFileSync(join(project, 'sentinel.txt'), 'authorized disposable workspace');
   writeFileSync(join(outside, 'outside.txt'), 'ungranted disposable workspace');
@@ -82,6 +86,21 @@ async function fixture(authMode: 'token' | 'api-key' = 'token', beforeSpawn?: (c
       beforeSpawn?.(args[args.indexOf('--config') + 1]!);
       const started = processes.startIpc(executable, packaged ? args : ['--import', sourceLoader, ...args], cwd, displayCommand, env);
       children.push(started.channel);
+      if (beforePreflightReply) {
+        let preflightId: string | undefined;
+        const channel = started.channel;
+        channel.prependListener('message', (message: { type?: string, requestId?: string }) => {
+          if (message?.type === 'ff-fleet-preflight') preflightId = message.requestId;
+        });
+        const send = channel.send.bind(channel);
+        channel.send = ((message: { type?: string, requestId?: string, ok?: boolean }, ...rest: unknown[]) => {
+          if (message?.type === 'ff-fleet-response' && message.ok === true && message.requestId === preflightId) {
+            preflightId = undefined;
+            beforePreflightReply(project, parent);
+          }
+          return Reflect.apply(send, channel, [message, ...rest]);
+        }) as typeof channel.send;
+      }
       return started;
     },
     stopSession: sessionId => processes.stop(sessionId),
@@ -221,6 +240,35 @@ describe.skipIf(process.platform === 'win32')(`actual ${packaged ? 'packaged' : 
     expect(h.fleet.effectiveExecutionStatus(h.id).runtimeVerified).toBe(false);
     expect(existsSync(join(h.project, '.folderforge'))).toBe(false);
     await expect(fetch(new URL('/healthz', h.url), { signal: AbortSignal.timeout(1_000) })).rejects.toThrow();
+  });
+
+  it.each(['token', 'api-key'] as const)('preserves authorized %s launch through a canonical-resolving workspace alias', async authMode => {
+    const h = await fixture(authMode, undefined, false, undefined, true);
+    expect(realpathSync.native(h.project)).not.toBe(h.project);
+    h.fleet.start(h.id);
+    await h.waitReady();
+    const { client } = await h.connect();
+    const result = await client.callTool({ name: 'file_read', arguments: { path: 'sentinel.txt' } });
+    expect(result.isError).not.toBe(true);
+    expect(JSON.stringify(result)).toContain('authorized disposable workspace');
+  });
+
+  it('denies root replacement after PREFLIGHT before any replacement workspace startup writes', async () => {
+    let replaced = false;
+    const h = await fixture('token', undefined, false, (project, parent) => {
+      renameSync(project, join(parent, 'formerly-authorized'));
+      mkdirSync(project);
+      writeFileSync(join(project, 'sentinel.txt'), 'ungranted replacement');
+      replaced = true;
+    });
+    expect(existsSync(join(h.project, '.folderforge'))).toBe(false);
+    h.fleet.start(h.id);
+    const child = h.children[0]!;
+    await vi.waitFor(() => expect(child.exitCode !== null || child.signalCode !== null).toBe(true), { timeout: 8_000 });
+    expect(replaced).toBe(true);
+    expect(h.fleet.effectiveExecutionStatus(h.id).runtimeVerified).toBe(false);
+    await expect(fetch(new URL('/healthz', h.url), { signal: AbortSignal.timeout(1_000) })).rejects.toThrow();
+    expect(existsSync(join(h.project, '.folderforge'))).toBe(false);
   });
 
   it('closes authority and the actual listener after parent channel disconnect', async () => {

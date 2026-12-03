@@ -8,6 +8,8 @@ import { Container } from "./runtime/container.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { FleetIpcClient, FLEET_MANAGED_IPC_FLAG } from "./provisioner/fleet-ipc.js";
+import { canonicalExistingPath, samePath } from "./core/path-identity.js";
+import { workspaceFingerprint } from "./operator/trusted-host-scope.js";
 import { deriveManagedChildReady } from "./provisioner/managed-child-config.js";
 import type { ManagedAuthorityGuard } from "./server/managed-authority.js";
 import { stopManagedProcessTrees } from "./runtime/shutdown.js";
@@ -543,10 +545,11 @@ async function main(): Promise<void> {
   const managedConfigSnapshot = managedClient ? readFileSync(args.config!, 'utf8') : undefined;
   const managedConfigSha256 = managedConfigSnapshot !== undefined
     ? createHash('sha256').update(managedConfigSnapshot).digest('hex') : undefined;
+  // Refuse unverified config bytes before any project/runtime initialization
+  // (including adapters, dashboard or sandbox reconciliation).
+  const managedAttachment = managedClient
+    ? await managedClient.preflight(managedConfigSha256!) : undefined;
   if (managedClient) {
-    // Refuse unverified config bytes before any project/runtime initialization
-    // (including adapters, dashboard or sandbox reconciliation).
-    await managedClient.preflight(managedConfigSha256!);
     if (!args.http || args.stdio || args.dashboard || args.toolsGroups || args.toolsEnable || args.toolsDisable ||
         args.token || args.apiKeys?.length || args.authMode || args.allowUnauthenticatedTunnel ||
         process.env.FOLDERFORGE_HTTP_GATEWAY_TOKEN?.trim()) throw new Error('FLEET_MANAGED_PROFILE_MISMATCH');
@@ -677,6 +680,25 @@ async function main(): Promise<void> {
   applyHttpAuthDefaults(config);
   validateConfig(config);
 
+  // This is a point-in-time check against the parent-issued attachment, not
+  // a pathname-derived grant or an OS-level write containment guarantee.
+  const assertManagedAttachment = (effectiveRoot?: string): void => {
+    if (!managedAttachment) return;
+    try {
+      const roots = config.workspace.allowedDirectories;
+      if (process.connected !== true || roots.length !== 1 ||
+          config.terminal.sandbox?.mode !== 'process' ||
+          ![args.project!, config.workspace.defaultProject, roots[0]!, ...(effectiveRoot ? [effectiveRoot] : [])]
+            .every(root => samePath(canonicalExistingPath(root), managedAttachment.canonicalRoot)) ||
+          workspaceFingerprint(managedAttachment.canonicalRoot) !== managedAttachment.workspaceFingerprint) {
+        throw new Error('attachment mismatch');
+      }
+    } catch {
+      throw new Error('FLEET_MANAGED_WORKSPACE_UNAVAILABLE');
+    }
+  };
+  assertManagedAttachment();
+
   const terminalSandboxMode = config.terminal.sandbox?.mode;
   if (terminalSandboxMode === "docker" || terminalSandboxMode === "podman") {
     const reconciliation = await reapOrphanedSandboxContainers(terminalSandboxMode);
@@ -688,6 +710,7 @@ async function main(): Promise<void> {
     }
   }
 
+  assertManagedAttachment();
   const container = new Container(config, { managedFleetChild: Boolean(managedClient) });
   // A separate local CLI may revoke a grant while a child remains running.
   // Reconcile against durable host-only state independently of Dashboard UI.
@@ -742,6 +765,7 @@ async function main(): Promise<void> {
       "Adapter tool registration failed; continuing without adapters",
     );
   }
+  assertManagedAttachment(container.projectRoot());
 
   const makeServer = (principal: ToolPrincipal = STDIO_AGENT_PRINCIPAL, guard?: ManagedAuthorityGuard) =>
     createMcpServer(registry, {
@@ -844,6 +868,7 @@ async function main(): Promise<void> {
     });
     await managedClient.ready(ready);
     if (!managedClient.isReady() || shuttingDown) throw new Error('FLEET_MANAGED_IPC_UNAVAILABLE');
+    assertManagedAttachment(container.projectRoot());
   }
 
   // The modern per-request SDK factory must not inherit global legacy

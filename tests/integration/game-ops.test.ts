@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
+import { PNG } from 'pngjs';
 import { loadConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { buildRegistry } from '../../src/tools/index.js';
@@ -790,6 +791,7 @@ describe('game tools integration (Godot Step 4 - node manipulation + signals)', 
 describe('game tools integration (Godot Step 4 - input + animation + audio)', () => {
   let server: Server | null = null;
   let port = 0;
+  let screenshotRoot: string | undefined;
   const sockets = new Set<Socket>();
 
   async function startBridge(
@@ -824,8 +826,8 @@ describe('game tools integration (Godot Step 4 - input + animation + audio)', ()
     return typeof addr === 'object' && addr ? addr.port : 0;
   }
 
-  function runtimeSetup(runtimePort: number, mode: PolicyMode = 'danger') {
-    const config = loadConfig({ projectRoot: tmpdir() });
+  function runtimeSetup(runtimePort: number, mode: PolicyMode = 'danger', projectRoot = tmpdir()) {
+    const config = loadConfig({ projectRoot });
     config.policy.defaultMode = mode;
     config.adapters = {
       ...config.adapters,
@@ -845,11 +847,14 @@ describe('game tools integration (Godot Step 4 - input + animation + audio)', ()
       server = null;
     }
     port = 0;
+    if (screenshotRoot) rmSync(screenshotRoot, { recursive: true, force: true });
+    screenshotRoot = undefined;
   });
 
   it('injects input events and reads input state over the bridge', async () => {
+    const png = PNG.sync.write(new PNG({ width: 1, height: 1 }));
     port = await startBridge({
-      screenshot: (p) => ({ path: p.path ?? 'res://screen.png' }),
+      capture_screenshot: () => ({ pngBase64: png.toString('base64') }),
       click: (p) => ({ x: p.x, y: p.y, button: p.button ?? 'left' }),
       key_press: (p) => ({ key: p.key }),
       mouse_move: (p) => ({ x: p.x, y: p.y }),
@@ -859,12 +864,12 @@ describe('game tools integration (Godot Step 4 - input + animation + audio)', ()
       input_action: (p) => ({ action: p.action, pressed: p.pressed ?? true }),
       input_state: () => ({ mouse: [10, 20], pressed: ['ui_accept'] }),
     });
-    const { registry } = runtimeSetup(port);
+    screenshotRoot = mkdtempSync(join(tmpdir(), 'ff-godot-screenshot-'));
+    const { registry } = runtimeSetup(port, 'danger', screenshotRoot);
 
-    const shot = data<{ path: string }>(
-      await registry.call('game_screenshot', {})
-    );
-    expect(shot.path).toBe('res://screen.png');
+    const shot = await registry.call('game_screenshot', {});
+    expect(data(shot)).toMatchObject({ artifact: { width: 1, height: 1, mimeType: 'image/png' } });
+    expect(shot.content).toEqual([{ kind: 'image', mimeType: 'image/png', data: png.toString('base64') }]);
 
     const click = data<{ x: number; y: number; button: string }>(
       await registry.call('game_click', { x: 100, y: 200 })

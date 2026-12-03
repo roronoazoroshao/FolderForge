@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, mkdirSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -50,6 +50,58 @@ async function drive(channel: ChildProcess, input: unknown): Promise<Record<stri
 }
 
 const tuple = { toolsPreset: 'full', policyMode: 'dev', terminalExecution: 'trusted-host' } as const;
+
+// Drive the real child-side client, not a process.send mock in the Vitest process.
+// The fake controller sends exact envelope IDs with deliberately malformed payloads.
+async function drivePreflightClient(h: ReturnType<typeof fixture>, result: unknown): Promise<unknown> {
+  const pm = new ProcessManager(); managers.push(pm);
+  const clientModule = new URL('../../src/provisioner/fleet-ipc.ts', import.meta.url).href;
+  writeFileSync(h.script, `import { FleetIpcClient } from ${JSON.stringify(clientModule)};
+    try {
+      const result = await new FleetIpcClient().preflight('a'.repeat(64));
+      process.send({ observed: 'accepted', result }, () => process.exit(0));
+    } catch (error) {
+      process.send({ observed: 'rejected', error: error.message }, () => process.exit(0));
+    }`);
+  const launch = pm.startIpc(process.execPath, ['--import', import.meta.resolve('tsx'), h.script], h.project, 'preflight-client-fixture');
+  const exited = once(launch.channel, 'exit');
+  const [request] = await once(launch.channel, 'message') as [Record<string, unknown>];
+  expect(request).toMatchObject({ type: 'ff-fleet-preflight', pid: launch.pid, configSha256: 'a'.repeat(64) });
+  expect(typeof request.requestId).toBe('string');
+  const observed = once(launch.channel, 'message');
+  launch.channel.send({ type: 'ff-fleet-response', requestId: request.requestId, ok: true, result });
+  const [reply] = await observed;
+  await exited;
+  return reply;
+}
+
+function expectedAttachment(project: string) {
+  const canonicalRoot = realpathSync.native(project);
+  const stat = lstatSync(canonicalRoot, { bigint: true });
+  return { canonicalRoot, workspaceFingerprint: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` };
+}
+
+describe('managed Fleet preflight client root authority', () => {
+  it('returns the parent-issued workspace attachment rather than accepting a payload-free OK', async () => {
+    const h = fixture();
+    const attachment = expectedAttachment(h.project);
+    expect(await drivePreflightClient(h, attachment)).toEqual({ observed: 'accepted', result: attachment });
+  });
+
+  it.each([
+    ['missing', (_attachment: ReturnType<typeof expectedAttachment>) => undefined],
+    ['null', (_attachment: ReturnType<typeof expectedAttachment>) => null],
+    ['array', (attachment: ReturnType<typeof expectedAttachment>) => [attachment]],
+    ['missing canonical root', ({ workspaceFingerprint }: ReturnType<typeof expectedAttachment>) => ({ workspaceFingerprint })],
+    ['relative canonical root', (attachment: ReturnType<typeof expectedAttachment>) => ({ ...attachment, canonicalRoot: 'relative' })],
+    ['missing fingerprint', ({ canonicalRoot }: ReturnType<typeof expectedAttachment>) => ({ canonicalRoot })],
+    ['invalid fingerprint', (attachment: ReturnType<typeof expectedAttachment>) => ({ ...attachment, workspaceFingerprint: 'not-a-stat-identity' })],
+  ] as const)('rejects %s preflight attachments rather than treating OK as authority', async (_label, makePayload) => {
+    const h = fixture();
+    const reply = await drivePreflightClient(h, makePayload(expectedAttachment(h.project)));
+    expect(reply).toEqual({ observed: 'rejected', error: 'FLEET_MANAGED_AUTHORITY_DENIED' });
+  });
+});
 
 describe('managed Fleet private child IPC', () => {
   it('starts an actual direct Node child session with a private channel and retains process-manager ownership', async () => {
@@ -186,7 +238,10 @@ describe('managed Fleet private child IPC', () => {
     expect(await drive(child!, authorize('pre-ready'))).toMatchObject({ ok: false });
     expect(await drive(child!, { type: 'ff-fleet-ready', requestId: 'before-preflight', profile: ready })).toMatchObject({ ok: false });
     expect(await drive(child!, { type: 'ff-fleet-preflight', requestId: 'invalid-preflight', pid: started.pid, configSha256: '0'.repeat(64) })).toMatchObject({ ok: false });
-    expect(await drive(child!, { type: 'ff-fleet-preflight', requestId: 'preflight', pid: started.pid, configSha256: ready.configSha256 })).toMatchObject({ ok: true });
+    expect(pending.identity.workspaceFingerprint).toMatch(/^\d+:\d+:\d+$/);
+    expect(await drive(child!, { type: 'ff-fleet-preflight', requestId: 'preflight', pid: started.pid, configSha256: ready.configSha256 })).toMatchObject({
+      ok: true, result: { canonicalRoot: realpathSync(h.project), workspaceFingerprint: pending.identity.workspaceFingerprint },
+    });
     expect(fleet.effectiveExecutionStatus(id).runtimeVerified).toBe(false);
     expect(await drive(child!, { type: 'ff-fleet-ready', requestId: 'wrong-pid', profile: { ...ready, pid: 1 } })).toMatchObject({ ok: false });
     expect(await drive(child!, { type: 'ff-fleet-ready', requestId: 'wrong-config', profile: { ...ready, configSha256: '0'.repeat(64) } })).toMatchObject({ ok: false });
