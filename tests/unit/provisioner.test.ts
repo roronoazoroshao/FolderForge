@@ -875,13 +875,19 @@ describe('FleetManager', () => {
   it('starts OpenAI Secure MCP Tunnel with an environment reference and never puts the API-key value in state or argv', () => {
     const { root, project } = fixture();
     const calls: string[] = [];
+    let alive = true;
     const previous = process.env.FOLDERFORGE_TEST_CONTROL_KEY;
     process.env.FOLDERFORGE_TEST_CONTROL_KEY = 'super-secret-control-plane-value';
     try {
       const fleet = new FleetManager(root, {
         mainJs: HERE,
         spawn: stubSpawner(calls),
-        stopSession: (sessionId) => calls.push(`stop ${sessionId}`),
+        // The fake PID must not probe a potentially unrelated real host PID.
+        isAlive: (pid) => pid === 4001 && alive,
+        stopSession: (sessionId) => {
+          calls.push(`stop ${sessionId}`);
+          if (sessionId === 'proc_stub_1') alive = false;
+        },
       });
       const { instance } = fleet.create({ projectPath: project });
       const started = fleet.startOpenAiTunnel(instance.id, {
@@ -890,6 +896,7 @@ describe('FleetManager', () => {
         oauth: false,
       });
       expect(started.openAiTunnel?.state).toBe('running');
+      expect(started.openAiTunnel?.pid).toBe(4001);
       expect(started.openAiTunnel?.apiKeyEnv).toBe('FOLDERFORGE_TEST_CONTROL_KEY');
       expect(calls[0]).toContain('connect chatgpt --openai-tunnel');
       expect(calls[0]).toContain('--api-key-env');
@@ -902,6 +909,7 @@ describe('FleetManager', () => {
       const stopped = fleet.stopOpenAiTunnel(instance.id);
       expect(stopped.openAiTunnel?.state).toBe('stopped');
       expect(calls).toContain('stop proc_stub_1');
+      expect(alive).toBe(false);
     } finally {
       if (previous === undefined) delete process.env.FOLDERFORGE_TEST_CONTROL_KEY;
       else process.env.FOLDERFORGE_TEST_CONTROL_KEY = previous;
@@ -1172,6 +1180,7 @@ describe('FleetManager', () => {
   it('delivers an operator-pasted key through a 0600 key file when the env var is unset', () => {
     const { root, project } = fixture();
     const calls: string[] = [];
+    let alive = true;
     const envs: Array<Record<string, string> | undefined> = [];
     delete process.env.FOLDERFORGE_PASTED_KEY_SLOT;
     try {
@@ -1182,7 +1191,11 @@ describe('FleetManager', () => {
           envs.push(env);
           return { sessionId: `proc_stub_${calls.length}`, pid: 4242 };
         },
-        stopSession: (sessionId) => calls.push(`stop ${sessionId}`),
+        isAlive: (pid) => pid === 4242 && alive,
+        stopSession: (sessionId) => {
+          calls.push(`stop ${sessionId}`);
+          if (sessionId === 'proc_stub_1') alive = false;
+        },
       });
       const { instance } = fleet.create({ projectPath: project });
       const started = fleet.startOpenAiTunnel(instance.id, {
@@ -1192,6 +1205,7 @@ describe('FleetManager', () => {
         oauth: false,
       });
       expect(started.openAiTunnel?.state).toBe('running');
+      expect(started.openAiTunnel?.pid).toBe(4242);
       // The key rides a per-instance 0600 key file (--api-key-file) — never
       // the command string, never the child env.
       expect(calls[0]).toContain('--api-key-file');
@@ -1210,6 +1224,8 @@ describe('FleetManager', () => {
       expect(state).toContain('sk-pasted-secret');
       const stopped = fleet.stopOpenAiTunnel(instance.id);
       expect(stopped.openAiTunnel?.state).toBe('stopped');
+      expect(calls).toContain('stop proc_stub_1');
+      expect(alive).toBe(false);
     } finally {
       delete process.env.FOLDERFORGE_PASTED_KEY_SLOT;
     }
