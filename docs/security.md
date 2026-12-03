@@ -358,6 +358,19 @@ On revocation, future elevated starts are denied immediately. A live child
 cannot be called stopped until PID termination has been positively verified;
 ambiguous revocation is shown as `REVOKED_EXECUTION_UNCERTAIN`.
 
+**Directory-bound scope migration (UA-002):** New scoped grants bind the
+canonical path and directory filesystem fingerprint (device, inode, birth time).
+Recreating another directory at the old pathname cannot inherit a grant.
+Normal edits within the directory do not change its grant. Missing or
+unverifiable attachment fails closed. This check is point-in-time, not an
+OS sandbox or a guarantee against concurrent directory swaps. Legacy path-only
+records remain readable for revocation, but do not authorize the new scope;
+cancel/expire old pending intents and obtain fresh owner consent. Before
+upgrading a live host, schedule a maintenance window: the revocation monitor
+may stop children/tunnels whose old grants no longer validate. Do not deploy
+this migration without owner coordination. The explicit legacy startup
+opt-in is unchanged; no per-request authentication binding is claimed here.
+
 **Linux requires independent host qualification:** Linux now has the same
 per-instance consent path, using a root-owned sticky `/var/tmp` parent and
 owner-private `/var/tmp/folderforge-operator-consent-<UID>` state outside

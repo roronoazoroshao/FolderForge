@@ -4,7 +4,7 @@ import {
   readFileSync, renameSync, writeSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { scopeDigest, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
+import { scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
 
 export interface TrustedHostIntent {
   schemaVersion: 1;
@@ -183,6 +183,15 @@ export class TrustedHostStore {
     if (this.currentRevocationGeneration(pending.identity) !== pending.identity.revocationGeneration) {
       throw new Error('CONSENT_REVOKED');
     }
+    if (pending.identity.workspaceFingerprint !== undefined) {
+      try {
+        if (workspaceFingerprint(pending.identity.workspaceRealpath) !== pending.identity.workspaceFingerprint) {
+          throw new Error('CONSENT_WORKSPACE_CHANGED');
+        }
+      } catch {
+        throw new Error('CONSENT_WORKSPACE_CHANGED');
+      }
+    }
     const grant: TrustedHostGrant = {
       schemaVersion: 1, requestId, instanceId: pending.instanceId,
       scopeHash: pending.scopeHash, identity: pending.identity, tuple: pending.tuple, approvedAt: this.now(),
@@ -196,13 +205,8 @@ export class TrustedHostStore {
 
   validateGrant(identity: ConsentIdentity, tuple: FleetProfileTuple): boolean {
     if (identity.authMode === 'none' || this.currentRevocationGeneration(identity) !== identity.revocationGeneration) return false;
-    const digest = scopeDigest(tuple, identity);
-    const path = this.grantFile(digest);
-    if (!existsSync(path)) return false;
-    const grant = readPrivateJson<TrustedHostGrant>(path, this.uid);
-    return grant.schemaVersion === 1 && grant.scopeHash === digest &&
-      grant.instanceId === identity.instanceId &&
-      scopeDigest(grant.tuple, grant.identity) === digest;
+    const grant = this.readGrantByScope(scopeDigest(tuple, identity));
+    return grant !== null && grant.instanceId === identity.instanceId;
   }
 
   currentRevocationGeneration(identity: ConsentIdentity): number {
@@ -218,6 +222,7 @@ export class TrustedHostStore {
     if (!existsSync(path)) return null;
     const grant = readPrivateJson<TrustedHostGrant>(path, this.uid);
     if (grant.schemaVersion !== 1 || grant.scopeHash !== scopeHash ||
+        grant.instanceId !== grant.identity.instanceId || typeof grant.requestId !== 'string' || !REQUEST_RE.test(grant.requestId) ||
         scopeDigest(grant.tuple, grant.identity) !== scopeHash ||
         this.currentRevocationGeneration(grant.identity) !== grant.identity.revocationGeneration) return null;
     return grant;
