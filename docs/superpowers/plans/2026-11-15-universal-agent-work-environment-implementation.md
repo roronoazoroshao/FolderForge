@@ -2,19 +2,19 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (if an actual independent worker tool exists) or `superpowers:executing-plans`. Execute task-by-task, TDD first. **Never fabricate subagents, model run receipts, tests or PR review.**
 
-**Goal:** Build an agent-neutral, owner-governed workspace where distinct AI principals can observe, act and verify coding, live Web UI and native creative workflows without crossing other agents' boundaries.
+**Revision:** 2026-12-03. **Goal:** Deliver a free, full-capability execution body for actual external AI/chat-web agents: coding/live QA, computer use, Blender creative and Godot gameplay, then independent multi-agent extension. Every claim requires real evidence.
 
-**Architecture:** Keep FolderForge modular monolith control plane, MCP adapters, ToolRegistry, policy/audit, capsule/sandbox, Playwright and proof infrastructure. Bind a verified principal+grant+workspace to an isolated executor, route capability tools through the same policy, attach observation and outcome evidence. No new proprietary agent model loop or VM engine.
+**Architecture:** Keep FolderForge modular monolith control plane, MCP adapters, ToolRegistry, policy/audit, capsule/sandbox, Playwright and proof infrastructure. Bind verified principal+grant+workspace to the explicitly chosen trusted-host or verified isolated executor; route capability tools through existing policy and attach client-readable observation/outcome evidence. No new proprietary agent model loop or VM engine.
 
-**Tech Stack:** existing Node 22+, TypeScript, Vitest, MCP SDK, Mission Control React, Playwright child MCP, Docker/Podman when a verified runtime is available; native Figma/creative API adapters behind opt-in grants. **Spec:** [Architecture and acceptance](../specs/2026-11-15-universal-agent-work-environment-design.md). **Goal Map:** [Product targets](../../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md). **Roadmap:** [Milestones](../../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md). **Task tracker:** [UA-001…UA-018](../../../tasks/universal-agent-todo.md).
+**Tech Stack:** existing Node 22+, TypeScript, Vitest, MCP SDK, Mission Control React, Playwright child MCP, Docker/Podman when a verified runtime is available; existing Godot addon and adapter, native Blender bpy/CLI/headless first, optional local desktop/2D/native integrations behind owner grants. **Spec:** [Architecture and acceptance](../specs/2026-11-15-universal-agent-work-environment-design.md). **Goal Map:** [Product targets](../../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md). **Roadmap:** [Milestones](../../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md). **Task tracker:** [UA-001…UA-022](../../../tasks/universal-agent-todo.md).
 
 ## Global Constraints
 
-- Source currently inspected at `main@104f57f`; re-read branch, worktree, disk and exact current source SHA each task; unreviewed PR #200/#203 are NOT main by implication.
+- Planning baseline `main@eb8467c23298844c38f7116290e4b96500b62ba6`; re-read exact main, CI/branch/worktree and safe host capacity each task; old proposals #200/#203 are not shipped by implication. New source/test filenames are proposals; inspect existing files and reuse before creating.
 - One task = one reviewable vertical slice (typically ≤5 edited source/test files), one focused test cycle, one concrete done-or-blocked verdict, one handoff.
 - Every mutation through ToolRegistry/policy/audit; identity/grant resolved from authenticated store, never prompt text or mutable `WorkspaceManager.current`.
-- Agent full-power toolset only inside verified OS boundary; `worktree` alone is not a sandbox. Host operator access is a separately scoped broker with owner grants and signed operational evidence.
-- Never rewrite untouched subsystems, install unsolicited dependencies, bypass failing tests/branch protections, force-delete worktrees, or alter active isolation registry/recovery (#118).
+- Owner-authorized Full Access means no paywall, billing or artificial per-window/day tool-call quotas on granted tools. Use explicit trusted-host Danger Fleet direct service UID (not isolated) or verified isolation for separate/untrusted principals. Preserve existing hard denies, authentication, scope, audit, revocation, cancellation and resource/protocol safety. Typed targets are grant-checked; arbitrary direct subprocesses have actual service-UID reach (cwd is not isolation). Host elevation stays separately scoped/authorized.
+- Never rewrite untouched subsystems, install unsolicited dependencies, bypass failing tests/branch protections, force-delete worktrees, or alter active isolation registry/recovery (#118). Relevant C0 blockers gate affected operations, not unrelated bounded source/fixture work; do not claim C0/C1/C2 passed without proof.
 - `npm run typecheck`, `npm run lint`, `npm run architecture:check`, `npm run docs:check`, focused Vitest, full CI on exact SHA before merging production code. Heavy build on CI/isolated runner when host capacity is unsafe.
 - Keep git `main` as **one canonical integrated branch**, not as an excuse to discard WIP. Short-lived feature branches allowed. Merge only with current HEAD review/CI/security gates; delete a merged remote branch only after proven ancestry and recovery safety. Archived detached worktrees are not equivalent to branches.
 - No automatic deploy, registry cleanup, privileged host access, or credential spend without authorized operator action. Human owner approval remains necessary for host/release effects.
@@ -25,29 +25,31 @@
 2. **OS isolation bypass:** worktree/cwd/container configured, but shared host UID, mounted secrets or Docker socket still accessible. Test UA-004/UA-005 with sibling read/process/network/credentials.
 3. **Browser transitive bypass:** arbitrary Chromium download/loopback/internal URL or cookies shared across slots. Test UA-007 with denied origins and cross-profile state.
 4. **False visual PASS:** screenshot looks right but console/network/API/functional assertion failed. Test UA-009/UA-010 seeded regressions and `unknown` outcomes.
-5. **Native design fake editability:** only generated PNG while user expects editable frame/layer/source. Test UA-011/UA-012 re-open and mutate named layer plus render diff.
+5. **Native design fake editability:** only PNG or a mocked Blender adapter while user expects editable geometry/material. UA-011/012 must re-open .blend, inspect named object, change and render; UA-022 must re-open 2D source.
+6. **Quota or privilege creep:** terminal quota exemption reused incorrectly for anonymous/other profiles, or arbitrary quotas remain on granted browser/creative/game tools. UA-019 checks all eligible groups and negative auth/revoke/owner-limit behavior.
+7. **Blind external brain:** screenshot path, metadata-only flow, or simulated client counted as seeing actual pixels. UA-006/007/009/012/020/021 verify actual supported client image consumption and honest unavailable otherwise.
+8. **Wrong desktop/process/asset:** window changed between observation and input, absent display/GPU, foreign port, corrupted GLB or mock playtest. UA-008/020/021 test these failures and real target ownership.
 
 ## Task DAG / stage gates
 
 ```text
-UA-001 baseline
-  └─ UA-002 context+grants
-       ├─ UA-003 MCP binding
-       │    └─ UA-006 connect/first action
-       └─ UA-004 executor OS proof
-            ├─ UA-005 two-agent cross-root negatives
-            └─ UA-014 ten-slot quotas
-UA-003, UA-004, UA-006 ─► UA-007 browser observe/act ─► UA-008 live app runner
-                                             └─► UA-009 evidence + assertions ─► UA-010 repair loop
-UA-003, UA-004 ─► UA-011 creative adapter contract ─► UA-012 editable render/revision
-UA-006, UA-009 ─► UA-013 owner UI parity (creative preview optional when UA-012 is verified)
-UA-014, UA-004 ─► UA-015 host broker (advanced, separate gate)
-UA-010, UA-012, UA-014 ─► UA-016 app/agent handoff
-UA-010, UA-012, UA-016 ─► UA-017 competitor benchmark
-UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
+UA-001 baseline → UA-002 context+grants → UA-003 authenticated MCP binding
+UA-003 → UA-006 real chat connection; UA-003 → UA-019 Full Access conformance
+UA-006 (+ relevant mode proof) → UA-007 browser → UA-008 preview → UA-009 E2E → UA-010 repair
+UA-006 (+ relevant mode proof) → UA-020 desktop capability (native/GUI, optional for headless)
+UA-006 (+ relevant mode proof) → UA-011 Blender adapter → UA-012 editable render/revision
+UA-012 → UA-021 Godot import, game playtest/export
+UA-011 → UA-022 editable 2D pipeline
+UA-002 → UA-004 OS capsule → UA-005 two-principal proof (also UA-003) → UA-014 ten-slot proof
+UA-006 + UA-009 → UA-013 owner UI parity
+UA-004 + UA-014 → UA-015 Advanced host broker (separate security gate)
+UA-010 + UA-012 + UA-021 + UA-014 → UA-016 handoff → UA-017 benchmark
+UA-013 + UA-014 + UA-017 + UA-019/020/022 + ops signoff → UA-018 full release
 ```
 
-**Checkpoints:** C0 after UA-001; C1 after UA-002/003/005; C2 OS boundary after UA-004; C3 after UA-006; C4 after UA-007–010; C5 after UA-011/012; C6 after UA-014; C7 after UA-016/017; C8 only after UA-018 with owner operational signoff. Do not pretend one DAG edge means all cross-cutting tests have passed.
+**Mode prerequisite:** UA-004/005 are mandatory for isolated/multi-principal claims, not the explicitly granted single-owner direct host baseline. UA-019 required to claim free/unmetered Full Access across eligible groups; existing tool quotas are not assumed removed. UA-006/007 and UA-011 may use current trusted-host capabilities while UA-019 is progressed, but must report limits. Desktop GUI is not required for headless Blender. Prioritize UA-010 Golden A and UA-021 Golden B before optional Figma, ten-agent scale and benchmark; native creative work may proceed in parallel after UA-006.
+
+**Checkpoints:** C0 UA-001; C1 UA-002/003/005; C2 UA-004/005; C3 UA-006/019; C4 UA-007–010; C5 UA-011/012/022; C6 UA-014; C7 UA-020/021/016/017; C8 UA-018 with owner signoff. Individual named slices can be verified without promoting an incomplete gate. All existing FF/UA and AC identities preserved; use ledger for exact status.
 
 ## Execution cards — use with [task tracker](../../../tasks/universal-agent-todo.md)
 
@@ -57,7 +59,7 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 - [ ] RED: add a focused baseline test for client initialize, permissions and CLI command compatibility; run `npx vitest run tests/contracts/legacy-commands.test.ts` and observe intended failure.
 - [ ] GREEN: capture or correct exact legacy contract with stable assertions, no source behavior change; run focused tests PASS.
-- [ ] VERIFY: record `git rev-parse HEAD`, checked OS/capacity, open PR #200/#203 status, test commands/outcomes and safe fixture; run `npm run docs:check` + C0 CI. No production mutation.
+- [ ] VERIFY: record `git rev-parse HEAD`, checked OS/capacity, actual latest PR/CI status, test commands/outcomes and safe fixture; run `npm run docs:check` + C0 CI. No production mutation.
 - [ ] COMMIT/REVIEW: one scoped PR, attach evidence; merge only after gate. Handoff next UA-002.
 
 ### Task UA-002: Authoritative workspace identity and grant contract
@@ -84,7 +86,7 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 - [ ] RED: prove A cannot inspect sibling files/process/secrets/metadata endpoints or Docker host socket; probe symlinks and mount leaks.
 - [ ] GREEN: choose tested Docker/Podman/VM adapter only where real confinement works; preserve safe default and existing runtime behavior.
-- [ ] VERIFY: runtime negative tests in isolated CI/host not live recovery; document platform limits; gate C2.
+- [ ] VERIFY: runtime negative tests in isolated CI/host not live recovery; document platform limits; C2 partial until UA-005.
 - [ ] COMMIT/REVIEW: security proof and explicit fail-closed status; handoff UA-005.
 
 ### Task UA-005: Two independent agents, isolation/revocation conformance
@@ -98,25 +100,25 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 ### Task UA-006: Connect one real agent and perform first verified action
 
-**Files:** `src/main.ts` (minimal command facade), `src/onboarding/`, `src/control/`, `tests/integration/mcp-platform.test.ts`, CLI compatibility suite. **Interfaces:** user-friendly connect/up/status/stop with truthful handshake and `ActionReceipt`. **Depends:** UA-003/004 and existing FF-010..018.
+**Files:** `src/main.ts` (minimal command facade), `src/onboarding/`, `src/control/`, `tests/integration/mcp-platform.test.ts`, CLI compatibility suite. **Interfaces:** user-friendly connect/up/status/stop with truthful handshake and `ActionReceipt`. **Depends:** UA-003 and existing FF-010..018; UA-004/005 only for isolated claims.
 
-- [ ] RED: configured client offline must report CONFIGURED; real initialize/tools/call then CONNECTED + durable authorized result; failure/undo path.
-- [ ] GREEN: reuse existing use-cases and client setup; no new parallel control service.
-- [ ] VERIFY: real supported client matrix with recorded ID; C3; non-Git folder included.
+- [ ] RED: configured client offline reports CONFIGURED; missing toolchain/browser/adapter returns unavailable and remediation; forged/stale grant or claimed client identity denied.
+- [ ] GREEN: reuse signed Fleet #252–254, onboarding/transport, effective capability discovery and setup commands; first action, no extra Enable AI step; no new control service or provider billing.
+- [ ] VERIFY: real chat-web MCP initialize/tools/list/tools/call and result visible in actual client, recorded redacted receipt; non-Git folder included; if provider unavailable, report blocked instead of claiming fixture is real client. C3 partial until UA-019.
 - [ ] COMMIT/REVIEW: attach one first verified action, handoff UA-007.
 
 ### Task UA-007: Browser tools that supply observations and bounded actions
 
-**Files:** `src/tools/browser-tools.ts`, `src/adapters/child-mcp/`, `src/policy/risk.ts` if necessary, `tests/integration/browser-agent-runtime.test.ts` (new), browser setup docs. **Interfaces:** typed `Observe/Act` → DOM, screenshot, console, network and trace references. **Depends:** UA-003/004/006; FF-035 when applicable.
+**Files:** `src/tools/browser-tools.ts`, `src/adapters/child-mcp/`, `src/policy/risk.ts` if necessary, `tests/integration/browser-agent-runtime.test.ts` (new), browser setup docs. **Interfaces:** typed `Observe/Act` → DOM, screenshot, console, network and trace references. **Depends:** UA-003/006; UA-004/005 for isolated mode; FF-035 when applicable.
 
-- [ ] RED: isolated browser must deny cross-profile cookies, unapproved origins/downloads/loopback; missing Chromium returns unavailable.
-- [ ] GREEN: configure existing Playwright MCP plus trace/log evidence, no duplicate browser engine.
-- [ ] VERIFY: real browser session with a bounded local fixture, proof blob IDs and no prompt injection trusted as tool authorization.
+- [ ] RED: deny ungranted profile/target/download, wrong origin and stale grant; missing Chromium unavailable; metadata/path-only screenshot cannot satisfy usable eyes.
+- [ ] GREEN: reuse existing Playwright MCP and screenshot persistence, trace/log/network, scoped browser profile and client consumable image blocks or authenticated artifact delivery; no duplicate browser engine.
+- [ ] VERIFY: actual Chromium with bounded fixture, DOM/input, real screenshot image visible to supported chat client, artifact hashes and no prompt injection as authorization. Separate fixture proof from actual external client.
 - [ ] COMMIT/REVIEW: C4 partial evidence; handoff UA-008.
 
 ### Task UA-008: Start real web app and expose safe live preview
 
-**Files:** `src/tools/process-tools.ts` or existing process runner (confirm actual file before edit), `src/workflows/`, `tests/integration/live-web-preview.test.ts` (new), process evidence contract. **Interfaces:** start/health/port binding and stop a capsule-local server. **Depends:** UA-006/007.
+**Files:** `src/tools/process-tools.ts` or existing process runner (confirm actual file before edit), `src/workflows/`, `tests/integration/live-web-preview.test.ts` (new), process evidence contract. **Interfaces:** start/health/port binding and stop a server bound to the granted executor and verified port. **Depends:** UA-006/007.
 
 - [ ] RED: server fails to start, port conflict, worker dies, URL not reachable, wrong capsule port.
 - [ ] GREEN: named preview lifecycle with bounded process, no global shared PID/port trust.
@@ -128,33 +130,34 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 - [ ] RED: seed frontend error/network 500, false screenshot PASS, missing trace and stale preview.
 - [ ] GREEN: classify outcomes and attach bounded redacted evidence; reuse existing proof pack.
-- [ ] VERIFY: browser E2E actual run plus negative cases and hashes, C4; handoff UA-010.
+- [ ] VERIFY: actual desktop/mobile browser form/login/test fixture, API/unit/integration checks plus negative cases, source/port/session-bound screenshot, DOM/console/network/trace hashes. Confirm the client actually sees image; C4 partial; handoff UA-010.
 
-### Task UA-010: Bounded Observe→Act→Verify→Repair coding scenario
+### Task UA-010: Observe→Act→Verify→Repair coding golden workflow
 
-**Files:** `src/workflows/` or existing agent loop orchestrator after inspection, `tests/integration/live-repair-loop.test.ts` (new), `docs/ai-coding-runtime.md`. **Interfaces:** `Run` state transitions and retry budgets; agent/tool implementation may be external. **Depends:** UA-009.
+**Files:** `src/workflows/` or existing agent loop orchestrator after inspection, `tests/integration/live-repair-loop.test.ts` (new), `docs/ai-coding-runtime.md`. **Interfaces:** correlated run/receipt and cancellable optional owner/job retry budget; external agent drives reasoning and repair, not a mandatory FolderForge agent loop. **Depends:** UA-009.
 
 - [ ] RED: intentional visual/functional defect, verify FAIL; prevent fake council votes and indefinite loops.
-- [ ] GREEN: feed failure proof to agent, execute minimal repair through existing governed tools, rerun same assertions.
-- [ ] VERIFY: actual run with source diff, trace, pass/failed notes and resource costs; no synthetic 'review approved'.
-- [ ] COMMIT/REVIEW: C4 completed; handoff UA-011.
+- [ ] GREEN: external brain receives actual evidence, executes minimal repair through existing tools and reruns same assertions; no artificial call count ceiling in Full Access.
+- [ ] VERIFY: Golden A actual chat agent coding → build/start → test API/UI → screenshot/trace → seeded FAIL → code change → same E2E PASS → final build; attach source diff, receipts and explicit cost/limitations. No synthetic review. Missing real client = fixture proof only.
+- [ ] COMMIT/REVIEW: record C4 only with full evidence; handoff UA-011 or continue parallel creative path.
 
-### Task UA-011: Creative adapter manifest and native editable contract
+### Task UA-011: Native Blender capability discovery and editable operation
 
-**Files:** `src/adapters/child-mcp/registry.ts`, `src/tools/` creative capability adapter (new, focused), `tests/integration/creative-capability.test.ts` (new), supported-app docs. **Interfaces:** `createEditableDocument`, `updateLayer`, `renderPreview`, `exportSource` or capability-equivalent native tools; provider-specific names may vary, record real tool schema. **Depends:** UA-003/004.
+**Files:** existing `src/adapters/child-mcp/`, `src/tools/adapter-tools.ts`, `src/tools/process-tools.ts`, `src/tools/artifact-tools.ts`; add one thin Blender adapter only if current native process/child MCP contracts cannot meet the oracle; proposed `tests/integration/blender-capability.test.ts`, supported-app docs. **Interfaces:** shared capability manifest, managed native Blender process, named editable source/output paths and typed operation receipt. **Depends:** UA-006 (UA-004/005 for isolated mode).
 
-- [ ] RED: provider absent/denied, unsupported editable function, unauthorized host escape.
-- [ ] GREEN: first thin Figma/native design bridge with explicit connection, per-slot grant and typed response; no fake editable source.
-- [ ] VERIFY: real manifest/authorization and allowed operations before claiming support.
-- [ ] COMMIT/REVIEW: C5 precondition; handoff UA-012.
+- [ ] RED: absent Blender reports unavailable; invalid executable/version, ungranted path, stale/revoked grant and failed subprocess cannot claim created document.
+- [ ] GREEN: discover installed Blender, reuse managed launch of Blender background Python (bpy) or verified child MCP; create named mesh/material/camera/light and save to granted .blend; no new renderer/agent.
+- [ ] VERIFY: actual installed Blender process exit plus reopen and inspect expected object/material; no mock-only/native support claim. Record GPU/display requirements; CPU headless when supported.
+- [ ] COMMIT/REVIEW: native capability receipt; handoff UA-012 and UA-022.
 
-### Task UA-012: Editable source + render + revision creative proof
+### Task UA-012: Blender editable render, feedback revision and asset export
 
-**Files:** adapter created by UA-011, `src/proof/`, `tests/integration/creative-revision.test.ts` (new), provider documentation. **Interfaces:** native file/frame/revision receipt and rendered review artifact. **Depends:** UA-011.
+**Files:** UA-011 integration, existing `src/proof/`, `src/tools/artifact-tools.ts`, proposed `tests/integration/creative-revision.test.ts`, fixture scene and docs. **Interfaces:** artifact path/hash, native .blend scene/source identity, render image and GLB export receipt. **Depends:** UA-011.
 
-- [ ] RED: PNG-only output cannot satisfy editable-source contract; missing native provider must return unavailable.
-- [ ] GREEN: create named layer/component, modify in response to visual feedback, export/re-open source, produce render difference evidence.
-- [ ] VERIFY: real supported app/platform (or state external integration BLOCKED), C5; handoff UA-013.
+- [ ] RED: PNG-only output cannot pass, missing/corrupt .blend or export and stale/metadata-only preview fail, named geometry/material unchanged after requested edit fails.
+- [ ] GREEN: create original simple asset, render PNG, return client-readable image, external AI requests one specific geometry/material change, re-render/reopen and export .glb via native Blender.
+- [ ] VERIFY: actual external AI sees first render, submits change, receives revised image; reopen .blend verifies named object/material and GLB is parseable with expected mesh/material. Preserve file hashes/render diff. UV/texture/animation capability remains incremental unless verified separately.
+- [ ] COMMIT/REVIEW: C5 Blender slice; handoff UA-021. Never mark Blender or full creative suite complete from a single PNG.
 
 ### Task UA-013: Owner control UI for connected slots, observation and proof
 
@@ -162,15 +165,15 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 - [ ] RED: status mismatch, false READY, missing keyboard revoke feedback, stale screenshot/permissions.
 - [ ] GREEN: present truthful existing backend; don't refactor Fleet while building one page.
-- [ ] VERIFY: actual browser keyboard/a11y and CLI-Web parity tests, C4/C5.
+- [ ] VERIFY: actual browser keyboard/a11y and CLI-Web parity tests, C3/C4 partial evidence.
 - [ ] COMMIT/REVIEW: handoff UA-014.
 
-### Task UA-014: Ten-slot admission with quotas and fair queue
+### Task UA-014: Ten-slot capacity admission and fair queue
 
 **Files:** `src/capsule/workspace-capsule-manager.ts`, `src/multiproject/project-gateway.ts`, `tests/integration/ten-agent-conformance.test.ts` (new), capacity docs. **Interfaces:** 10 distinct verified principal slots, admission/queue/deny states. **Depends:** UA-003/004/005.
 
 - [ ] RED: duplicate credential claiming ten identities, same-root writable collisions, budget contention and starvation.
-- [ ] GREEN: per-slot CPU/memory/disk/process/port controls, fair admission and correct queued/denied status.
+- [ ] GREEN: actual capacity and optional explicit owner-configured CPU/memory/disk/process/port controls; fair admission and correct queued/denied status, no artificial Full Access tool-call quotas.
 - [ ] VERIFY: actual 10-slot matrix on sized isolated runner, no cross-workspace mutation, measured limits; C6.
 - [ ] COMMIT/REVIEW: handoff UA-015 or UA-016 as gates permit.
 
@@ -185,7 +188,7 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 ### Task UA-016: Cross-agent and cross-application artifact handoff
 
-**Files:** `src/workflows/`, `src/proof/`, `tests/integration/agent-handoff.test.ts` (new), API docs. **Interfaces:** immutable signed/hashed task artifact references and grant-scope transition, not raw shared filesystem. **Depends:** UA-010/012/014.
+**Files:** `src/workflows/`, `src/proof/`, `tests/integration/agent-handoff.test.ts` (new), API docs. **Interfaces:** immutable signed/hashed task artifact references and grant-scope transition, not raw shared filesystem. **Depends:** UA-010/012/021/014.
 
 - [ ] RED: forged receipt, stale grant, B can access A's secret or bypass owner handoff approval.
 - [ ] GREEN: explicit owner-approved artifact transfer with hash and replay guard.
@@ -203,19 +206,55 @@ UA-013, UA-014, UA-017 + ops signoff ─► UA-018 release canary
 
 ### Task UA-018: Owner-approved canary and mainline release process
 
-**Files:** `docs/operations/` release protocol and signed receipts, source workflow release config only if explicitly authorized, `tests/integration/` regression check; **do not touch live isolation registry**. **Depends:** UA-013/014/017, owner authorization, and UA-015 only if host privilege shipping.
+**Files:** `docs/operations/` release protocol and signed receipts, source workflow release config only if explicitly authorized, `tests/integration/` regression check; **do not touch live isolation registry**. **Depends:** UA-013/014/017/019/020/022, owner authorization, and UA-015 only if elevated broker shipping. Full Universal Body release requires C3–C7 and applicable C0/C1/C2/C8 evidence. A scoped release may certify only its named verified subset with relevant gates; no full-product claim.
 
 - [ ] RED: test ENOSPC/audit unavailable/rollback and artifact→process SHA mismatch in isolated env.
 - [ ] GREEN: backup/restore drill, canary with a correctly sized host and explicit rollback criteria.
 - [ ] VERIFY: CI exact SHA, true independent approvals, operator signoff, runtime proof, #118 gating for any recovery mutation; C8.
 - [ ] COMMIT/REVIEW: merge only allowed PRs, preserve evidence; delete remote feature branches only after safe ancestry/backup checks; **never delete detached recovery worktrees merely to show main-only**.
 
+### Task UA-019: Free Full Access across owner-granted capability groups
+
+**Files:** `src/tools/registry.ts`, `src/policy/rate-limiter.ts`, existing trusted-host tests, proposed `tests/integration/fleet-full-access-conformance.test.ts`, existing effective policy diagnostics. **Interfaces:** server-resolved Full Access based on signed persisted Fleet grant and profile; effective call-quota status, owner resource limits and denied/unavailable reason. **Depends:** UA-003; UA-006 actual client evidence to certify C3.
+
+- [ ] RED: finite test clock and repeated authorized calls above existing window/day counter across all advertised eligible groups (terminal, code/file/git/build, browser/artifact, plugin, creative/game where available); demonstrate legacy quota still blocks some. Anonymous, ordinary/readonly profile, ungranted root, revoked grant and hard deny must not acquire exemption.
+- [ ] GREEN: extend existing authenticated trusted-host Danger exemption narrowly to owner-authorized Full Access tools; apply consistently to nested dispatch, child/native adapter and diagnostics, without changing auth, containment, hard denies or metered profiles. Inspect and remove only artificial call quotas on that path; preserve finite payload, pagination, explicit owner limits and managed-process/cancel/health protections. No billing tier or per-call charge.
+- [ ] VERIFY: focused rate/auth/revoke/nested/tool-group matrix, representative real client calls and diagnostics; unsupported capabilities stay unavailable. Check audit, typed tool target outside-grant denial, bounded request/output and capacity behavior; distinguish direct subprocess UID reach from OS isolation; document real provider limits; do not claim all tools work on unsupported host.
+- [ ] COMMIT/REVIEW: C3 Full Access evidence with UA-006; no silent change to rate-limited non-Full profiles.
+
+### Task UA-020: Authorized computer use on local or headless display
+
+**Files:** reuse `src/adapters/child-mcp/`, process/registry and artifact tools; candidate thin desktop adapter only when native APIs insufficient; proposed `tests/integration/desktop-agent-runtime.test.ts`. **Interfaces:** capability discovery, session-bound window/display target, screenshot content/artifact, mouse/keyboard/scroll actions and receipt. **Depends:** UA-006 (UA-004/005 for isolated mode).
+
+- [ ] RED: missing display/permissions unavailable; wrong window, focus/session switched between observe/input, stale grant, sibling display and unauthenticated screenshot denied.
+- [ ] GREEN: select existing supported native desktop bridge or explicitly provision approved local/headless display; bind observed target and revalidate before input; deliver actual frame; clipboard if separately scoped, never implicit secret disclosure.
+- [ ] VERIFY: deterministic real app fixture receives click/type/scroll, expected state changes and before/after image viewable by external client; exercise wrong-window and no-display negatives. Headless VPS support only if actually verified.
+- [ ] COMMIT/REVIEW: computer use slice, C7 evidence; not required for UA-011 headless.
+
+### Task UA-021: Golden B — Blender asset into playable Godot game
+
+**Files:** existing `packages/adapter-godot/`, `addons/folderforge_bridge/`, `src/tools/game-tools.ts`, process/artifact/proof, proposed `tests/integration/blender-godot-e2e.test.ts`; disposable original game fixture. **Interfaces:** UA-012 .glb hash/export receipt, Godot scene/import state, live input/state/screenshot and export artifact. **Depends:** UA-012; actual Godot/bridge installed and mode requirements met.
+
+- [ ] RED: absent Godot/bridge, missing/corrupt GLB, wrong asset/material, foreign runtime session or missing output/export templates reports unavailable/failed; mocked input cannot pass playtest.
+- [ ] GREEN: reuse Godot native editor/headless import and runtime addon; import original GLB, put mesh into scene, run game, send player input and assert deterministic movement/state; capture actual screenshot/logs, build/export one available target.
+- [ ] VERIFY: actual external chat AI performs Blender render/revision/export → Godot import verification → real running game → input/observed state → screenshot shown to client → exported build artifact; retain hashes and debug receipts. Only certify tested engine/target. If external client, export or display unavailable, record partial; no fake golden PASS.
+- [ ] COMMIT/REVIEW: C7 game slice; handoff UA-016 when prerequisites qualified.
+
+### Task UA-022: Free/local editable 2D art and game asset workflow
+
+**Files:** existing child MCP/process/artifact/proof; one supported native app or SVG generation/render workflow, proposed `tests/integration/creative-2d.test.ts`. **Interfaces:** source path/type/hash, editable named layer/element, render/export image and revision receipt. **Depends:** UA-011 shared native creative contract (not Blender installed on every 2D host).
+
+- [ ] RED: image-only result, missing native renderer, unsupported layered format, unchanged named element and unsafe output path fail.
+- [ ] GREEN: select one installed free/local SVG/vector or layered app (e.g. Inkscape, Krita/GIMP), create original simple sprite/icon, export PNG, inspect/reopen and revise source; reuse process/artifacts rather than a new art engine.
+- [ ] VERIFY: external AI requests edit after viewing actual image, reopen original editable source and verify changed element/layer and revised export; prove supported app/format only. Figma/Adobe optional follow-ups, not prerequisites.
+- [ ] COMMIT/REVIEW: C5 2D slice; keep production asset quality and other app support unverified until individually evidenced.
+
 ## Per-task DONE/merge protocol
 
-1. **START:** read [master prompt](../../prompts/MASTER_IMPLEMENTATION_RECURSIVE_HANDOFF.md), current status, spec + relevant section only, task card and actual git state. State *one* target and acceptance oracle.
+1. **START:** read [master prompt](../../continuation/MASTER_PROMPT.md), current status, spec + relevant section only, task card and actual git state. State *one* target and acceptance oracle.
 2. **TDD:** failing test → minimal change → passing test, append run proof. Never silently modify adjacent services or reassign open items to DONE.
 3. **VERIFY:** focused tests, TypeScript/lint/architecture/docs, CI exact new SHA, applicable security/e2e review. Record `SOURCE_TESTED` vs `E2E_VERIFIED` vs `LIVE_VERIFIED` separately.
-4. **INTEGRATE:** open small PR to **main** (or document intentional stacked PR with base/merge order); only merge with green required CI/reviews and no unresolved blocker. Avoid force push/deleting WIP. After merge verify new main HEAD and branch protection, close only completed issue(s).
+4. **INTEGRATE:** open a small temporary task PR to **main** per CORE RULES; only merge with green required CI/reviews and no unresolved goal blocker. After merge verify ancestry and exact main, delete merged local/remote task branches, prune refs, remove task worktrees, verify paginated GitHub and git remote/local inventory only main, clean tree and no stale task refs. Never delete unmerged, active or recovery work; close only completed issues.
 5. **HANDOFF:** write the next target and new prompt to [handoff template](../../prompts/RECURSIVE_HANDOFF_TEMPLATE.md) using actual observed state; return it in final answer. If blocked, output blocker and next safe task; never report DONE-by-prompt.
 
-**Current first task:** UA-001. **No UA source task has been completed by creating this document.** Historical PR #200 (workspace v2 source) and PR #203 (AI review source) remain independently reviewable and must not be auto-merged as part of this plan.
+**Current first task:** recheck baseline/CI and execute UA-002 source slice where relevant security gate permits. UA-001 source baseline already merged by #205; operational C0 remains HOLD. This planning revision completes no new UA implementation or gate. Historical #200/#203 proposals must not be assumed integrated or auto-merged.

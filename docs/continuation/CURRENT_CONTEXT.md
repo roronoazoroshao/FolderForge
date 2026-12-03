@@ -1,23 +1,25 @@
 # FolderForge — Rolling Session Context
 
 **CONTEXT_ID:** `FF-RECURSIVE-01/STATE`
-**CHECKED:** 2026-12-02 Asia/Ho_Chi_Minh
-**GOAL:** Main-only closeout; secure default Dashboard owner access and confirmed Fleet bulk deletion
-**STATUS:** PARTIAL — security merged; other PR integrations pending fresh CI
+**CHECKED:** 2026-12-03 Asia/Ho_Chi_Minh (pre-roadmap-PR baseline)
+**GOAL:** Reconcile the owner vision: Universal Body for Any AI Agent.
+**STATUS:** Roadmap revision / documentation only; no new runtime capability or gate certification. Verify final PR receipt, exact CI and actual main inventory before concluding integration.
 **MASTER:** [MASTER_PROMPT.md](MASTER_PROMPT.md)
 
-## Observed checkpoint
+## Observed source checkpoint
 
-- [#247](https://github.com/roronoazoroshao/FolderForge/pull/247) exact head `b4f8e8fdae3d56cf12039c8962f03a15e656509c` merged into main `36dad1b032ea104c670a67843eb3f9580e850847`. [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46819955090) 7/7; root production/full and fixture audits zero; 5/5 real fixture probes on each of Ubuntu, macOS and Windows. In-session independent security re-review found no source-integration blocker; no non-author GitHub approval submitted. Owner expressly authorized merge under new CORE RULES; GitHub has no classic protection or ruleset requiring approval. Remote #247 branch automatically deleted and ancestry verified.
-- Owner supplied replacement [CORE RULES](../../AGENTS.md), persisted through [#250](https://github.com/roronoazoroshao/FolderForge/pull/250). Main-only completion remains mandatory; this branch incorporates actual main so old dependency CI failures are not carried forward.
-- [#252](https://github.com/roronoazoroshao/FolderForge/pull/252) previous exact head `bb0f3fc03880cabb6838cb77ee25368321d09b80`: local focused 56/56, build/lint/docs/architecture PASS; [Chromium owner](https://github.com/roronoazoroshao/FolderForge/actions/runs/46825488098) and [SSH handoff](https://github.com/roronoazoroshao/FolderForge/actions/runs/46825488053) green. [CI](https://github.com/roronoazoroshao/FolderForge/actions/runs/46825488089) 4/7; Node22 mac/windows fixture audit, Ubuntu coverage rerun transient process-group termination assertion. Must reconcile against #247 and retest instead of suppressing checks.
-- Remote inventory observed: main, docs/main-only-branch-policy, fix/dashboard-owner-default. Four retired refs #245/#246/#248/#251 retain exact historical PR heads. No live host mutation.
+- Main `eb8467c23298844c38f7116290e4b96500b62ba6`, package 3.2.4. Fresh Git remote branch inventory at inspection: only main, no open PR. [#247](https://github.com/roronoazoroshao/FolderForge/pull/247) dependency security, [#250](https://github.com/roronoazoroshao/FolderForge/pull/250) CORE RULES, [#252](https://github.com/roronoazoroshao/FolderForge/pull/252) default owner auth and bulk deletion, [#253](https://github.com/roronoazoroshao/FolderForge/pull/253) single delete and terminal quota exemption, [#254](https://github.com/roronoazoroshao/FolderForge/pull/254) stale writer fix all merged.
+- #254 PR [exact CI 46842527814](https://github.com/roronoazoroshao/FolderForge/actions/runs/46842527814) 7/7; PR receipt records 100/100 focused main tests, build, real same-root Fleet deletion 200 and source sentinel preserved. Main push [46843432335](https://github.com/roronoazoroshao/FolderForge/actions/runs/46843432335) 6/7 successful; macOS Node22 cancelled. Recheck current CI.
+- UA-001 source baseline merged #205, C0 operational HOLD. UA-002–022 not verified complete; do not infer functionality from revised docs. No live VPS action, release or root grant.
+- New owner direction: [Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md), [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [Spec](../superpowers/specs/2026-11-15-universal-agent-work-environment-design.md), [Plan](../superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md), [Ledger](../../tasks/universal-agent-todo.md). Preserve historic evidence/IDs.
 
 ## Deferred risk register
 
-- **High, operational C0:** #118 noncooperating writer fencing, crash/restart and off-host recovery; #202 historical review provenance; #218 archived evidence. Source integration is not deployment certification. Mitigation: scoped source fixtures and fail-closed controls; follow up independently before production attestation.
-- **Medium, bulk deletion:** historical Cloudflare/OpenAI exposure without teardown proof is retained, not silently deleted. Process leader/port checks are not whole-tree proof; crash between record removal and credential unlink can leave orphan managed credentials. Mitigate through audited refusal, reconciliation/cleanup follow-up; no project source deletion. #252 fresh review and CI required.
+- **High / C0 operational:** #118 noncooperating writer fencing, process-tree recovery/crash consistency, off-host restore; #202 reviewer provenance (recheck actual source); #218 archived evidence. Keep fail-closed behavior, fixtures and approved recovery; no registry mutation, uncertified isolation or production claims. Scope these risks to affected operations; do not block unrelated safe source/fixture work.
+- **Medium / Fleet lifecycle:** actual stale writes and unverifiable PID must refuse; child with current snapshot may see sibling records on independent shutdown; broader ownership, historical tunnel teardown and orphan credential crash boundary need follow-up. Preserve source and grants; do not force delete.
+- **Medium / runtime:** full owner-authorized call-quota removal across non-terminal groups is a goal (UA-019), not shipped. Browser/client/GPU/display/Blender and third-party access depend on actual installation and support; no blanket availability.
+- **CI:** prior push cancellation is not proof of regression or green main; verify new exact-head CI and fresh main integration.
 
 ## Next
 
-Finish fresh CI for #250 and #252, review, merge and verify actual main-only inventory and task worktree cleanup. Do not call DONE for pending CI or unmerged refs.
+Read actual main, CORE RULES and latest merged PR receipt. Reconcile CI and baseline; implement UA-002 persisted workspace/grant contract in safe scoped source/fixtures, then UA-003 authenticated binding, UA-006 real chat first action and UA-019 Full Access. Golden A UA-007–010 Web; Golden B UA-011/012/021 Blender→Godot; UA-020 computer use, UA-022 editable 2D. No need to wait for ten-agent conformance to prove an authorized direct-host single-owner workflow; independent mode still requires OS proof. Follow [NEXT_SESSION](../handoffs/NEXT_SESSION.md). One temporary task branch, normal PR/review/CI, verified main-only cleanup. No operational mutation without owner authorization.

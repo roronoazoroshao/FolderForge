@@ -1,5 +1,8 @@
 # MASTER PROMPT — FolderForge Universal Agent Implementation (recursive)
 
+**Superseded as active prompt (2026-12-03):** use [stable MASTER_PROMPT](../continuation/MASTER_PROMPT.md) and [CURRENT_CONTEXT](../continuation/CURRENT_CONTEXT.md) for the revised Universal Body roadmap. The historical prompt below is retained as evidence, not the current workflow/priority or authorization.
+
+
 **Artifact status:** Approved handoff framework, **NOT** permission to bypass GitHub branch protection/security/operator controls. **Owner product direction:** [Universal Agent Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md). **Read together:** [Spec](../superpowers/specs/2026-11-15-universal-agent-work-environment-design.md), [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [Implementation Plan](../superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md), [Tasks](../../tasks/universal-agent-todo.md), [Status](../status/UNIVERSAL_AGENT_STATUS_2026-11-15.md), [Latest Handoff](../handoffs/NEXT_SESSION.md), [Agent instructions](../../AGENTS.md).
 
 ## 1. Master prompt — paste as the user instruction to a coding assistant

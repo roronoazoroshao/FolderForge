@@ -2,7 +2,7 @@
 
 > Turn a local project folder into a governed MCP workspace for AI coding agents.
 
-> **Future product direction (not current shipped capability):** [Universal Agent GOAL MAP](docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) targets independent multi-agent workspaces, live coding/browser visual QA and native-editable creative workflows. These are staged acceptance targets, not a claim that ten ChatGPT sessions are already isolated or that desktop/creative adapters are certified. [Implementation status](docs/status/UNIVERSAL_AGENT_STATUS_2026-11-15.md) · [Task ledger](tasks/universal-agent-todo.md) · [Next-session master prompt](docs/prompts/MASTER_IMPLEMENTATION_RECURSIVE_HANDOFF.md).
+> **Product direction (not a shipped capability claim):** [Universal Agent Goal Map](docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) — the free, full-capability execution body for any authorized AI agent: coding/live E2E, real computer use, Blender editable creative workflows and Godot playtest/build. Current capabilities and limits remain as documented below; no claim of complete Full Access, desktop, Blender or independent ten-agent isolation. [Roadmap](docs/strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) · [Task ledger](tasks/universal-agent-todo.md) · [Stable continuation](docs/continuation/MASTER_PROMPT.md).
 
 [![CI](https://github.com/roronoazoroshao/FolderForge/actions/workflows/ci.yml/badge.svg)](https://github.com/roronoazoroshao/FolderForge/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@musashishao/folderforge)](https://www.npmjs.com/package/@musashishao/folderforge)
