@@ -469,15 +469,27 @@ export class FleetManager {
 
   /** Point-in-time read for a live executor. Never recover a journal or adopt another writer's state. */
   getCurrentForAuthorization(id: string): FleetInstance {
-    const journal = resolve(dirname(this.statePath), 'fleet-profile.journal');
-    if (lstatSync(journal, { throwIfNoEntry: false })) throw new Error('FLEET_PROFILE_BUSY');
+    const folder = dirname(this.statePath);
+    // The shared writer lock covers pre-PREPARED work as well as journaled
+    // updates and deletion. The reclaim guard also fences lock transitions.
+    // An authority read must never attempt recovery or steal either lock.
+    const assertNoWriter = (): void => {
+      for (const name of ['fleet-profile.journal', 'fleet-profile.lock', 'fleet-profile.lock.reclaim']) {
+        if (lstatSync(resolve(folder, name), { throwIfNoEntry: false })) {
+          throw new Error('FLEET_PROFILE_BUSY');
+        }
+      }
+    };
+    assertNoWriter();
     this.assertDeletionInventoryCurrent();
     const record = this.instances.find(instance => instance.id === id);
     const persisted = (JSON.parse(this.persistedInventorySnapshot) as FleetInstance[]).find(instance => instance.id === id);
     // Restart reconciliation may make persisted sessions unactionable in this
     // manager. Legacy fields normalized by load must never establish authority.
-    if (!record || !persisted || JSON.stringify(record) !== JSON.stringify(persisted) ||
-        lstatSync(journal, { throwIfNoEntry: false })) throw new Error('FLEET_AUTHORITY_STALE');
+    if (!record || !persisted || JSON.stringify(record) !== JSON.stringify(persisted)) {
+      throw new Error('FLEET_AUTHORITY_STALE');
+    }
+    assertNoWriter();
     return cloneInstance(record);
   }
 

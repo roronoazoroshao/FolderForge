@@ -10,6 +10,7 @@ import { Container } from "../../src/runtime/container.js";
 import { startDashboard } from "../../src/dashboard/server.js";
 import { buildRegistry } from "../../src/tools/index.js";
 import {
+  beginChatGptRuntimeEvidence,
   readConnectionReceipt,
   refreshChatGptLifecycle,
   writeConnectionReceipt,
@@ -83,6 +84,10 @@ function createReadyReceipt(root: string): ChatGptConnectionReceipt {
       serverPid: process.pid,
       serverLog: join(logDir, "server.log"),
       tunnelLog: join(logDir, "tunnel.log"),
+    },
+    runtimeEvidence: {
+      serverPid: process.pid,
+      startedAt: new Date(Date.now() - 5_000).toISOString(),
     },
     checks: {
       dependencies: "pass",
@@ -240,6 +245,7 @@ describe("ChatGPT dashboard lifecycle", () => {
     ).json()) as {
       status: string;
       state: string;
+      summary: string;
     };
     expect(connected).toMatchObject({
       status: "connected",
@@ -250,6 +256,81 @@ describe("ChatGPT dashboard lifecycle", () => {
     const cliSnapshot = refreshChatGptLifecycle(receipt, true, true);
     expect(cliSnapshot.state).toBe(connected.state);
     expect(cliSnapshot.overall).toBe(connected.status);
+    expect(connected.summary).toContain("not verified");
+  });
+
+  it("does not carry a previous executor's authenticated traffic or passing checks into a fresh server run", async () => {
+    const harness = await startHarness();
+    harnesses.push(harness);
+    const prior = harness.container.audit.record({
+      type: "tool_call",
+      tool: "workspace_status",
+      risk: "LOW",
+      summary: "prior executor traffic",
+      detail: { authMode: "oauth", oauthClientId: "tpc_dashboard" },
+    });
+    const receipt = createReadyReceipt(harness.root);
+    receipt.checks.tokenValidation = "pass";
+    receipt.checks.mcpInitialize = "pass";
+    receipt.lifecycle!.diagnostics = [{
+      id: "mcp.authenticated_activity",
+      stage: "CONNECTED",
+      status: "pass",
+      checkedAt: prior.ts,
+      evidence: "previous executor connection",
+      autoRepair: false,
+    }];
+    const originalLifecycleSession = receipt.lifecycle!.sessionId;
+    beginChatGptRuntimeEvidence(receipt, process.pid, prior.ts);
+    expect(receipt.checks.tokenValidation).toBe("pending_user_login");
+    expect(receipt.lifecycle!.sessionId).toBe(originalLifecycleSession);
+    // Even stale passing fields on disk cannot override the runtime epoch.
+    receipt.checks.tokenValidation = "pass";
+    receipt.checks.mcpInitialize = "pass";
+    expect(refreshChatGptLifecycle(receipt, true, true).state).toBe(
+      "READY_TO_COMPLETE_LOGIN",
+    );
+    expect(receipt.checks.tokenValidation).toBe("pending_user_login");
+    expect(receipt.checks.mcpInitialize).toBe("pending_user_login");
+    expect(receipt.lifecycle!.diagnostics).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "mcp.authenticated_activity" })]),
+    );
+    // The audit is durable history, and refreshing a legacy receipt must not
+    // adopt that history (or its saved 'pass') as current runtime evidence.
+    delete receipt.runtimeEvidence;
+    receipt.checks.tokenValidation = "pass";
+    receipt.checks.mcpInitialize = "pass";
+    expect(refreshChatGptLifecycle(receipt, true, true).state).toBe(
+      "READY_TO_COMPLETE_LOGIN",
+    );
+    expect(harness.container.audit.exportRaw()).toContain("prior executor traffic");
+  });
+
+  it("connection observation describes authenticated attempted traffic, not a successful first action", async () => {
+    const harness = await startHarness();
+    harnesses.push(harness);
+    const receipt = createReadyReceipt(harness.root);
+    harness.container.audit.record({
+      type: "tool_call",
+      tool: "workspace_status",
+      risk: "LOW",
+      summary: "attempt before policy decision",
+      detail: { authMode: "oauth", oauthClientId: "tpc_dashboard" },
+    });
+    harness.container.audit.record({
+      type: "policy_deny",
+      tool: "workspace_status",
+      risk: "LOW",
+      summary: "denied by policy",
+    });
+    const observation = refreshChatGptLifecycle(receipt, true, true);
+    expect(observation.state).toBe("CONNECTED");
+    const activity = observation.diagnostics.find((item) => item.id === "mcp.authenticated_activity");
+    expect(activity?.evidence).toContain("attempt");
+    expect(activity?.evidence).toContain("does not prove");
+    expect(activity?.evidence).toContain("successful");
+    receipt.processes.serverPid = process.pid + 1;
+    expect(refreshChatGptLifecycle(receipt, true, true).state).toBe("READY_TO_COMPLETE_LOGIN");
   });
 
   it("redacts bounded logs and returns safe terminal guidance for runtime actions", async () => {

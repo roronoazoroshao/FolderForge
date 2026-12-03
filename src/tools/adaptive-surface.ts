@@ -164,6 +164,7 @@ export function buildGatewayTools(registry: ToolRegistry): ToolDefinition[] {
       return (
         registry.classifyCall(target.name, targetArgs) ?? {
           name: target.name,
+          group: target.group,
           risk: target.risk,
           mutates: target.mutates,
           governanceArgs: targetArgs,

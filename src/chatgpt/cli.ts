@@ -147,6 +147,11 @@ export interface ChatGptConnectionReceipt {
     tokenValidation: CheckState;
     mcpInitialize: CheckState;
   };
+  /** Current recorded server run. Older receipts deliberately lack this evidence. */
+  runtimeEvidence?: {
+    serverPid: number;
+    startedAt: string;
+  };
   lifecycle?: ChatGptLifecycleRecord;
   lifecycleSnapshot?: ChatGptLifecycleSnapshot;
   warnings: string[];
@@ -1556,8 +1561,14 @@ function startServer(
   receipt: ChatGptConnectionReceipt,
   settings: ResolvedChatGptSettings,
 ): number {
-  if (isPidAlive(receipt.processes.serverPid))
-    return receipt.processes.serverPid!;
+  if (isPidAlive(receipt.processes.serverPid)) {
+    const pid = receipt.processes.serverPid!;
+    // A legacy receipt cannot attest which run generated its historical audit.
+    if (!hasCurrentRuntimeEvidence(receipt)) {
+      beginChatGptRuntimeEvidence(receipt, pid);
+    }
+    return pid;
+  }
   if (!existsSync(CLI_ENTRY)) {
     throw new Error(
       `Built FolderForge CLI not found at ${CLI_ENTRY}. Run \`npm run build\` and retry.`,
@@ -1578,12 +1589,15 @@ function startServer(
     String(settings.dashboardPort),
     ...(settings.dashboard ? [] : ["--no-dashboard"]),
   ];
-  return startDetached(
+  const startedAt = new Date().toISOString();
+  const pid = startDetached(
     process.execPath,
     args,
     receipt.projectRoot,
     receipt.processes.serverLog,
   );
+  beginChatGptRuntimeEvidence(receipt, pid, startedAt);
+  return pid;
 }
 
 async function chooseMode(nonInteractive: boolean): Promise<ChatGptMode> {
@@ -1981,12 +1995,45 @@ function setLifecycleDiagnostic(
   ];
 }
 
-function hasAuthenticatedChatGptActivity(
+function clearRuntimeActivity(receipt: ChatGptConnectionReceipt): void {
+  receipt.checks.tokenValidation = "pending_user_login";
+  receipt.checks.mcpInitialize = "pending_user_login";
+  if (receipt.lifecycle?.diagnostics) {
+    receipt.lifecycle.diagnostics = receipt.lifecycle.diagnostics.filter(
+      (entry) => entry.id !== "mcp.authenticated_activity",
+    );
+  }
+}
+
+export function beginChatGptRuntimeEvidence(
   receipt: ChatGptConnectionReceipt,
-): boolean {
-  const clientId =
-    receipt.lifecycle?.detectedClient?.clientId ?? receipt.clientId;
-  if (!clientId) return false;
+  serverPid: number,
+  startedAt = new Date().toISOString(),
+): void {
+  receipt.runtimeEvidence = { serverPid, startedAt };
+  clearRuntimeActivity(receipt);
+  delete receipt.lifecycleSnapshot;
+}
+
+function hasCurrentRuntimeEvidence(receipt: ChatGptConnectionReceipt): boolean {
+  const evidence = receipt.runtimeEvidence;
+  return Boolean(
+    evidence &&
+      evidence.serverPid === receipt.processes.serverPid &&
+      Number.isInteger(evidence.serverPid) &&
+      evidence.serverPid > 0 &&
+      Number.isFinite(Date.parse(evidence.startedAt)) &&
+      Date.parse(evidence.startedAt) <= Date.now(),
+  );
+}
+
+function authenticatedChatGptActivity(
+  receipt: ChatGptConnectionReceipt,
+  clientId: string,
+  since: number,
+): string | undefined {
+  // Shared project audit has no per-executor provenance. The run boundary is a
+  // stale-history filter, not proof that this PID executed or returned a tool.
   const auditV2Path = join(
     receipt.projectRoot,
     ".folderforge",
@@ -2001,7 +2048,7 @@ function hasAuthenticatedChatGptActivity(
   );
   const auditPath = existsSync(auditV2Path) ? auditV2Path : auditV1Path;
   const v2 = auditPath === auditV2Path;
-  if (!existsSync(auditPath)) return false;
+  if (!existsSync(auditPath)) return undefined;
   try {
     const size = statSync(auditPath).size;
     const bytesToRead = Math.min(size, 512 * 1024);
@@ -2012,9 +2059,6 @@ function hasAuthenticatedChatGptActivity(
     } finally {
       closeSync(fd);
     }
-    const sessionStartedAt = Date.parse(
-      receipt.lifecycle?.sessionStartedAt ?? receipt.createdAt,
-    );
     const lines = buffer.toString("utf8").split("\n");
     for (const line of lines.slice(size > bytesToRead ? 1 : 0)) {
       if (!line.trim()) continue;
@@ -2035,18 +2079,19 @@ function hasAuthenticatedChatGptActivity(
           event?.type === "tool_call" &&
           event.detail?.authMode === "oauth" &&
           event.detail.oauthClientId === clientId &&
-          Date.parse(event.ts ?? "") >= sessionStartedAt
+          Date.parse(event.ts ?? "") > since &&
+          Date.parse(event.ts ?? "") <= Date.now()
         ) {
-          return true;
+          return event.ts;
         }
       } catch {
         // Ignore a truncated first line or unrelated malformed historical entry.
       }
     }
   } catch {
-    return false;
+    return undefined;
   }
-  return false;
+  return undefined;
 }
 
 export function refreshChatGptLifecycle(
@@ -2055,7 +2100,24 @@ export function refreshChatGptLifecycle(
   tunnelAlive = receipt.connectivity.kind !== "cloudflared-quick" ||
     isPidAlive(receipt.processes.tunnelPid),
 ): ChatGptLifecycleSnapshot {
-  if (hasAuthenticatedChatGptActivity(receipt)) {
+  const evidence = receipt.runtimeEvidence;
+  const clientId =
+    receipt.lifecycle?.detectedClient?.clientId ?? receipt.clientId;
+  let observedAt: string | undefined;
+  if (
+    serverAlive &&
+    evidence &&
+    clientId &&
+    hasCurrentRuntimeEvidence(receipt)
+  ) {
+    const since = Math.max(
+      Date.parse(evidence.startedAt),
+      Date.parse(receipt.lifecycle?.sessionStartedAt ?? receipt.createdAt),
+    );
+    // Re-observe the bounded audit; do not trust a cached pass in the receipt.
+    observedAt = authenticatedChatGptActivity(receipt, clientId, since);
+  }
+  if (evidence && clientId && observedAt) {
     receipt.checks.tokenValidation = "pass";
     receipt.checks.mcpInitialize = "pass";
     setLifecycleDiagnostic(
@@ -2064,10 +2126,15 @@ export function refreshChatGptLifecycle(
         "mcp.authenticated_activity",
         "CONNECTED",
         "pass",
-        "An authenticated MCP tool call from the verified ChatGPT OAuth client was recorded.",
+        "A matching OAuth-client MCP tool-call attempt was recorded in the project audit after the current recorded runtime began. This does not prove executor identity, policy permission, successful execution, or a client-visible result.",
         false,
       ),
     );
+  } else {
+    clearRuntimeActivity(receipt);
+    if (!serverAlive || !hasCurrentRuntimeEvidence(receipt)) {
+      delete receipt.runtimeEvidence;
+    }
   }
   const snapshot = deriveChatGptLifecycle({
     receiptExists: true,
@@ -3546,7 +3613,10 @@ function finalHumanOutput(receipt: ChatGptConnectionReceipt): string[] {
   } else if (receipt.status === "ready") {
     lines.push("", "OAuth is ready. Return to ChatGPT and complete sign-in.");
   } else if (receipt.status === "connected") {
-    lines.push("", "Authenticated MCP activity has been verified.");
+    lines.push(
+      "",
+      "Matching OAuth-client MCP tool-call attempts were observed; successful action and client-visible result are not verified.",
+    );
   } else if (receipt.status === "needs_attention") {
     const failed =
       receipt.lifecycleSnapshot?.diagnostics.filter(

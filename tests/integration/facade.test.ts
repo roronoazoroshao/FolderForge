@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { loadConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
+import { withExecutionContext } from '../../src/core/principal.js';
 import { buildRegistry, registerAdapterTools } from '../../src/tools/index.js';
 import { isolatedFixture } from './fixtures.js';
 
@@ -185,6 +186,46 @@ describe('facade adapter (MCP-in-MCP)', () => {
     expect(facadeAudit(container).some((event) =>
       event.tool === 'serena__call_tool:inspect_state'
     )).toBe(true);
+  });
+
+  it('retains exact adapter group, sub-op identity, OAuth scope, and revocation through gateway dispatch', async () => {
+    const { container, registry } = await setupFacade('readonly');
+    teardown = () => container.adapters.stopAll();
+    const root = container.projectRoot();
+    const principal = withExecutionContext({
+      id: 'oauth:adapter-reader', role: 'agent', authMode: 'oauth',
+      scopes: ['folderforge:read'], readScope: 'folderforge:read', writeScope: 'folderforge:write',
+    }, root, 'adapter-session');
+    const capsule = container.capsules.create({
+      workspaceRoot: root, principalId: principal.id, sessionId: principal.sessionId,
+      profile: 'observe', grantedScopes: ['group:adapter:serena'],
+    });
+    const readArgs = { tool: 'inspect_state', args: {} };
+    const writeArgs = { tool: 'op_001', args: {} };
+    const dispatch = (args: Record<string, unknown>) =>
+      registry.callAgent('call_runtime_tool', { name: 'serena__call_tool', arguments: args }, { principal });
+    const classification = {
+      name: 'serena__call_tool:inspect_state', group: 'adapter:serena', risk: 'LOW', mutates: false,
+    };
+    expect(registry.classifyCall('serena__call_tool', readArgs)).toMatchObject(classification);
+    expect(registry.classifyCall('call_runtime_tool', { name: 'serena__call_tool', arguments: readArgs }))
+      .toMatchObject(classification);
+    const direct = await registry.callAgent('serena__call_tool', readArgs, { principal });
+    const adaptive = await dispatch(readArgs);
+    expect(direct.ok, direct.error).toBe(true);
+    expect(adaptive.ok, adaptive.error).toBe(true);
+    for (const result of [await registry.callAgent('serena__call_tool', writeArgs, { principal }), await dispatch(writeArgs)]) {
+      expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/OAuth scope required/) });
+    }
+
+    container.capsules.revoke(capsule.id, 'admin:operator');
+    expect(await dispatch(readArgs)).toMatchObject({ ok: false, error: expect.stringMatching(/revoked/) });
+    const gatewayPrincipal = withExecutionContext({ ...principal, id: 'oauth:gateway-reader' }, root, 'gateway-session');
+    container.capsules.create({ workspaceRoot: root, principalId: gatewayPrincipal.id,
+      sessionId: gatewayPrincipal.sessionId, profile: 'observe', grantedScopes: ['group:gateway'] });
+    expect(await registry.callAgent('call_runtime_tool', {
+      name: 'serena__call_tool', arguments: readArgs,
+    }, { principal: gatewayPrincipal })).toMatchObject({ ok: false, error: expect.stringMatching(/Capsule scope does not grant/) });
   });
 
   it('blocks a mutating sub-op in readonly mode without executing', async () => {

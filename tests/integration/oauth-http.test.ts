@@ -1,9 +1,10 @@
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT, type KeyLike } from 'jose';
 import type { ToolDefinition, ToolPrincipal, ToolResult } from '../../src/core/types.js';
 import type { ToolRegistry } from '../../src/tools/registry.js';
+import type { Container } from '../../src/runtime/container.js';
 import { createMcpServer } from '../../src/server/mcp-server.js';
 import { startHttpTransport } from '../../src/server/transports/http.js';
 import { createOAuthRuntime } from '../../src/server/auth/oauth.js';
@@ -252,7 +253,7 @@ function createRegistryFixture(): {
   return { registry, calls };
 }
 
-async function startOAuthMcp(options?: { key?: TestKey }): Promise<{
+async function startOAuthMcp(options?: { key?: TestKey; container?: Container }): Promise<{
   key: TestKey;
   auth: AuthorizationFixture;
   resource: string;
@@ -271,6 +272,7 @@ async function startOAuthMcp(options?: { key?: TestKey }): Promise<{
         name: 'folderforge-oauth-test',
         version: '0.0.0',
         principal,
+        ...(options?.container ? { container: options.container } : {}),
       }),
     {
       host: '127.0.0.1',
@@ -452,6 +454,84 @@ describe('OAuth HTTP MCP protocol', () => {
     expect(allowed.response.status).toBe(200);
     expect((allowed.message.result as { isError?: boolean }).isError).not.toBe(true);
     expect(fixture.calls.map(call => call.name)).toEqual(['write_test']);
+  });
+
+  it('binds legacy OAuth resource discovery, reads and subscriptions to owner-indexed metadata', async () => {
+    const processList = vi.fn(() => [{ id: 'OTHER-OWNER-PROCESS' }]);
+    const artifactList = vi.fn(() => [{ id: 'OTHER-OWNER-ARTIFACT' }]);
+    const workspaceList = vi.fn(() => [{ projectRoot: '/other-owner/workspace' }]);
+    const projectRoot = vi.fn(() => { throw new Error('Unowned git reader must never run'); });
+    const tasks = vi.fn((principal: ToolPrincipal) => [{ owner: principal.id }]);
+    const workflows = vi.fn((principal: ToolPrincipal) => [{ owner: principal.id }]);
+    const container = {
+      mcpTasks: { snapshot: tasks },
+      workflows: { list: workflows },
+      processes: { list: processList },
+      artifacts: { stats: () => ({ count: 1 }), list: artifactList },
+      workspace: { getActive: () => null, list: workspaceList },
+      config: { workspace: { allowedDirectories: ['/other-owner/workspace'] } },
+      policy: { getMode: () => 'readonly', secret: { redactValue: (value: unknown) => value } },
+      projectRoot,
+    } as unknown as Container;
+    const fixture = await startOAuthMcp({ container });
+    const allowedUris = ['folderforge://tasks', 'folderforge://workflows'];
+    const hiddenUris = [
+      'folderforge://processes', 'folderforge://artifacts',
+      'folderforge://workspace/status', 'folderforge://git/status',
+    ];
+    const owners = new Set<string>();
+    for (const [subject, scopes] of [
+      ['owner-a', ['folderforge:read']],
+      ['owner-b', ['folderforge:read', 'folderforge:write']],
+    ] as const) {
+      const token = await signToken({
+        key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource,
+        subject, scopes: [...scopes],
+      });
+      const init = await rpc(fixture.resource, token, 'initialize', {
+        protocolVersion: '2025-06-18', capabilities: {},
+        clientInfo: { name: 'oauth-resource-fixture', version: '1.0.0' },
+      }, 1);
+      expect(init.response.status).toBe(200);
+      const sessionId = init.response.headers.get('mcp-session-id');
+      expect(sessionId).toBeTruthy();
+      const sessionHeaders = { 'mcp-session-id': sessionId! };
+      const ack = await fetch(fixture.resource, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json, text/event-stream', 'content-type': 'application/json',
+          authorization: `Bearer ${token}`, ...sessionHeaders,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+      expect(ack.status).toBe(202);
+      await ack.text();
+      let id = 2;
+      const call = (method: string, params?: Record<string, unknown>) =>
+        rpc(fixture.resource, token, method, params, id++, sessionHeaders);
+      const listing = await call('resources/list');
+      expect.soft((listing.message.result as { resources: Array<{ uri: string }> }).resources
+        .map(resource => resource.uri).sort()).toEqual(allowedUris);
+      for (const uri of hiddenUris) {
+        for (const method of ['resources/read', 'resources/subscribe', 'resources/unsubscribe']) {
+          const denied = await call(method, { uri });
+          expect.soft(denied.message.error, `${method} ${uri}`).toBeTruthy();
+        }
+      }
+      for (const uri of allowedUris) {
+        const result = await call('resources/read', { uri });
+        const records = JSON.parse((result.message.result as { contents: Array<{ text: string }> }).contents[0]!.text) as Array<{ owner: string }>;
+        expect(records).toHaveLength(1);
+        owners.add(records[0]!.owner);
+        expect((await call('resources/subscribe', { uri })).message.error).toBeUndefined();
+        expect((await call('resources/unsubscribe', { uri })).message.error).toBeUndefined();
+      }
+    }
+    expect(owners.size).toBe(2);
+    expect.soft(processList).not.toHaveBeenCalled();
+    expect.soft(artifactList).not.toHaveBeenCalled();
+    expect.soft(workspaceList).not.toHaveBeenCalled();
+    expect.soft(projectRoot).not.toHaveBeenCalled();
   });
 
   it('uses dynamic call classification for OAuth step-up before dispatch', async () => {

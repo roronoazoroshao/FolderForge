@@ -35,6 +35,9 @@ import * as tar from "tar";
 import { redactSensitiveText } from "./lifecycle.js";
 import {
   executeChatGptCli,
+  beginChatGptRuntimeEvidence,
+  refreshChatGptLifecycle,
+  readConnectionReceipt,
   CHATGPT_TOOLS_PRESETS,
   MCP_TOOL_LIST_COMPATIBILITY_HINT,
   type ChatGptToolsPreset,
@@ -1611,14 +1614,13 @@ function waitForExit(
 function bindChatGptOAuthRuntime(
   auth: OpenAiTunnelAuthReceipt,
   serverPid: number | undefined,
+  startedAt: string,
 ): void {
   if (auth.mode !== "oauth" || !auth.oauth || !serverPid) return;
   const path = auth.oauth.connectionReceiptPath;
   ensureSafeDirectory(dirname(path));
   ensureSafeRegularFile(path);
-  const receipt = JSON.parse(
-    readFileSync(path, "utf8"),
-  ) as ChatGptConnectionReceipt;
+  const receipt = readConnectionReceipt(path);
   if (
     receipt.provider !== "auth0" ||
     receipt.resource !== auth.oauth.resource ||
@@ -1627,8 +1629,10 @@ function bindChatGptOAuthRuntime(
     throw new Error("Refusing to bind a mismatched ChatGPT OAuth receipt");
   }
   receipt.processes.serverPid = serverPid;
+  beginChatGptRuntimeEvidence(receipt, serverPid, startedAt);
   receipt.checks.localServer = "pass";
   receipt.updatedAt = new Date().toISOString();
+  refreshChatGptLifecycle(receipt, true, true);
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(receipt, null, 2)}\n`, {
     mode: 0o600,
@@ -1898,6 +1902,7 @@ export async function executeOpenAiTunnelCli(
     );
 
     sink.line(`• Starting FolderForge for ${options.projectRoot}...`);
+    const startedAt = new Date().toISOString();
     server = startLoggedProcess(
       process.execPath,
       serverArgs,
@@ -1945,7 +1950,7 @@ export async function executeOpenAiTunnelCli(
     process.once("SIGTERM", signalHandler);
 
     const healthBase = await waitForTunnelReady(runtime.healthUrlFile, tunnel);
-    bindChatGptOAuthRuntime(runtime.auth, server.pid);
+    bindChatGptOAuthRuntime(runtime.auth, server.pid, startedAt);
     const now = new Date().toISOString();
     const receipt: OpenAiTunnelReceipt = {
       version: 2,

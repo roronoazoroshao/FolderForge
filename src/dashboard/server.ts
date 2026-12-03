@@ -600,7 +600,7 @@ function actionDescriptor(
 
 function lifecycleSummary(snapshot: ChatGptLifecycleSnapshot): string {
   if (snapshot.overall === "connected")
-    return "ChatGPT is authenticated and MCP is ready.";
+    return "Matching OAuth-client MCP tool-call attempts were observed; successful action and client-visible result are not verified.";
   if (snapshot.state === "READY_TO_COMPLETE_LOGIN") {
     return "OAuth is ready. Return to ChatGPT and complete sign-in.";
   }
