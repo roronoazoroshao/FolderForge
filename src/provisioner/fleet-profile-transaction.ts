@@ -137,6 +137,10 @@ export class FleetProfileTransaction {
   private readonly lockFile: string;
   private readonly authorize: (instanceId: string, tuple: FleetProfileTuple, digest: string) => void;
   private readonly onPhase: ((name: FaultPhase) => void) | undefined;
+  private lockHeld = false;
+
+  /** True only while this transaction holds the synchronous writer lock. */
+  get mutationLockHeld(): boolean { return this.lockHeld; }
 
   constructor(options: {
     root: string;
@@ -205,8 +209,10 @@ export class FleetProfileTransaction {
       writeSync(fd, String(process.pid));
       fsyncSync(fd);
       syncDir(this.folder);
+      this.lockHeld = true;
       return fn();
     } finally {
+      this.lockHeld = false;
       closeSync(fd);
       unlinkSync(this.lockFile);
       syncDir(this.folder);
@@ -236,7 +242,7 @@ export class FleetProfileTransaction {
   }
 
   private recoverLocked(): void {
-    if (!existsSync(this.journalFile)) return;
+    if (!lstatSync(this.journalFile, { throwIfNoEntry: false })) return;
     const j = this.parseJournal();
     const currentYaml = safeRead(j.yamlPath);
     const currentState = safeRead(this.stateFile);
@@ -267,8 +273,96 @@ export class FleetProfileTransaction {
   }
 
   recoverBeforeReadOrStart(): void {
-    if (!existsSync(this.journalFile)) return;
+    if (!lstatSync(this.journalFile, { throwIfNoEntry: false })) return;
     this.withLock(() => this.recoverLocked());
+  }
+
+  /**
+   * Server-private workspace reattachment primitive. `prepare` must check
+   * owner authority, directory identity and stopped executors. Deferred grant
+   * issuance runs only after a permanent legacy-startup fence is durable.
+   * Recovery of Fleet JSON/YAML never rolls back that fence or a revocation.
+   */
+  commitReattachment(
+    instanceId: string,
+    expectedInventory: string,
+    prepare: (record: FleetInstance, beforeYaml: string, instances: readonly FleetInstance[]) => {
+      updated: FleetInstance; afterYaml: string; approvedDigest: string | (() => string);
+      fenceBefore?: FleetInstance;
+    },
+  ): FleetInstance {
+    return this.withLock(() => {
+      this.recoverLocked();
+      if (!/^flt_[a-f0-9]{8}$/.test(instanceId)) throw new Error('INVALID_FLEET_ID');
+      const beforeState = safeRead(this.stateFile);
+      const state = JSON.parse(beforeState) as FleetState;
+      if (state.schemaVersion !== 1 || !Array.isArray(state.instances)) throw new Error('INVALID_FLEET_STATE');
+      if (JSON.stringify(state.instances) !== expectedInventory) throw new Error('FLEET_INVENTORY_STALE_WRITER');
+      const matches = state.instances.filter(record => record.id === instanceId);
+      if (matches.length !== 1) throw new Error('INVALID_FLEET_REATTACHMENT');
+      const yamlPath = join(this.folder, 'fleet', `${instanceId}.yaml`);
+      const beforeYaml = safeRead(yamlPath);
+      // Keep the parsed state private so a callback can never mutate a sibling.
+      const inventory = structuredClone(state.instances);
+      const { updated, afterYaml, approvedDigest, fenceBefore } = prepare(structuredClone(matches[0]!), beforeYaml, inventory);
+      const deferredApproval = typeof approvedDigest === 'function';
+      if (!updated || updated.id !== instanceId || typeof afterYaml !== 'string' || !afterYaml ||
+          (!deferredApproval && (typeof approvedDigest !== 'string' || !approvedDigest)) ||
+          JSON.stringify(inventory) !== expectedInventory || deferredApproval !== (fenceBefore !== undefined) ||
+          ((fenceBefore || matches[0]!.workspaceReattached) && updated.workspaceReattached !== true) ||
+          (fenceBefore && JSON.stringify(fenceBefore) !== JSON.stringify({ ...matches[0], workspaceReattached: true }))) {
+        throw new Error('INVALID_FLEET_REATTACHMENT');
+      }
+      // Detect noncooperating mutations that occurred while preparing consent.
+      // This is not an OS-level fence against arbitrary same-UID writers.
+      if (safeRead(this.stateFile) !== beforeState || safeRead(yamlPath) !== beforeYaml) {
+        throw new Error('FLEET_INVENTORY_STALE_WRITER');
+      }
+      const committed = structuredClone(updated);
+      const afterState = JSON.stringify({
+        ...state,
+        instances: state.instances.map(record => record.id === instanceId ? committed : record),
+      }, null, 2);
+      let journalBeforeState = beforeState;
+      if (fenceBefore) {
+        journalBeforeState = JSON.stringify({
+          ...state,
+          instances: state.instances.map(record => record.id === instanceId ? fenceBefore : record),
+        }, null, 2);
+        durableWrite(this.stateFile, journalBeforeState);
+        if (safeRead(this.stateFile) !== journalBeforeState || safeRead(yamlPath) !== beforeYaml) {
+          throw new Error('FLEET_INVENTORY_STALE_WRITER');
+        }
+      }
+      const digest = typeof approvedDigest === 'function' ? approvedDigest() : approvedDigest;
+      if (typeof digest !== 'string' || !digest) throw new Error('INVALID_FLEET_REATTACHMENT');
+      if (safeRead(this.stateFile) !== journalBeforeState || safeRead(yamlPath) !== beforeYaml) {
+        throw new Error('FLEET_INVENTORY_STALE_WRITER');
+      }
+      this.writeJournaled({ instanceId, yamlPath, beforeYaml, afterYaml, beforeState: journalBeforeState, afterState, approvedDigest: digest });
+      return committed;
+    });
+  }
+
+  private writeJournaled(input: Omit<ProfileJournal, 'schemaVersion' | 'phase' | 'checksums'>): void {
+    const { yamlPath, beforeYaml, afterYaml, beforeState, afterState } = input;
+    const journal: ProfileJournal = {
+      ...input, schemaVersion: 1, phase: 'PREPARED',
+      checksums: [sha(beforeYaml), sha(afterYaml), sha(beforeState), sha(afterState)],
+    };
+    durableWrite(this.journalFile, JSON.stringify(journal));
+    this.onPhase?.('prepared');
+    durableWrite(yamlPath, afterYaml);
+    this.onPhase?.('yaml-renamed');
+    durableWrite(this.stateFile, afterState);
+    this.onPhase?.('state-renamed');
+    durableWrite(this.journalFile, JSON.stringify({ ...journal, phase: 'COMMITTED' }));
+    this.onPhase?.('committed');
+    if (safeRead(yamlPath) !== afterYaml || safeRead(this.stateFile) !== afterState) {
+      throw new Error('RECOVERY_REQUIRED');
+    }
+    unlinkSync(this.journalFile);
+    syncDir(this.folder);
   }
 
   commit(instanceId: string, tuple: FleetProfileTuple, approvedDigest: string, tokenUpgrade?: FleetTokenUpgrade): FleetInstance {
@@ -315,25 +409,7 @@ export class FleetProfileTransaction {
           !afterYaml.includes('    requireAuth: true')) {
         if (tokenUpgrade) throw new Error('INVALID_FLEET_TOKEN_YAML');
       }
-      const journal: ProfileJournal = {
-        schemaVersion: 1, phase: 'PREPARED', instanceId, yamlPath,
-        beforeYaml, afterYaml, beforeState, afterState,
-        checksums: [sha(beforeYaml), sha(afterYaml), sha(beforeState), sha(afterState)],
-        approvedDigest,
-      };
-      durableWrite(this.journalFile, JSON.stringify(journal));
-      this.onPhase?.('prepared');
-      durableWrite(yamlPath, afterYaml);
-      this.onPhase?.('yaml-renamed');
-      durableWrite(this.stateFile, afterState);
-      this.onPhase?.('state-renamed');
-      durableWrite(this.journalFile, JSON.stringify({ ...journal, phase: 'COMMITTED' }));
-      this.onPhase?.('committed');
-      if (safeRead(yamlPath) !== afterYaml || safeRead(this.stateFile) !== afterState) {
-        throw new Error('RECOVERY_REQUIRED');
-      }
-      unlinkSync(this.journalFile);
-      syncDir(this.folder);
+      this.writeJournaled({ instanceId, yamlPath, beforeYaml, afterYaml, beforeState, afterState, approvedDigest });
       return updated;
     });
   }

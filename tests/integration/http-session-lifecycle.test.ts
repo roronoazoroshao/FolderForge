@@ -54,6 +54,7 @@ async function postRpc(options: {
   params?: Record<string, unknown>;
   sessionId?: string;
   token?: string;
+  extraHeaders?: Record<string, string>;
 }): Promise<{ response: Response; message?: Record<string, unknown>; text: string }> {
   const response = await fetch(`${options.base}/mcp`, {
     method: 'POST',
@@ -63,6 +64,7 @@ async function postRpc(options: {
       connection: 'close',
       ...(options.sessionId ? { 'mcp-session-id': options.sessionId } : {}),
       ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+      ...options.extraHeaders,
     },
     body: JSON.stringify({
       jsonrpc: '2.0',
@@ -137,13 +139,13 @@ function tool(name: string, mutates: boolean): ToolDefinition {
 
 function registryFixture(): {
   registry: ToolRegistry;
-  calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string }>;
+  calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string; principal?: ToolPrincipal }>;
 } {
   const tools = new Map([
     ['read_test', tool('read_test', false)],
     ['write_test', tool('write_test', true)],
   ]);
-  const calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string }> = [];
+  const calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string; principal?: ToolPrincipal }> = [];
   const registry = {
     listAgentActive: () => [...tools.values()],
     get: (name: string) => tools.get(name),
@@ -166,6 +168,7 @@ function registryFixture(): {
         name,
         args,
         ...(control?.operationId ? { operationId: control.operationId } : {}),
+        ...(control?.principal ? { principal: control.principal } : {}),
       });
       const delayMs = typeof args.delayMs === 'number' ? args.delayMs : 5;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -197,7 +200,7 @@ async function startFixture(options?: {
   port?: number;
 }): Promise<{
   base: string;
-  calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string }>;
+  calls: Array<{ name: string; args: Record<string, unknown>; operationId?: string; principal?: ToolPrincipal }>;
   server: HttpServer;
 }> {
   const port = options?.port ?? (await freePort());
@@ -368,6 +371,33 @@ describe('HTTP MCP session lifecycle', () => {
       method: 'tools/list',
     });
     expect(allowed.response.status).toBe(200);
+  });
+
+  it.each(['authorization', 'x-api-key'])('does not authenticate unverified headers on an auth-none endpoint: %s', async (header) => {
+    const extraHeaders = { [header]: header === 'authorization' ? 'Bearer attacker-supplied-value' : 'attacker-supplied-value' };
+    const fixture = await startFixture();
+    const { sessionId } = await initialize(fixture.base);
+
+    const stateless = await postRpc({
+      base: fixture.base,
+      extraHeaders,
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'read_test', arguments: {} },
+    });
+    expect(stateless.response.status).toBe(200);
+    expect(fixture.calls[0]?.principal).toMatchObject({ id: 'local:http-agent', authMode: 'none', role: 'agent' });
+
+    const stateful = await postRpc({
+      base: fixture.base,
+      sessionId,
+      extraHeaders,
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'read_test', arguments: {} },
+    });
+    expect(stateful.response.status).toBe(200);
+    expect(fixture.calls[1]?.principal).toMatchObject({ id: 'local:http-agent', authMode: 'none', role: 'agent' });
   });
 
   it('replays duplicate mutating request ids without executing twice', async () => {

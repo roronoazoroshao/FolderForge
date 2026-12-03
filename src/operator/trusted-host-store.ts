@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, constants, existsSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync,
-  readFileSync, renameSync, writeSync,
+  closeSync, constants, existsSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
+import { basename, dirname, join, resolve } from 'node:path';
+import { operatorStateOutsideProjects, scopeDigest, workspaceFingerprint, type ConsentIdentity, type FleetProfileTuple } from './trusted-host-scope.js';
 
 export interface TrustedHostIntent {
   schemaVersion: 1;
@@ -61,18 +61,49 @@ function readPrivateJson<T>(path: string, uid: number): T {
   } finally { closeSync(fd); }
 }
 
-function putPrivateFile(path: string, text: string, uid: number, exclusive: boolean): void {
-  const dest = exclusive ? path : `${path}.${randomUUID()}.tmp`;
+function syncDirectory(path: string): void {
+  // Trusted Host is unsupported on Windows, whose Node runtime cannot fsync
+  // a directory. Do not suppress directory sync errors on Linux or macOS.
+  if (process.platform === 'win32') return;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function entryExists(path: string): boolean {
+  try { lstatSync(path); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function putPrivateFile(path: string, text: string, uid: number, exclusive: boolean, stagingRoot: string): void {
+  // Staging in the private operator root keeps incomplete temporary records
+  // outside pending/grants/revocations inventory scans after a process crash.
+  const dest = join(stagingRoot, `.${basename(path)}.${randomUUID()}.tmp`);
   const fd = openSync(dest, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, PRIVATE_FILE);
   try {
-    const st = fstatSync(fd);
-    if (st.uid !== uid || !st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-      throw new Error('INVALID_OPERATOR_FILE');
+    try {
+      const st = fstatSync(fd);
+      if (st.uid !== uid || !st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+        throw new Error('INVALID_OPERATOR_FILE');
+      }
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    if (exclusive) {
+      // Atomic no-overwrite publication retains replay protection. If a crash
+      // leaves both names linked, the nlink=1 read guard denies authority.
+      linkSync(dest, path);
+      unlinkSync(dest);
+    } else {
+      renameSync(dest, path);
     }
-    writeSync(fd, text);
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
-  if (!exclusive) renameSync(dest, path);
+    syncDirectory(stagingRoot);
+    if (dirname(path) !== stagingRoot) syncDirectory(dirname(path));
+  } finally {
+    if (entryExists(dest)) unlinkSync(dest);
+  }
 }
 
 /** Host-owned, owner-only storage. Never expose these records over Dashboard or MCP. */
@@ -88,19 +119,35 @@ export class TrustedHostStore {
     this.root = resolve(input.operatorRoot);
     this.uid = input.currentUid;
     this.now = input.now;
-    if (!existsSync(this.root)) mkdirSync(this.root, { recursive: true, mode: PRIVATE_DIR });
+    if (!existsSync(this.root)) {
+      const created = mkdirSync(this.root, { recursive: true, mode: PRIVATE_DIR });
+      if (created) {
+        for (let path = this.root; ; path = dirname(path)) {
+          syncDirectory(dirname(path));
+          if (path === created) break;
+        }
+      }
+    }
     assertPrivateDir(this.root, this.uid);
     for (const d of ['pending', 'grants', 'revocations']) {
       const path = join(this.root, d);
-      if (!existsSync(path)) mkdirSync(path, { mode: PRIVATE_DIR });
+      if (!existsSync(path)) {
+        mkdirSync(path, { mode: PRIVATE_DIR });
+        syncDirectory(this.root);
+      }
       assertPrivateDir(path, this.uid);
     }
+  }
+
+  /** Refuse attaching a project with access to the owner-only authority store. */
+  assertWorkspaceOutsideStore(root: string): void {
+    if (!operatorStateOutsideProjects(this.root, [root])) throw new Error('CONSENT_WORKSPACE_STORE_OVERLAP');
   }
 
   getOrCreateInstallationId(): string {
     const file = join(this.root, 'installation.json');
     if (!existsSync(file)) {
-      putPrivateFile(file, JSON.stringify({ installationId: randomUUID() }), this.uid, true);
+      putPrivateFile(file, JSON.stringify({ installationId: randomUUID() }), this.uid, true, this.root);
     }
     const record = readPrivateJson<{ installationId: string }>(file, this.uid);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.installationId)) {
@@ -135,7 +182,7 @@ export class TrustedHostStore {
       throw new Error('INVALID_CONSENT_INTENT');
     }
     const path = this.requestFile(intent.requestId);
-    putPrivateFile(path, JSON.stringify(intent), this.uid, true);
+    putPrivateFile(path, JSON.stringify(intent), this.uid, true, this.root);
   }
 
   readPending(requestId: string): TrustedHostIntent | null {
@@ -173,7 +220,7 @@ export class TrustedHostStore {
   cancelPending(requestId: string): void {
     const pending = this.readPending(requestId);
     if (!pending) throw new Error('CONSENT_REQUEST_UNAVAILABLE');
-    putPrivateFile(this.requestFile(requestId), JSON.stringify({ ...pending, consumedAt: this.now() }), this.uid, false);
+    putPrivateFile(this.requestFile(requestId), JSON.stringify({ ...pending, consumedAt: this.now() }), this.uid, false, this.root);
   }
 
   consumeLocalApproval(requestId: string, expectedDigest: string): TrustedHostGrant {
@@ -198,8 +245,11 @@ export class TrustedHostStore {
     };
     // Fail closed on repeat approval, even if the pending file was not marked due to a crash.
     const path = this.grantFile(grant.scopeHash);
-    putPrivateFile(path, JSON.stringify(grant), this.uid, true);
-    putPrivateFile(this.requestFile(requestId), JSON.stringify({ ...pending, consumedAt: this.now() }), this.uid, false);
+    putPrivateFile(path, JSON.stringify(grant), this.uid, true, this.root);
+    putPrivateFile(this.requestFile(requestId), JSON.stringify({ ...pending, consumedAt: this.now() }), this.uid, false, this.root);
+    if (this.currentRevocationGeneration(pending.identity) !== pending.identity.revocationGeneration) {
+      throw new Error('CONSENT_REVOKED');
+    }
     return grant;
   }
 
@@ -211,7 +261,14 @@ export class TrustedHostStore {
 
   currentRevocationGeneration(identity: ConsentIdentity): number {
     const path = this.revocationFile(identity);
-    if (!existsSync(path)) return 0;
+    if (entryExists(`${path}.lock`)) throw new Error('CONSENT_REVOCATION_BUSY');
+    const generation = this.readRevocationGeneration(path);
+    if (entryExists(`${path}.lock`)) throw new Error('CONSENT_REVOCATION_BUSY');
+    return generation;
+  }
+
+  private readRevocationGeneration(path: string): number {
+    if (!entryExists(path)) return 0;
     const stored = readPrivateJson<{ generation: number }>(path, this.uid);
     if (!Number.isSafeInteger(stored.generation) || stored.generation < 0) throw new Error('INVALID_REVOCATION_RECORD');
     return stored.generation;
@@ -229,8 +286,55 @@ export class TrustedHostStore {
   }
 
   revoke(identity: ConsentIdentity): void {
+    this.advanceRevocation(identity, false);
+  }
+
+  /** Fence a reattachment to the exact generation invalidated by this
+   * operation. Never let it adopt a later, independently revoked generation. */
+  revokeForReattachment(identity: ConsentIdentity): number {
+    return this.advanceRevocation(identity, true);
+  }
+
+  private advanceRevocation(identity: ConsentIdentity, requireExactGeneration: boolean): number {
+    if (!Number.isSafeInteger(identity.revocationGeneration) || identity.revocationGeneration < 0 ||
+        identity.revocationGeneration === Number.MAX_SAFE_INTEGER) throw new Error('INVALID_REVOCATION_GENERATION');
     const path = this.revocationFile(identity);
-    const generation = Math.max(identity.revocationGeneration, this.currentRevocationGeneration(identity)) + 1;
-    putPrivateFile(path, JSON.stringify({ generation, revokedAt: this.now() }), this.uid, false);
+    const lock = `${path}.lock`;
+    let fd: number;
+    try {
+      fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, PRIVATE_FILE);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('CONSENT_REVOCATION_BUSY');
+      throw error;
+    }
+    try {
+      const ownedLock = fstatSync(fd);
+      if (!ownedLock.isFile() || ownedLock.uid !== this.uid || ownedLock.nlink !== 1 ||
+          (ownedLock.mode & 0o077) !== 0) throw new Error('INVALID_OPERATOR_FILE');
+      const unlock = () => {
+        const currentLock = lstatSync(lock);
+        if (currentLock.dev !== ownedLock.dev || currentLock.ino !== ownedLock.ino) throw new Error('CONSENT_REVOCATION_BUSY');
+        unlinkSync(lock);
+        syncDirectory(dirname(path));
+      };
+      writeFileSync(fd, String(process.pid));
+      fsyncSync(fd);
+      syncDirectory(dirname(path));
+      const stored = this.readRevocationGeneration(path);
+      if (requireExactGeneration && stored !== identity.revocationGeneration) {
+        // No mutation occurred; this ordinary CAS conflict is safe to unlock.
+        unlock();
+        throw new Error('CONSENT_REVOKED');
+      }
+      const generation = Math.max(identity.revocationGeneration, stored) + 1;
+      if (!Number.isSafeInteger(generation)) throw new Error('INVALID_REVOCATION_GENERATION');
+      putPrivateFile(path, JSON.stringify({ generation, revokedAt: this.now() }), this.uid, false, this.root);
+      unlock();
+      return generation;
+    } finally {
+      // Failed/interrupted revocations retain the lock, denying authority until
+      // an owner repairs the ambiguous state. Never steal a lock on timeout.
+      closeSync(fd);
+    }
   }
 }

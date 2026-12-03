@@ -215,6 +215,16 @@ returns `403` with `error="insufficient_scope"`, the required scope, and the
 same metadata URL. Tool-level step-up errors include
 `_meta["mcp/www_authenticate"]` for ChatGPT.
 
+**UA-003 request-binding increment (source candidate):** A legacy stateful
+HTTP MCP session captures its verified authorization context at initialization.
+Subsequent requests must match that context, including effective scope and
+role claims, not just issuer/subject/client identity. Equivalent refreshed
+tokens remain compatible; changed rights require a new session, and a context
+mismatch is rejected before dispatch. On `auth.mode: none`, a caller-supplied
+Authorization or API-key header never becomes an authenticated credential
+principal. This does not establish complete Fleet-aware per-call binding,
+stdio/tunnel authority, or evidence of the effective child executor profile.
+
 Read-only tools require `folderforge:read`; mutating tools require both
 `folderforge:read` and `folderforge:write`. Enforcement occurs before the tool
 registry invokes the handler and is repeated inside the registry as defense in
@@ -370,6 +380,61 @@ upgrading a live host, schedule a maintenance window: the revocation monitor
 may stop children/tunnels whose old grants no longer validate. Do not deploy
 this migration without owner coordination. The explicit legacy startup
 opt-in is unchanged; no per-request authentication binding is claimed here.
+
+#### Same-directory reattachment (UA-002 source candidate)
+
+A separate owner-authorized control operation preserves the Fleet ID when the
+same directory is renamed. `POST /fleet/:id/reattach` accepts exactly the JSON
+fields `previousRequestId` (the prior owner grant's request ID) and `projectPath`
+(the new canonical absolute path). It requires an explicitly authenticated
+loopback Control Dashboard (verified header Bearer credential, same-origin
+mutation, authenticated bind/peer). This is delegated owner credential
+authority, not proof of physical presence; neither unauthenticated local
+tabs, query credentials, remote/SSH-only sessions nor agent MCP calls can use
+it. Keep the owner credential private. The success response includes the
+stopped Fleet's public metadata, a fresh static credential returned once and
+a new `grantId`; the response is not cacheable. Protect the credential and
+never copy it into logs, screenshots, audit evidence or PRs.
+
+The old canonical path must be absent, the target must be the same directory
+object (matching the prior directory fingerprint), and the original current
+grant must match installation, service UID, Fleet ID, workspace, auth mode,
+and profile. Reject aliases, replacement directories, overlapping owner
+authority storage, duplicate attachments, stale inventory, unmanaged config,
+and unverifiable process state. Only fully stopped Trusted Host Fleets with
+static token/API-key auth are supported; any historical managed tunnel or
+recorded Cloudflare exposure for the port is rejected, not automatically torn
+down. Reattachment never starts a child or opens a tunnel. A prior grant is
+evidence of directory identity, **not** authority at the new path.
+
+Before revoking, persist a Fleet fence requiring real owner consent even
+if legacy startup opt-in was enabled. Revocation uses a durable exclusive
+per-identity lock and compares the exact old grant generation; a competing
+newer generation is not adopted as approval. Issue a fresh owner grant bound
+to the new path and exact advanced generation, then use the existing Fleet
+JSON/YAML journal to publish the path and rotated credential. The grant store
+uses file fsync, atomic publication and POSIX parent directory fsync. The
+old grant and prior static credential are not valid authority at the new
+attachment. The Fleet remains stopped, so an old live session cannot be
+carried into a newly started child.
+
+`PREPARED` recovery restores the prior path/credential configuration, but
+**never** reactivates the revoked owner grant or removes the durable consent
+fence. If the transaction fails before completion, the owner must inspect
+recovery state, restore the same directory to the old canonical path when
+appropriate, obtain a fresh owner grant and rotate the credential before
+starting. A `COMMITTED` recovery retains the new attachment; if the one-time
+credential response was lost, inspect the recovered state and perform owner
+credential rotation rather than replaying reattachment. Never remove or
+steal an abandoned revocation lock based on timeout or an unverified PID.
+The lock deliberately denies authority until qualified owner-led investigation
+and repair; no automated stale-lock recovery is claimed.
+
+The directory fingerprint is checked at specific points, not through a
+continuously held root fd. Concurrent adversarial path swaps, noncooperating
+same-UID writers, independently created exposure and power-loss behavior on a
+real host remain separate risks. Fixture transactions and source review are
+not production attestation, full UA-002/003 completion, or C0/C1/C2 promotion.
 
 **Linux requires independent host qualification:** Linux now has the same
 per-instance consent path, using a root-owned sticky `/var/tmp` parent and

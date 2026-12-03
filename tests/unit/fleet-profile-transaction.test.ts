@@ -271,3 +271,208 @@ describe('crash-consistent Fleet profile transaction', () => {
     expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
   });
 });
+
+// This primitive deliberately accepts only a server-side preparation callback.
+// Owner proof, the filesystem attachment, and fresh grant are checked by its caller.
+describe('crash-consistent Fleet reattachment transaction', () => {
+  function setup(phase?: 'prepared' | 'yaml-renamed' | 'state-renamed' | 'committed') {
+    const h = fixture(phase);
+    const siblingPath = join(h.root, 'sibling');
+    mkdirSync(siblingPath);
+    const sibling = new FleetManager(h.root).create({ projectPath: siblingPath }).instance;
+    const siblingYamlPath = join(h.root, '.folderforge', 'fleet', sibling.id + '.yaml');
+    const beforeState = readFileSync(h.statePath, 'utf8');
+    const siblingYaml = readFileSync(siblingYamlPath, 'utf8');
+    const expectedInventory = JSON.stringify(JSON.parse(beforeState).instances);
+    const newRoot = join(h.root, 'renamed');
+    const prepare = (record: typeof h.instance, beforeYaml: string) => ({
+      updated: { ...record, projectPath: newRoot },
+      afterYaml: beforeYaml.replaceAll(JSON.stringify(record.projectPath), JSON.stringify(newRoot)),
+      approvedDigest: 'fresh-owner-grant',
+    });
+    return { ...h, sibling, siblingYamlPath, siblingYaml, beforeState, expectedInventory, newRoot, prepare };
+  }
+
+  it('journals a new attachment under the original Fleet ID, preserving every sibling row and config byte', () => {
+    const h = setup();
+    const updated = h.tx.commitReattachment(h.instance.id, h.expectedInventory, h.prepare);
+    expect(updated.id).toBe(h.instance.id);
+    expect(updated.projectPath).toBe(h.newRoot);
+    const before = JSON.parse(h.beforeState).instances;
+    expect(JSON.parse(readFileSync(h.statePath, 'utf8')).instances).toEqual([updated, before[1]]);
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.prepare(h.instance, h.before.yaml).afterYaml);
+    expect(readFileSync(h.siblingYamlPath, 'utf8')).toBe(h.siblingYaml);
+  });
+
+  it('rejects stale whole-inventory CAS before invoking preparation or writing', () => {
+    const h = setup();
+    let prepared = false;
+    expect(() => h.tx.commitReattachment(h.instance.id, JSON.stringify(JSON.parse(h.before.json).instances), (record, yaml) => {
+      prepared = true;
+      return h.prepare(record, yaml);
+    })).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(prepared).toBe(false);
+    expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+  });
+
+  it('refuses a competing writer during preparation, before journal publication', () => {
+    const h = setup();
+    const competing = new FleetProfileTransaction({ root: h.root, authorize: () => {} });
+    h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml, inventory) => {
+      expect(inventory).toHaveLength(2);
+      expect(() => competing.commitReattachment(h.sibling.id, h.expectedInventory, h.prepare)).toThrow('FLEET_PROFILE_BUSY');
+      expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+      return h.prepare(record, yaml);
+    });
+    expect(JSON.parse(readFileSync(h.statePath, 'utf8')).instances[1].id).toBe(h.sibling.id);
+  });
+
+  it('reports lock ownership only for this transaction during synchronous mutations', () => {
+    const h = setup();
+    const competing = new FleetProfileTransaction({ root: h.root, authorize: () => {} });
+    expect(h.tx.mutationLockHeld).toBe(false);
+    expect(competing.mutationLockHeld).toBe(false);
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, () => {
+      expect(h.tx.mutationLockHeld).toBe(true);
+      expect(competing.mutationLockHeld).toBe(false);
+      expect(() => competing.runGuardedMutation(() => {})).toThrow('FLEET_PROFILE_BUSY');
+      throw new Error('FAULT_DURING_PREPARE');
+    })).toThrow('FAULT_DURING_PREPARE');
+    expect(h.tx.mutationLockHeld).toBe(false);
+    expect(competing.runGuardedMutation(() => competing.mutationLockHeld)).toBe(true);
+    expect(competing.mutationLockHeld).toBe(false);
+  });
+
+  it('rejects a substituted Fleet ID without touching disk', () => {
+    const h = setup();
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml) => {
+      const candidate = h.prepare(record, yaml);
+      return { ...candidate, updated: { ...candidate.updated, id: h.sibling.id } };
+    })).toThrow('INVALID_FLEET_REATTACHMENT');
+    expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+  });
+
+  it('rejects attempted mutation of an unrelated row by preparation', () => {
+    const h = setup();
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml, inventory) => {
+      inventory[1].name = 'Tampered sibling';
+      return h.prepare(record, yaml);
+    })).toThrow('INVALID_FLEET_REATTACHMENT');
+    expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+    expect(readFileSync(h.siblingYamlPath, 'utf8')).toBe(h.siblingYaml);
+  });
+
+  it('detects inventory changed during preparation before publishing a journal', () => {
+    const h = setup();
+    const unrelatedWrite = JSON.parse(h.beforeState);
+    unrelatedWrite.instances[1].name = 'Noncooperating writer';
+    const latest = JSON.stringify(unrelatedWrite, null, 2);
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml) => {
+      writeFileSync(h.statePath, latest, { mode: 0o600 });
+      return h.prepare(record, yaml);
+    })).toThrow('FLEET_INVENTORY_STALE_WRITER');
+    expect(readFileSync(h.statePath, 'utf8')).toBe(latest);
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+    expect(() => lstatSync(join(h.root, '.folderforge', 'fleet-profile.journal'))).toThrow();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a dangling journal instead of replacing it', () => {
+    const h = setup();
+    const journal = join(h.root, '.folderforge', 'fleet-profile.journal');
+    symlinkSync('missing', journal);
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, h.prepare)).toThrow('RECOVERY_REQUIRED');
+    expect(lstatSync(journal).isSymbolicLink()).toBe(true);
+    expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+  });
+
+  it('durably fences the old attachment before any grant side effect, retaining the fence even if approval throws', () => {
+    const h = setup();
+    let approved = false;
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml) => {
+      const candidate = h.prepare(record, yaml);
+      return {
+        ...candidate, updated: { ...candidate.updated, workspaceReattached: true },
+        fenceBefore: { ...record, workspaceReattached: true },
+        approvedDigest: () => {
+          approved = true;
+          const persisted = JSON.parse(readFileSync(h.statePath, 'utf8'));
+          expect(persisted.instances).toEqual([{ ...record, workspaceReattached: true }, h.sibling]);
+          expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+          expect(h.tx.mutationLockHeld).toBe(true);
+          throw new Error('FAULT_DURING_APPROVAL');
+        },
+      };
+    })).toThrow('FAULT_DURING_APPROVAL');
+    expect(approved).toBe(true);
+    expect(new FleetManager(h.root).get(h.instance.id)).toMatchObject({ projectPath: h.instance.projectPath, workspaceReattached: true });
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+    expect(() => lstatSync(join(h.root, '.folderforge', 'fleet-profile.journal'))).toThrow();
+  });
+
+  it('rejects a deferred grant callback without a durable old-attachment fence', () => {
+    const h = setup();
+    let approved = false;
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml) => ({
+      ...h.prepare(record, yaml),
+      approvedDigest: () => { approved = true; return 'grant'; },
+    }))).toThrow('INVALID_FLEET_REATTACHMENT');
+    expect(approved).toBe(false);
+    expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+  });
+
+  it('rejects a fence that changes anything except the permanent marker, before grant side effects', () => {
+    const h = setup();
+    let approved = false;
+    expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml) => {
+      const candidate = h.prepare(record, yaml);
+      return {
+        ...candidate, updated: { ...candidate.updated, workspaceReattached: true },
+        fenceBefore: { ...record, workspaceReattached: true, projectPath: h.newRoot },
+        approvedDigest: () => { approved = true; return 'grant'; },
+      };
+    })).toThrow('INVALID_FLEET_REATTACHMENT');
+    expect(approved).toBe(false);
+    expect(readFileSync(h.statePath, 'utf8')).toBe(h.beforeState);
+    expect(readFileSync(h.yamlPath, 'utf8')).toBe(h.before.yaml);
+  });
+
+  it.each(['prepared', 'yaml-renamed', 'state-renamed', 'committed'] as const)(
+    'retains the old-attachment fence after grant issuance and fault at %s', phase => {
+      const h = setup(phase);
+      const before = JSON.parse(h.beforeState).instances;
+      expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, (record, yaml) => {
+        const candidate = h.prepare(record, yaml);
+        return {
+          ...candidate, updated: { ...candidate.updated, workspaceReattached: true },
+          fenceBefore: { ...record, workspaceReattached: true },
+          approvedDigest: () => {
+            expect(JSON.parse(readFileSync(h.statePath, 'utf8')).instances).toEqual([{ ...before[0], workspaceReattached: true }, before[1]]);
+            return 'fresh-owner-grant';
+          },
+        };
+      })).toThrow('FAULT_AT_' + phase);
+      new FleetProfileTransaction({ root: h.root, authorize: () => {} }).recoverBeforeReadOrStart();
+      const expected = phase === 'committed' ? h.prepare(h.instance, h.before.yaml).updated : before[0];
+      expect(JSON.parse(readFileSync(h.statePath, 'utf8')).instances).toEqual([{ ...expected, workspaceReattached: true }, before[1]]);
+      expect(readFileSync(h.yamlPath, 'utf8')).toBe(phase === 'committed' ? h.prepare(h.instance, h.before.yaml).afterYaml : h.before.yaml);
+      expect(readFileSync(h.siblingYamlPath, 'utf8')).toBe(h.siblingYaml);
+    },
+  );
+
+  it.each(['prepared', 'yaml-renamed', 'state-renamed', 'committed'] as const)(
+    'recovers coherent attachment and identical sibling after fault at %s', phase => {
+      const h = setup(phase);
+      expect(() => h.tx.commitReattachment(h.instance.id, h.expectedInventory, h.prepare)).toThrow('FAULT_AT_' + phase);
+      new FleetProfileTransaction({ root: h.root, authorize: () => {} }).recoverBeforeReadOrStart();
+      const before = JSON.parse(h.beforeState).instances;
+      const expected = phase === 'committed' ? [h.prepare(h.instance, h.before.yaml).updated, before[1]] : before;
+      expect(JSON.parse(readFileSync(h.statePath, 'utf8')).instances).toEqual(expected);
+      expect(readFileSync(h.yamlPath, 'utf8')).toBe(phase === 'committed' ? h.prepare(h.instance, h.before.yaml).afterYaml : h.before.yaml);
+      expect(readFileSync(h.siblingYamlPath, 'utf8')).toBe(h.siblingYaml);
+      expect(() => lstatSync(join(h.root, '.folderforge', 'fleet-profile.journal'))).toThrow();
+    },
+  );
+});

@@ -1,9 +1,51 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, linkSync, lstatSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { chmodSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { TrustedHostStore, type TrustedHostIntent } from '../../src/operator/trusted-host-store.js';
 import { scopeDigest, type FleetProfileTuple, type ConsentIdentity } from '../../src/operator/trusted-host-scope.js';
+
+// Fault injection at filesystem durability/publication boundaries; ordinary
+// filesystem operations still execute against real private temporary roots.
+const faults = vi.hoisted(() => ({
+  failFileSync: false,
+  events: [] as string[],
+  onPendingRename: undefined as (() => void) | undefined,
+  onRevocationRename: undefined as (() => void) | undefined,
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    fsyncSync(fd: number) {
+      const st = fs.fstatSync(fd, { bigint: true });
+      if (st.isDirectory()) faults.events.push(`sync-directory:${st.ino}`);
+      else if (faults.failFileSync) {
+        faults.failFileSync = false;
+        throw new Error('INJECTED_FILE_SYNC_FAILURE');
+      }
+      return fs.fsyncSync(fd);
+    },
+    linkSync(source: string, destination: string) {
+      fs.linkSync(source, destination);
+      faults.events.push(`publish:${basename(dirname(destination))}`);
+    },
+    renameSync(source: string, destination: string) {
+      if (basename(dirname(destination)) === 'revocations') {
+        const beforeRename = faults.onRevocationRename;
+        faults.onRevocationRename = undefined;
+        beforeRename?.();
+      }
+      if (basename(dirname(destination)) === 'pending') {
+        const beforeRename = faults.onPendingRename;
+        faults.onPendingRename = undefined;
+        beforeRename?.();
+      }
+      fs.renameSync(source, destination);
+      faults.events.push(`publish:${basename(dirname(destination))}`);
+    },
+  };
+});
 
 const tuple: FleetProfileTuple = { toolsPreset: 'full', policyMode: 'danger', terminalExecution: 'trusted-host' };
 const identity: ConsentIdentity = {
@@ -31,6 +73,10 @@ function intent(requestId: string): TrustedHostIntent {
 }
 
 afterEach(() => {
+  faults.failFileSync = false;
+  faults.events = [];
+  faults.onPendingRename = undefined;
+  faults.onRevocationRename = undefined;
   for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
@@ -92,6 +138,107 @@ describe('operator-only scoped grant store', () => {
     store.revoke(identity);
     expect(store.validateGrant(identity, tuple)).toBe(false);
     expect(store.currentRevocationGeneration(identity)).toBe(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('fsyncs the published pending, grant and revocation directory entries', () => {
+    const { store, operatorRoot } = harness();
+    const assertSyncedAfterPublication = (directory: string) => {
+      const published = faults.events.lastIndexOf(`publish:${directory}`);
+      const synced = faults.events.lastIndexOf(`sync-directory:${lstatSync(join(operatorRoot, directory), { bigint: true }).ino}`);
+      expect(published).toBeGreaterThanOrEqual(0);
+      expect(synced).toBeGreaterThan(published);
+    };
+    faults.events = [];
+    store.createPending(intent('req_aaa'));
+    assertSyncedAfterPublication('pending');
+    faults.events = [];
+    store.consumeLocalApproval('req_aaa', scopeDigest(tuple, identity));
+    assertSyncedAfterPublication('grants');
+    assertSyncedAfterPublication('pending');
+    faults.events = [];
+    store.revoke(identity);
+    assertSyncedAfterPublication('revocations');
+  });
+
+  it('does not publish an exclusive grant when its inode fsync fails', () => {
+    const { store, operatorRoot } = harness();
+    store.createPending(intent('req_aaa'));
+    faults.failFileSync = true;
+    expect(() => store.consumeLocalApproval('req_aaa', scopeDigest(tuple, identity))).toThrow('INJECTED_FILE_SYNC_FAILURE');
+    expect(store.validateGrant(identity, tuple)).toBe(false);
+    expect(readdirSync(join(operatorRoot, 'grants'))).toEqual([]);
+    expect(store.readPending('req_aaa')).not.toBeNull();
+    store.consumeLocalApproval('req_aaa', scopeDigest(tuple, identity));
+    expect(store.validateGrant(identity, tuple)).toBe(true);
+  });
+
+  it('serializes independent store writers and denies authority during an incomplete revocation', () => {
+    const { store, operatorRoot } = harness();
+    const contender = new TrustedHostStore({ operatorRoot, currentUid: identity.serviceUid, now: () => now });
+    store.createPending(intent('req_aaa'));
+    store.consumeLocalApproval('req_aaa', scopeDigest(tuple, identity));
+    faults.onRevocationRename = () => {
+      expect(() => contender.validateGrant(identity, tuple)).toThrow('CONSENT_REVOCATION_BUSY');
+      expect(() => contender.revoke(identity)).toThrow('CONSENT_REVOCATION_BUSY');
+    };
+    store.revoke(identity);
+    expect(contender.currentRevocationGeneration(identity)).toBe(1);
+    contender.revoke(identity);
+    expect(store.currentRevocationGeneration(identity)).toBe(2);
+  });
+
+  it('leaves an interrupted revocation fail-closed across reopening the store', () => {
+    const { store, operatorRoot } = harness();
+    store.createPending(intent('req_aaa'));
+    store.consumeLocalApproval('req_aaa', scopeDigest(tuple, identity));
+    faults.onRevocationRename = () => { throw new Error('INJECTED_RENAME_FAILURE'); };
+    expect(() => store.revoke(identity)).toThrow('INJECTED_RENAME_FAILURE');
+    const reopened = new TrustedHostStore({ operatorRoot, currentUid: identity.serviceUid, now: () => now });
+    expect(() => reopened.validateGrant(identity, tuple)).toThrow('CONSENT_REVOCATION_BUSY');
+    expect(() => reopened.revoke(identity)).toThrow('CONSENT_REVOCATION_BUSY');
+  });
+
+  it('reattachment revocation consumes an exact current generation and does not adopt a newer revocation', () => {
+    const { store, operatorRoot } = harness();
+    const contender = new TrustedHostStore({ operatorRoot, currentUid: identity.serviceUid, now: () => now });
+    contender.revoke(identity);
+    expect(() => store.revokeForReattachment(identity)).toThrow('CONSENT_REVOKED');
+    expect(store.currentRevocationGeneration(identity)).toBe(1);
+    const exact = { ...identity, revocationGeneration: 1 };
+    expect(store.revokeForReattachment(exact)).toBe(2);
+    contender.revoke(exact);
+    expect(store.currentRevocationGeneration(identity)).toBe(3);
+  });
+
+  it('cannot return a successful approval when another owner writer revokes its generation during publication', () => {
+    const { store, operatorRoot } = harness();
+    const contender = new TrustedHostStore({ operatorRoot, currentUid: identity.serviceUid, now: () => now });
+    store.createPending(intent('req_aaa'));
+    faults.onPendingRename = () => contender.revoke(identity);
+    expect(() => store.consumeLocalApproval('req_aaa', scopeDigest(tuple, identity))).toThrow('CONSENT_REVOKED');
+    expect(store.validateGrant(identity, tuple)).toBe(false);
+    expect(contender.currentRevocationGeneration(identity)).toBe(1);
+  });
+
+  it('rejects revocation-generation overflow without corrupting a valid generation', () => {
+    const { store } = harness();
+    expect(() => store.revoke({ ...identity, revocationGeneration: Number.MAX_SAFE_INTEGER })).toThrow('INVALID_REVOCATION_GENERATION');
+    expect(store.currentRevocationGeneration(identity)).toBe(0);
+    store.revoke({ ...identity, revocationGeneration: Number.MAX_SAFE_INTEGER - 1 });
+    expect(store.currentRevocationGeneration(identity)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() => store.revoke(identity)).toThrow('INVALID_REVOCATION_GENERATION');
+  });
+
+  it('refuses a workspace enclosing, contained by, or symlinked to owner-only storage', () => {
+    const { outer, operatorRoot, store } = harness();
+    const separate = join(outer, 'project');
+    const alias = join(outer, 'alias');
+    mkdirSync(separate);
+    symlinkSync(operatorRoot, alias, 'dir');
+    expect(() => store.assertWorkspaceOutsideStore(separate)).not.toThrow();
+    for (const path of [outer, operatorRoot, join(operatorRoot, 'pending'), alias]) {
+      expect(() => store.assertWorkspaceOutsideStore(path)).toThrow('CONSENT_WORKSPACE_STORE_OVERLAP');
+    }
   });
 
   it('rejects invalid owner root and fails closed on an untrusted filesystem tree', () => {

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createServer as createTcpServer } from "node:net";
 import {
   createServer,
   type Server as HttpServer,
@@ -57,7 +58,7 @@ import {
   upsertOpenAiTunnelConfig,
 } from "../control/openai-tunnel-store.js";
 import { verifyOpenAiKey } from "../control/openai-verify.js";
-import { publicFleetInstance } from "../provisioner/fleet-manager.js";
+import { defaultPidAlive, publicFleetInstance } from "../provisioner/fleet-manager.js";
 import { logger } from "../core/logger.js";
 import { MISSION_CONTROL_OPERATOR_ROLE } from "../operator/mission-control.js";
 import { describeConfig } from "../operator/config-descriptors.js";
@@ -174,6 +175,7 @@ function authenticatedLoopbackDashboardOwner(req: IncomingMessage, opts: Dashboa
  *   POST /fleet/:id/terminal       -> set host-gated terminal execution profile (next start)
  *   POST /fleet/:id/auth           -> change authentication mode; static credentials returned once
  *   POST /fleet/:id/rotate-token|rotate-credential -> rotate static credentials (HIGH; returned once)
+ *   POST /fleet/:id/reattach       -> signed loopback owner reattaches a renamed workspace (stays stopped)
  *   POST /fleet/:id/tunnel         -> expose an authenticated running instance via Cloudflare (HIGH)
  *   POST /fleet/:id/openai-tunnel/start|stop -> supervise OpenAI Secure MCP Tunnel lifecycle
  *   GET  /fleet/:id/openai-tunnel/logs -> redacted OpenAI tunnel supervisor output
@@ -951,10 +953,12 @@ async function handle(
   const profileRoute = /^\/fleet\/(flt_[0-9a-f]{8})\/profile-intents(?:\/(req_[A-Za-z0-9_-]{3,72})(?:\/(apply))?)?$/.exec(path);
   const authorityRoute = /^\/fleet\/(flt_[0-9a-f]{8})\/execution-authority$/.exec(path);
   const oneClickRoute = /^\/fleet\/(flt_[0-9a-f]{8})\/one-click-trusted-host$/.exec(path);
+  const reattachRoute = /^\/fleet\/(flt_[0-9a-f]{8})\/reattach$/.exec(path);
   // Same protected owner session as single-Fleet enrollment, but creates and
   // starts a NEW Fleet in one browser action. Ordinary PORTS tabs cannot use it.
   const quickStartRoute = path === '/fleet/quickstart';
-  if (profileRoute || authorityRoute || oneClickRoute || quickStartRoute) {
+  if (profileRoute || authorityRoute || oneClickRoute || quickStartRoute || reattachRoute) {
+    if (reattachRoute) res.setHeader('cache-control', 'no-store');
     const authorization = req.headers.authorization;
     const presented = typeof authorization === 'string' && authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim() : '';
@@ -984,9 +988,20 @@ async function handle(
         (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none')) {
       return sendJson(res, 403, { error: 'HOST_OPERATOR_ORIGIN_DENIED' });
     }
+    // Reattachment is deliberately limited to a signed loopback Dashboard
+    // owner, even when the other consent routes support a verified SSH lease.
+    if (reattachRoute) {
+      if (!authenticatedLoopbackDashboardOwner(req, opts)) {
+        return sendJson(res, 403, { error: 'VERIFIED_OWNER_SESSION_REQUIRED' });
+      }
+      if (method !== 'POST') return sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' });
+      if (!sameOriginOperatorMutation(req)) {
+        return sendJson(res, 403, { error: 'HOST_OPERATOR_ORIGIN_DENIED' });
+      }
+    }
     const service = container.trustedHostConsentService();
     if (!service) return sendJson(res, 503, { error: 'LOCAL_CONFIRMATION_UNAVAILABLE' });
-    const instanceId = (profileRoute?.[1] ?? authorityRoute?.[1] ?? oneClickRoute?.[1])!;
+    const instanceId = (profileRoute?.[1] ?? authorityRoute?.[1] ?? oneClickRoute?.[1] ?? reattachRoute?.[1])!;
     const requestId = profileRoute?.[2];
     const isApply = profileRoute?.[3] === 'apply';
     const operator = {
@@ -1017,6 +1032,60 @@ async function handle(
       : service.applyVerifiedSshProfile(id, tuple, operator, opts.sshOperatorBroker!,
           verifiedSshAuthority!, commit);
     try {
+      if (reattachRoute) {
+        if ((req.headers['content-type'] ?? '').toString().split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+          return sendJson(res, 415, { error: 'INVALID_CONTENT_TYPE' });
+        }
+        const body = await readJsonBody(req);
+        if (!body || Array.isArray(body) || Object.keys(body).length !== 2 ||
+            typeof body.previousRequestId !== 'string' ||
+            !/^req_[A-Za-z0-9_-]{3,72}$/.test(body.previousRequestId) ||
+            typeof body.projectPath !== 'string' || !body.projectPath.trim()) {
+          return sendJson(res, 400, { error: 'INVALID_FLEET_REATTACHMENT_REQUEST' });
+        }
+        // Match the Fleet deletion guard: a separate quick/named Cloudflare
+        // record on this port is not proof of teardown, including "stopped"
+        // or "failed". Inspect only; never stop or delete exposure here.
+        const current = container.fleet.getCurrentForAuthorization(instanceId);
+        const hasCloudflareExposure = () => container.tunnels.list().some(tunnel => tunnel.targetPort === current.port);
+        if (hasCloudflareExposure()) {
+          return sendJson(res, 409, { error: 'FLEET_CLOUDFLARE_EXPOSURE_UNVERIFIED' });
+        }
+        // As in Fleet deletion, a legacy stopped record is not proof that
+        // its listener or managed process exited. Probe by exclusive bind,
+        // never by contacting the MCP endpoint or signalling a process.
+        const portFree = await new Promise<boolean>(resolvePort => {
+          const probe = createTcpServer(socket => socket.destroy());
+          probe.once('error', () => resolvePort(false));
+          probe.listen({ host: '127.0.0.1', port: current.port, exclusive: true }, () => {
+            probe.close(error => resolvePort(!error));
+          });
+        });
+        if (!portFree || container.processes.list().some(session =>
+          session.command.includes(`${instanceId}.yaml`) &&
+          (session.status === 'running' || (session.pid !== undefined && defaultPidAlive(session.pid))))) {
+          return sendJson(res, 409, { error: 'FLEET_EXECUTOR_TERMINATION_UNVERIFIED' });
+        }
+        // The probe awaited I/O: recheck persisted inventory and exposure
+        // immediately before the synchronous service transaction.
+        const latest = container.fleet.getCurrentForAuthorization(instanceId);
+        if (JSON.stringify(latest) !== JSON.stringify(current)) {
+          return sendJson(res, 409, { error: 'FLEET_AUTHORITY_STALE' });
+        }
+        if (hasCloudflareExposure()) {
+          return sendJson(res, 409, { error: 'FLEET_CLOUDFLARE_EXPOSURE_UNVERIFIED' });
+        }
+        // Exact persisted authority and the old/new directory identity are
+        // verified by the service, never by claims in the request body.
+        const result = service.reattachAuthenticatedDashboard(
+          instanceId, body.previousRequestId, body.projectPath, operator,
+        );
+        return sendJson(res, 200, {
+          instance: publicFleetInstance(result.instance),
+          credential: result.credential,
+          grantId: result.grantId,
+        });
+      }
       if (quickStartRoute && method === 'POST') {
         // No future/project-global host grant: all privileges remain scoped to
         // the freshly provisioned Fleet identity, exact real path, and tuple.
@@ -1218,6 +1287,9 @@ async function handle(
         });
       }
     } catch (error) {
+      // Reattachment handles a newly minted credential. Never echo raw
+      // transaction errors or sensitive serialized state from this route.
+      if (reattachRoute) return sendJson(res, 409, { error: 'FLEET_REATTACHMENT_FAILED' });
       return sendJson(res, 409, {
         error: error instanceof Error ? error.message : 'HOST_CONSENT_FAILED',
       });
