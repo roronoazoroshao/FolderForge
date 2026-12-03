@@ -7,7 +7,9 @@ metadata is written atomically.
 
 ## Bounds and integrity
 
-Default limits are 20 MiB per artifact, 500 MiB total, and 1,000 objects. Stored
+The default per-artifact payload bound is 20 MiB for memory and decoding safety.
+There is no total byte or object-count quota; listing uses pagination, and actual
+disk exhaustion is reported as an error. Stored
 objects are mode `0600` on POSIX, the store directory is mode `0700`, and a local
 `.gitignore` prevents accidental commits. `artifact_get` recomputes SHA-256 and
 checks the byte count before returning content. A modified object fails closed.

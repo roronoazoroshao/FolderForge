@@ -187,6 +187,7 @@ const DEFAULT_DENIED_GLOBS = [
   '**/.folderforge/agent-loops/**',
   '**/.folderforge/mission-control.json',
   '**/.folderforge/mission-control.json.*.tmp',
+  // Retired operator-owned files remain protected if preserved from an older installation.
   '**/.folderforge/rate-limit-settings.json',
   '**/.folderforge/rate-limit-settings.json.*.tmp',
   '**/.folderforge/rate-limit-settings.json.lock',
@@ -252,20 +253,6 @@ export function defaultConfig(projectRoot: string): FolderForgeConfig {
       allowPush: 'approval',
       allowResetHard: false,
     },
-    rateLimit: {
-      enabled: true,
-      // Generous default: 60 calls / 10s window keeps interactive agents fast
-      // while stopping runaway loops. No daily quota by default.
-      default: { maxCalls: 60, windowMs: 10_000 },
-      overrides: {
-        // Mutating/expensive actions get tighter limits.
-        shell_exec: { maxCalls: 20, windowMs: 10_000, dailyQuota: 1000 },
-        git_commit: { maxCalls: 10, windowMs: 60_000, dailyQuota: 200 },
-        git_push: { maxCalls: 5, windowMs: 60_000, dailyQuota: 50 },
-        file_delete: { maxCalls: 20, windowMs: 60_000, dailyQuota: 500 },
-        db_write: { maxCalls: 20, windowMs: 60_000, dailyQuota: 500 },
-      },
-    },
     secretScan: {
       entropyEnabled: true,
       minEntropy: 4.0,
@@ -327,6 +314,11 @@ export function loadConfig(opts: LoadConfigOptions = {}): FolderForgeConfig {
       try {
         const raw = readFileSync(abs, 'utf8');
         const parsed = parseYaml(raw) as Partial<FolderForgeConfig>;
+        // Retire the legacy call-limit configuration in memory only. Do not
+        // rewrite user files or retain the removed key in the effective config.
+        if (parsed && typeof parsed === 'object') {
+          delete (parsed as Record<string, unknown>).rateLimit;
+        }
         cfg = deepMerge(cfg, parsed);
         logger.info({ configPath: abs }, 'Loaded config file');
       } catch (err) {
@@ -574,21 +566,6 @@ export function validateConfig(cfg: FolderForgeConfig): void {
     }
     if (terminalSandbox.network !== undefined && !['none', 'bridge'].includes(terminalSandbox.network)) {
       errors.push('terminal.sandbox.network must be none or bridge');
-    }
-  }
-  if (cfg.rateLimit.enabled) {
-    const rules: Array<[string, { maxCalls: number; windowMs: number; dailyQuota?: number }]> = [
-      ['rateLimit.default', cfg.rateLimit.default],
-      ...Object.entries(cfg.rateLimit.overrides).map(
-        ([k, v]) => [`rateLimit.overrides.${k}`, v] as [string, typeof v]
-      ),
-    ];
-    for (const [label, rule] of rules) {
-      if (rule.maxCalls <= 0) errors.push(`${label}.maxCalls must be > 0 (got ${rule.maxCalls})`);
-      if (rule.windowMs <= 0) errors.push(`${label}.windowMs must be > 0 (got ${rule.windowMs})`);
-      if (rule.dailyQuota !== undefined && rule.dailyQuota <= 0) {
-        errors.push(`${label}.dailyQuota must be > 0 when set (got ${rule.dailyQuota})`);
-      }
     }
   }
   if (cfg.secretScan.entropyEnabled) {

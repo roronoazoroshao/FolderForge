@@ -13,7 +13,6 @@ import { buildRegistry } from '../../src/tools/index.js';
 
 function createHarness(root: string, token?: string) {
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const server = startDashboard(container, buildRegistry(container), {
     host: '127.0.0.1',

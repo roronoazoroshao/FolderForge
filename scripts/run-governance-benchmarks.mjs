@@ -43,7 +43,6 @@ function minimalRuntime(projectRoot) {
       command: { classify: () => ({ risk: 'LOW' }) },
       secret: { redactValue: (value) => value },
     },
-    rateLimiter: { hit: () => ({ allowed: true }) },
   };
 }
 

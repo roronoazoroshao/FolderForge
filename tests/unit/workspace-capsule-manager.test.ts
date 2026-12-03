@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -165,43 +166,59 @@ describe('WorkspaceCapsuleManager', () => {
     ).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/outside/) });
   });
 
-  it('requires a capsule for authenticated remote callers and enforces atomic budgets', () => {
+  it('requires remote authorization and safely migrates exhausted legacy call and mutation quotas', () => {
     const projectRoot = root();
     const capsules = manager(projectRoot, 'remote');
     const agent = principal(projectRoot);
-    expect(
-      capsules.check(agent, projectRoot, {
-        name: 'file_read',
-        risk: 'LOW',
-        mutates: false,
-        args: {},
-      }),
-    ).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/required/) });
-
+    const read = { name: 'file_read', risk: 'LOW' as const, mutates: false, args: {} };
+    const mutate = { name: 'file_write', risk: 'MEDIUM' as const, mutates: true, args: {} };
+    expect(capsules.check(agent, projectRoot, read)).toMatchObject({
+      kind: 'deny', reason: expect.stringMatching(/required/),
+    });
     const capsule = capsules.create({
       workspaceRoot: projectRoot,
       principalId: agent.id,
       sessionId: agent.sessionId,
       profile: 'develop',
-      limits: { maxCalls: 1 },
+      grantedScopes: ['tool:file_read', 'tool:file_write'],
     });
-    expect(
-      capsules.check(agent, projectRoot, {
-        name: 'file_read',
-        risk: 'LOW',
-        mutates: false,
-        args: {},
-      }).kind,
-    ).toBe('allow');
-    capsules.reserve(capsule.id, false);
-    expect(
-      capsules.check(agent, projectRoot, {
-        name: 'file_read',
-        risk: 'LOW',
-        mutates: false,
-        args: {},
-      }),
-    ).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/budget/) });
+    const path = join(projectRoot, '.folderforge', 'capsules.json');
+    const legacy = JSON.parse(readFileSync(path, 'utf8'));
+    legacy.capsules[0].limits.maxCalls = 2;
+    legacy.capsules[0].limits.maxMutations = 1;
+    legacy.capsules[0].usage = { calls: 2, mutations: 1, lastUsedAt: capsule.createdAt };
+    legacy.digest = `sha256:${createHash('sha256').update(JSON.stringify(legacy.capsules)).digest('hex')}`;
+    writeFileSync(path, JSON.stringify(legacy));
+    const migrated = manager(projectRoot, 'remote');
+    expect(migrated.check(agent, projectRoot, read).kind).toBe('allow');
+    expect(migrated.check(agent, projectRoot, mutate).kind).toBe('allow');
+    expect(migrated.get(capsule.id)?.limits).toEqual({ maxFilesPerCall: 100, maxCommandLength: 8000 });
+    expect(migrated.get(capsule.id)?.usage).toEqual(legacy.capsules[0].usage);
+    migrated.reserve(capsule.id, false);
+    migrated.reserve(capsule.id, true);
+    const reloaded = manager(projectRoot, 'remote');
+    expect(reloaded.get(capsule.id)).toMatchObject({
+      id: capsule.id, principalId: agent.id, grantedScopes: ['tool:file_read', 'tool:file_write'],
+      usage: { calls: 4, mutations: 2 },
+    });
+    expect(reloaded.check(agent, projectRoot, {
+      name: 'git_commit', risk: 'HIGH', mutates: true, args: {},
+    })).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/scope/) });
+    expect(reloaded.get(capsule.id)?.limits).not.toHaveProperty('maxCalls');
+    expect(reloaded.get(capsule.id)?.limits).not.toHaveProperty('maxMutations');
+  });
+
+  it('retains observe, expiry, and revoke enforcement at reservation', () => {
+    vi.useFakeTimers();
+    const projectRoot = root();
+    const capsules = manager(projectRoot);
+    const capsule = capsules.create({ workspaceRoot: projectRoot, principalId: 'principal:a', profile: 'observe', ttlMs: 1000 });
+    expect(() => capsules.reserve(capsule.id, true)).toThrow(/Observe/);
+    vi.advanceTimersByTime(1001);
+    expect(() => capsules.reserve(capsule.id, false)).toThrow(/expired/);
+    const active = capsules.create({ workspaceRoot: projectRoot, principalId: 'principal:a', profile: 'develop' });
+    capsules.revoke(active.id, 'admin:operator');
+    expect(() => capsules.reserve(active.id, false)).toThrow(/revoked/);
   });
 
   it('rejects boundary escapes and invalid runtime enum values', () => {

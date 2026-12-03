@@ -72,7 +72,7 @@ these exact actions:
 
 The exception cannot be requested through tool arguments or an MCP principal.
 It is attached inside the authenticated dashboard server. All other policy,
-policy-as-code, approval, audit, capsule, rate-limit, and handler checks remain in
+policy-as-code, approval, audit, capsule, and handler checks remain in
 force. For example, `process_kill` and destructive isolation operations can still
 require a separate approval before execution.
 
@@ -104,80 +104,16 @@ The sandbox engine and danger containment requirement are **read-only** in this
 web endpoint. Configuring a Docker/Podman image or opting into unsandboxed host
 execution remains an explicit local server configuration action followed by a
 restart. Dashboard tokens are required on non-loopback deployments; existing
-blocked-command, workspace, audit, and rate-limit controls are unchanged.
+blocked-command, workspace, audit and resource safety controls remain.
 
-## Configuration inventory (read-only D1)
+## Retired usage settings (P0 migration)
 
-The Settings screen also shows a minimal allowlisted **Configuration inventory**.
-`GET /operator/config` reports a bounded set of live parent-process
-`shell_exec` rate-limit values (`dailyQuota`, `maxCalls`, `windowMs`) and
-whether rate limiting is enabled. The response uses the ordinary dashboard
-authentication boundary and includes a scope, source status, apply category,
-and an explicit editing blocker for each item. It never serializes raw YAML,
-workspace roots, tokens, authentication credentials, or host consent data.
-
-All inventory fields are **read-only** in this phase: `POST /operator/config`
-does not exist, and the Settings UI cannot change the daily quota. The
-source is displayed as **unknown** until configuration precedence can be
-proven; `desired` is unset rather than fabricated. Rate-limit counters are
-still **in-memory per process**, and restarts do not preserve their usage.
-The separate, revisioned quota editor in the
-[Feature-flow audit and Configuration Hub status](audit/FEATURE_FLOW_AUDIT_2026-11-14.md)
-requires additional persistence, authorization, audit, and rollback tests.
-
-## Bounded shell quota editor (Configuration Hub D2)
-
-The **shell_exec quota** card on Mission Control → Settings reads the
-**parent process only** through `GET /operator/config/quota`. The card shows the
-effective `dailyQuota`, `maxCalls`, `windowMs`, current in-memory hit usage,
-revision and whether its values came from the operator settings record or
-startup configuration. Startup configuration precedence beyond that remains
-unknown; the card must not claim values came from handwritten YAML specifically.
-
-Only a **signed local Dashboard owner** can save changes. A forwarded localhost
-browser tab without the owner bearer credential is read-only. Save first calls
-`POST /operator/config/validate` then `POST /operator/config/apply`. Both
-require an authenticated bearer, same-origin request, and an exact request
-body containing **only** `scope: "parent"`,
-`key: "rateLimit.overrides.shell_exec"`, `expectedRevision` and `value`
-with three safe integer fields. Allowed ranges: daily calls **1–10,000**,
-window calls **1–50**, window milliseconds **1,000–60,000**.
-Unsupported scope, unknown/privileged keys, quota disable, cross-origin POST,
-unauthenticated owner, write freeze and stale revisions are all refused.
-
-A durable audit intent containing the actor and proposed bounded diff is
-**required before** applying a quota change; if this pre-commit audit is
-unavailable, no quota change occurs. A separate applied-event audit is
-best-effort because the persisted revision is authoritative after commit.
-
-The validated record is persisted at
-`.folderforge/rate-limit-settings.json`, with versioned schema, strict
-permissions, integrity checksum, exclusive writer lock and fsynced atomic
-replacement. Persisted settings reload at the next process start and are
-applied to the **existing** rate limiter without clearing accepted hits.
-Dashboardless MCP/Fleet processes that share the same folder do not load this
-operator-only record. They continue using their own startup limit.
-This is a *per-process counter*: existing hits do not survive restart, and
-a separate Fleet instance has independent limits. Two live control processes
-are **not** automatically hot-synchronized; a stale process is refused
-concurrent persistence. For recovery, use the original startup configuration
-and fix an invalid operator settings file *offline*, after stopping the
-affected service. If the file rename succeeds but the directory fsync fails, the live quota is
-updated to match the visible disk record, and the API reports a 503
-`commit_uncertain` rather than an ordinary failed write. Reload Settings
-to obtain the current authoritative revision before retrying. A power loss
-could still roll back that filesystem entry; this is not a durable-commit
-guarantee.
-
-The record's checksum is accidental-corruption detection,
-**not** a cryptographic defense against a malicious process with the same OS
-write privileges. Shell commands with unrestricted host access remain bound
-by the owner's OS permissions, not by this settings file.
-
-No arbitrary YAML/JSON editing, filesystem scope expansion, raw credentials,
-sandbox changes, rate-limit disable or trusted-host grant is available through
-this editor. The safe read-only inventory remains separate from writable
-configuration. Existing owner consent and emergency write-freeze are unchanged.
+The former quota-only Configuration inventory and shell quota editor are removed.
+The four `/operator/config*` routes are no longer available. The runtime does not
+load or enforce the old quota settings file, and migration leaves its bytes and
+any lock untouched. No settings UI can create an artificial usage or inventory
+limit. The supported terminal timeout/output settings above, authentication,
+owner consent, audit and emergency write freeze are unchanged.
 
 ## Operator endpoints
 
@@ -267,18 +203,16 @@ Fleet > Provision and Fleet > Configure now expose two terminal execution profil
 The Fleet instance must have authenticated MCP access (`authMode` cannot be `none`). Revoking a scoped grant through `folderforge operator trusted-host revoke req_<request-id>` prevents **future** elevated starts immediately. On macOS and Linux, the running parent periodically reconciles local revocations and initiates supervised termination of matching running children. The process is **not** reported as stopped until its PID is verified absent; if it survives, Fleet shows `REVOKED_EXECUTION_UNCERTAIN` and operator intervention may be required. This is not instantaneous process termination at CLI approval time. The capability's scope hash is never exposed in a Dashboard URL or printed as a bearer secret. Same-UID malicious processes and physical-presence assurance are **outside** this feature's security guarantee; hosted macOS CI primitive tests do not replace real macOS acceptance or APFS crash-durability qualification. Generated 0600 credentials, audit, hard-denies and OS file permissions remain enforced.
 
 This option does **not** remove the command deny list, OS file permissions,
-workspace authorization for native tools, or audit. Authenticated calls to
-`shell_exec` and `process_start` in the managed trusted-host `danger` Fleet
-profile are exempt from per-window and daily call quotas; other tools and
-profiles keep their limits. Long-running commands can use `process_start`.
-`policy_ratelimits` reports configured rules and metered usage, not this runtime
-exception. Capsule budgets and output/time bounds still apply.
+workspace authorization for native tools, or audit. The P0 Unlimited contract
+removes artificial cumulative usage controls across profiles, not just terminal
+operations. Long-running commands can use `process_start`. Capsule scope,
+expiry/revocation, per-call protection and output/time bounds still apply.
 
 **Operational risk (medium):** an authenticated autonomous Fleet can issue
 terminal calls rapidly and consume host CPU, process slots, disk or audit
-capacity. Keep Fleet credentials private, monitor the host and use OS resource
-controls or a bounded profile if needed. Per-Fleet resource budgets are a
-follow-up, not part of the requested call-quota exemption.
+capacity. Keep Fleet credentials private and monitor actual host capacity; use
+OS-enforced process/CPU/RAM/disk controls where appropriate. Resource safety
+must not be implemented as a renamed cumulative usage quota.
 
 This option also does
 not configure separately launched third-party MCP/plugin runtimes or the

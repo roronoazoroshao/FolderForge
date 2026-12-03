@@ -20,8 +20,9 @@ hard-deny/containment checks pass, it bypasses `policy.requireApproval`, HIGH an
 CRITICAL approval gates, policy-as-code `approval`, and session approvals.
 Policy-as-code `deny`, blocked commands, path/workspace boundaries, denied globs,
 Capsule containment, admin-only authorization, OAuth/scope checks, audit, and
-rate limits remain enforced, except the scoped terminal call-quota exemption
-for authenticated managed trusted-host `danger` Fleets. The legacy `allowCriticalInDanger` setting is read
+genuine resource/protocol/integrity protections remain enforced. The P0 source
+contract retires artificial usage controls across profiles, not only authenticated
+managed trusted-host `danger` Fleets. The legacy `allowCriticalInDanger` setting is read
 for compatibility but has no effect; `--dangerously-allow-critical` is a
 deprecated no-op.
 
@@ -121,8 +122,8 @@ practical, and the smallest mount/network contract. See [Sandboxing](sandbox.md)
 ## Artifact integrity and privacy
 
 Artifact objects are stored beneath `.folderforge/artifacts` under full SHA-256
-identities with atomic mode-`0600` metadata and object writes, directory quotas,
-and integrity verification on read. The directory is gitignored. Screenshots can
+identities with atomic mode-`0600` metadata and object writes, per-object payload
+protection, and integrity verification on read. The directory is gitignored. Screenshots can
 still be returned inline to the active MCP client; storing an artifact does not
 redact visual content or make it safe to publish. Treat artifacts as project data,
 delete sensitive evidence deliberately, and do not attach unreviewed artifacts to
@@ -300,7 +301,7 @@ with no token available is a startup error.
 
 ## Audit
 
-Every new call, denial, approval, rate-limit decision, and terminal outcome is
+Every new call, denial, approval, and terminal outcome is
 persisted as a versioned hash-chained envelope in
 `<project>/.folderforge/audit/audit.v2.jsonl` and kept as the original event in a
 500-entry ring buffer for `audit_recent` and the dashboard `/audit` endpoint.

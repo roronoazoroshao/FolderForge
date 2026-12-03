@@ -15,8 +15,6 @@ function client(mode, extraArgs = [], options = {}) {
     requestTimeoutMs: options.requestTimeoutMs ?? 500,
     heartbeatIntervalMs: options.heartbeatIntervalMs ?? 0,
     heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 200,
-    maxCatalogPages: options.maxCatalogPages ?? 20,
-    maxCatalogTools: options.maxCatalogTools ?? 1000,
     maxJsonRpcMessageBytes: options.maxJsonRpcMessageBytes ?? 1024 * 1024,
     maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? 1024 * 1024,
     maxPendingRequests: options.maxPendingRequests ?? 32,

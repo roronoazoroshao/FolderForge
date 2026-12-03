@@ -16,7 +16,7 @@ records audit events. Each tool declares a default risk level in
 
 `danger` bypasses all manual approval sources: `policy.requireApproval`, HIGH and
 CRITICAL gates, policy-as-code `approval`, and session approvals. Explicit denies,
-authorization, workspace/path containment, audit, and rate limits still apply.
+authorization, workspace/path containment, audit, and resource/protocol safety still apply.
 The legacy `allowCriticalInDanger` setting is accepted only for compatibility and
 has no effect.
 
@@ -181,7 +181,7 @@ are admin-only. Import and quarantine never enable code. See
 
 Facade dispatch uses dynamic per-call classification before OAuth and policy. A
 selected sub-tool contributes its own identity, risk, mutation flag, approval
-arguments, quota key, and audit identity to one governance pipeline; the generic
+arguments and audit identity to one governance pipeline; the generic
 `call_tool` envelope is not evaluated as a second operation. Core/common tools and
 stable wrappers remain direct tools, while facade mode is reserved for large,
 dynamic, plugin-owned, or long-tail catalogs. See
@@ -209,7 +209,7 @@ queries are LOW; writes/migrations are HIGH.
 | Preset | Groups | Notes |
 | --- | --- | --- |
 | `vibe` | workspace, workflow, agent, file, search, terminal, process, git, code, build | Full coding and governed-workflow surface (**71 tools** in the audited working tree). |
-| `vibe-lite` | workflow, agent, file, search, code, terminal, build, git, process, browser | Folder-scoped and hard-capped to **50 tools**. The complete workflow, agent, browser, and process-lifecycle groups are pinned; lower-level/default-disabled primitives are trimmed before cap resolution. Explicit `--tools-enable` names are retained. This is the only preset that does not force-add the workspace group. |
+| `vibe-lite` | workflow, agent, file, search, code, terminal, build, git, process, browser | Folder-scoped selected groups and workspace recovery entry points, with no fixed count cap or silent trimming. Explicit tool enables/disables and authorization still apply. |
 | `readonly` | workspace, workflow, agent, file, search, code | Exploration-oriented surface (**42 tools**); mutating calls are still denied by readonly policy rather than by group membership alone. |
 | `full` | all native groups, including plugin, artifact, distributed, marketplace, and game | Explicit opt-in to the full native surface (**304 tools** served over `tools/list` in the audited 2.8.2 tree; the registry holds 329 entries at startup, including 25 admin-only tools). Dynamic child/plugin tools may add to this count. |
 

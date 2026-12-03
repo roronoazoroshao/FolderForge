@@ -69,8 +69,8 @@ Remote tunnels still require their separate authenticated configuration.
 An opt-in, loopback-only authenticated multi-project gateway accepts an owner
 manifest and launches a separate bounded MCP worker for each authorized project.
 Clients select a project during initialization. Ambiguous requests fail closed.
-Optional F15 admission enforces separate project rate/concurrency budgets,
-fair bounded waiting queues, and a retained global flood cap.
+Optional F15 admission schedules concurrent project operations fairly, with
+bounded in-flight workers and queues for resource safety, not cumulative usage.
 The existing tunnel target and OS permissions are **not** changed by this
 command. See [the gateway guide](docs/multi-project-gateway.md).
 
@@ -217,12 +217,15 @@ to bypass this guard. A live or unidentified prior process, or a lost PID,
 can still yield `FLEET_PROFILE_STOP_UNVERIFIED`; verify termination before
 retrying.
 
-Authenticated trusted-host `danger` Fleet terminal calls (`shell_exec` and
-`process_start`) have no per-window or daily call quota. Other tools and other
-runtime profiles retain their configured rate limits. Hard command denies,
-policy, authentication, audit and OS permissions remain in force. For longer
-commands use `process_start` or an explicit `shell_exec.timeoutMs`; output and
+Free, Unlimited, Full Access is the P0 source contract across **all** profiles:
+FolderForge does not meter authorized tool calls or cap total project, Fleet,
+artifact or tool inventories. The upgrade retires old usage-control settings
+without deleting existing user data. Hard command denies, policy, authentication,
+audit and OS permissions remain in force. For longer commands use
+`process_start` or an explicit `shell_exec.timeoutMs`; output, protocol and
 process safety bounds still apply. Restart existing Fleet children after upgrading.
+See [Goal Map](docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) and the exact
+P0 integration receipt before claiming the contract is shipped.
 
 **Reconnect recovery (lease fencing + orphan reaping):** every fleet/tunnel
 start mints a fresh lease id, plane shutdown (SIGTERM/SIGINT or `control stop`)
@@ -397,8 +400,8 @@ FolderForge treats the agent as capable but not fully trusted.
 
 `--policy danger` bypasses all manual approval requirements for authorized tools,
 including HIGH and CRITICAL calls. Explicit denies, destructive-command blocks,
-workspace/path/Capsule containment, authorization, audit, and rate limits remain
-enforced. `--dangerously-allow-critical` is retained only as a deprecated no-op.
+workspace/path/Capsule containment, authorization, audit, and genuine resource
+and protocol safety protections remain enforced. `--dangerously-allow-critical` is retained only as a deprecated no-op.
 Read [Security](SECURITY.md) and the [technical security model](docs/security.md)
 before exposing FolderForge beyond a trusted local machine.
 
@@ -465,7 +468,9 @@ to `X-API-Key`. For ChatGPT/Auth0 and external authorization-server setup, use:
 
 ## Tool surface
 
-Clients with a tool-count limit can select a preset:
+Clients imposing their own tool-count limit can select a preset or the adaptive
+surface. FolderForge presets select groups for relevance and policy, not a
+fixed number of tools:
 
 ```bash
 folderforge --project . --stdio --tools-preset vibe

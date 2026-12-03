@@ -162,8 +162,6 @@ export interface FleetManagerOptions {
   onExit?: FleetExitSubscribe;
   /** Entrypoint of the built runtime; defaults to <dist>/main.js. */
   mainJs?: string;
-  /** Hard cap on provisioned instances (operator-controlled, not agent-set). */
-  maxFleet?: number;
   portRange?: { start: number; end: number };
   /** Minimum delay between automatic restarts of the same instance. */
   autoRestartCooldownMs?: number;
@@ -184,10 +182,7 @@ export const FLEET_TOOLS_PRESETS = ['vibe', 'vibe-lite', 'readonly', 'full', 'go
 export const FLEET_POLICY_MODES = ['readonly', 'safe', 'dev', 'danger'] as const;
 export const FLEET_AUTH_MODES = ['none', 'token', 'api-key', 'oauth'] as const;
 
-/** No default fleet cap — operators can still set one via the maxFleet option. */
-const DEFAULT_MAX_FLEET = Number.POSITIVE_INFINITY;
 const DEFAULT_PORT_START = 7410;
-const DEFAULT_PORT_END = 7499;
 const OPENAI_TUNNEL_ID_RE = /^tunnel_[0-9a-f]{32}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const EADDRINUSE_RE = /EADDRINUSE|address already in use/i;
@@ -409,9 +404,7 @@ export class FleetManager {
   private readonly statePath: string;
   private readonly fleetDir: string;
   private readonly mainJs: string;
-  private readonly maxFleet: number;
-  private readonly portStart: number;
-  private readonly portEnd: number;
+  private readonly portRange: FleetManagerOptions['portRange'];
   private readonly spawnFn: FleetSpawner | undefined;
   private readonly stopFn: FleetSessionStopper | undefined;
   private readonly readFn: FleetLogReader | undefined;
@@ -440,9 +433,7 @@ export class FleetManager {
     this.statePath = resolve(stateDir, 'fleet.json');
     this.fleetDir = resolve(stateDir, 'fleet');
     this.mainJs = options.mainJs ?? resolve(dirname(fileURLToPath(import.meta.url)), '..', 'main.js');
-    this.maxFleet = options.maxFleet ?? DEFAULT_MAX_FLEET;
-    this.portStart = options.portRange?.start ?? DEFAULT_PORT_START;
-    this.portEnd = options.portRange?.end ?? DEFAULT_PORT_END;
+    this.portRange = options.portRange;
     this.spawnFn = options.spawn;
     this.stopFn = options.stopSession;
     this.readFn = options.readSession;
@@ -758,9 +749,6 @@ export class FleetManager {
     }
     if (this.instances.some((instance) => instance.projectPath === projectPath)) {
       throw new Error(`Folder already provisioned: ${projectPath}`);
-    }
-    if (this.instances.length >= this.maxFleet) {
-      throw new Error(`Fleet cap reached (${this.maxFleet} instances). Destroy one first.`);
     }
     const port = input.port ?? this.allocatePort();
     this.assertPort(port);
@@ -1766,10 +1754,17 @@ export class FleetManager {
 
   private allocatePort(): number {
     const used = new Set(this.instances.map((instance) => instance.port));
-    for (let port = this.portStart; port <= this.portEnd; port += 1) {
-      if (!used.has(port)) return port;
+    // Preserve the familiar automatic starting port, then use the remaining
+    // unprivileged TCP port space rather than imposing an instance-count cap.
+    const ranges = this.portRange
+      ? [this.portRange]
+      : [{ start: DEFAULT_PORT_START, end: 65535 }, { start: 1024, end: DEFAULT_PORT_START - 1 }];
+    for (const range of ranges) {
+      for (let port = range.start; port <= range.end; port += 1) {
+        if (!used.has(port)) return port;
+      }
     }
-    throw new Error(`No free fleet port in range ${this.portStart}-${this.portEnd}.`);
+    throw new Error('No unassigned fleet port in the configured allocation range.');
   }
 
   private assertPort(port: number): void {

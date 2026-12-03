@@ -96,7 +96,7 @@ checkpoint; explicit `workflow_cancel` makes it terminal.
 ## Approval and resume
 
 Every child step calls `registry.call`, so its native risk, policy, approval,
-rate-limit, and audit semantics remain intact. When a child returns an
+and audit semantics remain intact. When a child returns an
 `approvalId`, the workflow becomes `paused` and the step becomes
 `awaiting_approval`.
 
@@ -129,9 +129,8 @@ integrity/reproducibility identifier, not a cryptographic signature.
 
 The `workflow` group is included in `vibe`, `vibe-lite`, `readonly`, `full`, and
 `godot`. Policy still denies mutating lifecycle calls in modes that do not allow
-them. `vibe-lite` pins all seven workflow tools, all five agent tools, all fifteen
-browser wrappers, and process lifecycle tools in a 50-tool surface. Lower-priority
-primitives are trimmed deterministically before pinned groups.
+them. `vibe-lite` exposes selected workflow, agent, browser and process lifecycle
+groups without fixed-count trimming; explicit owner tool selections still apply.
 
 ## Live acceptance
 

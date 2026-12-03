@@ -39,7 +39,6 @@ async function startHarness(trustedHost = false, token?: string, prepare?: (root
   const root = mkdtempSync(join(tmpdir(), 'folderforge-dashboard-fleet-'));
   prepare?.(root);
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   if (trustedHost) config.terminal.sandbox = { mode: 'process', requireInDanger: false };
   const container = new Container(config);

@@ -90,23 +90,28 @@ describe('FleetManager', () => {
     expect(() => fleet.create({ projectPath: join(root, 'missing') })).toThrow(/Not a project folder/);
   });
 
-  it('enforces the operator-configured fleet cap', () => {
+  it('ignores obsolete fleet-count settings and preserves provisioned instances on reload', () => {
     const { root, project } = fixture();
-    const fleet = new FleetManager(root, { maxFleet: 1 });
-    fleet.create({ projectPath: project });
+    const legacyOptions = { maxFleet: 1, now: Date.now };
+    const fleet = new FleetManager(root, legacyOptions);
+    const first = fleet.create({ projectPath: project }).instance;
     const extra = join(root, 'project-b');
     mkdirSync(extra);
-    expect(() => fleet.create({ projectPath: extra })).toThrow(/cap/);
+    const second = fleet.create({ projectPath: extra }).instance;
+    const reloaded = new FleetManager(root, legacyOptions);
+    expect(reloaded.get(first.id).projectPath).toBe(project);
+    expect(reloaded.get(second.id).projectPath).toBe(extra);
   });
 
-  it('has no default fleet cap — operators may still set one', () => {
+  it('continues allocating ports beyond the legacy default 90-instance range', () => {
     const { root } = fixture();
     const fleet = new FleetManager(root);
-    for (let index = 0; index < 9; index += 1) {
+    for (let index = 0; index < 91; index += 1) {
       const dir = join(root, `p${index}`);
       mkdirSync(dir);
-      expect(() => fleet.create({ projectPath: dir, port: 7410 + index })).not.toThrow();
+      expect(fleet.create({ projectPath: dir }).instance.port).toBe(7410 + index);
     }
+    expect(new FleetManager(root).list()).toHaveLength(91);
   });
 
   it('starts and stops instances through the injected process spawner', () => {

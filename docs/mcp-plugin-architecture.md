@@ -7,7 +7,7 @@ servers.
 ## Goals
 
 - Let an AI agent explore, edit, run, test, and review a project through MCP.
-- Keep policy, approval, rate limiting, and audit enforcement in one parent
+- Keep policy, approval, and audit enforcement in one parent
   runtime.
 - Support small direct integrations and very large child servers without
   exhausting client tool limits.
@@ -24,7 +24,7 @@ AI client
    v
 FolderForge transport
    v
-ToolRegistry -> policy -> approval -> rate limit -> audit
+ToolRegistry -> policy -> approval -> handler -> audit
    |
    +-- native tool handler
    |
@@ -61,10 +61,10 @@ Large servers can set `facade: true`. FolderForge advertises two tools instead o
 hundreds: a searchable catalog and a governed dispatcher. Risk and audit identity
 are resolved per sub-tool, not at the generic dispatcher level.
 
-The dispatcher is classified before OAuth, policy, approval, rate limiting, and
+The dispatcher is classified before OAuth, policy, approval, and
 audit. The selected sub-tool therefore crosses exactly one governance pipeline.
 A LOW read-only sub-tool remains usable in `readonly`; a mutating or HIGH/CRITICAL
-sub-tool keeps its own restrictions, approval fingerprint, quota key, and audit
+sub-tool keeps its own restrictions, approval fingerprint and audit
 identity.
 
 ## Hybrid exposure policy
@@ -81,8 +81,8 @@ FolderForge deliberately does not force every integration into one shape:
 As a maintainer guideline rather than a protocol guarantee, catalogs around
 1-20 operations normally stay flat, 21-40 require a deliberate usability/tool-
 budget review, and catalogs above roughly 40 or with dynamic membership normally
-use a facade. The default client-facing presets remain curated and capped; the
-`full` preset is explicit opt-in.
+use a facade. Client-facing presets remain curated by capabilities, not numeric
+counts; the `full` preset exposes all granted supported capabilities.
 
 ## Result contract
 
@@ -118,12 +118,11 @@ permissions, compatibility ranges, lifecycle state, and per-operation risk. It
 compiles into the same `ToolDefinition` and child-adapter contracts rather than
 creating a second execution or governance path.
 
-## Tool-cap guarantees
+## Tool-surface guarantees
 
-`vibe-lite` is capped at 50 advertised tools. Its browser group is pinned during
-cap resolution so additions in earlier groups cannot silently evict UI-testing
-capabilities. The current preset also removes low-value tools until it naturally
-lands at 50.
+`vibe-lite` exposes its selected capability groups without a numeric cap or
+silent eviction of operations. Client-side slot constraints are addressed via
+explicit presets and complete paginated facade/adaptive discovery.
 
 ## Security boundaries
 
@@ -156,7 +155,7 @@ Milestone 1.9 adds a local package registry and hot lifecycle. Validated prepare
 
 ## Architecture progress and next slices
 
-1. **Done:** content-addressed local artifact storage with integrity, quotas, PNG comparison, and browser evidence.
+1. **Done:** content-addressed local artifact storage with integrity, per-object payload protection, PNG comparison, and browser evidence.
 2. **Done:** optional digest-pinned Docker/Podman isolation with bounded mounts, network, capabilities, processes, CPU, memory, and tmpfs.
 3. **Done:** coverage, property/fuzz, heartbeat stress, MCP Inspector, and immutable benchmark-result gates.
 4. **Done:** signed immutable marketplace entries, Ed25519 publishers/revocation, SBOM/provenance binding, quarantine scanning, moderation, and disabled installation.

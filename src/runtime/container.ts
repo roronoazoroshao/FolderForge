@@ -3,7 +3,6 @@ import type {
   ToolRoutingRegistry,
 } from '../core/types.js';
 import { PolicyEngine } from '../policy/policy-engine.js';
-import { RateLimiter } from '../policy/rate-limiter.js';
 import { AuditLog } from '../audit/audit-log.js';
 import { WorkspaceManager } from '../workspace/workspace-manager.js';
 import { ProcessManager } from '../managers/process-manager.js';
@@ -36,7 +35,6 @@ import { WorktreeManager } from '../isolation/worktree-manager.js';
 import { ProofPackManager } from '../proof/proof-pack-manager.js';
 import { MissionControlState } from '../operator/mission-control.js';
 import { RuntimeSettings } from '../operator/runtime-settings.js';
-import { RateLimitSettings } from '../operator/rate-limit-settings.js';
 import { VerificationManager } from '../verification/verification-manager.js';
 
 /**
@@ -45,7 +43,6 @@ import { VerificationManager } from '../verification/verification-manager.js';
 export class Container {
   readonly config: FolderForgeConfig;
   readonly policy: PolicyEngine;
-  readonly rateLimiter: RateLimiter;
   readonly audit: AuditLog;
   readonly workspace: WorkspaceManager;
   readonly processes: ProcessManager;
@@ -68,7 +65,6 @@ export class Container {
   readonly proofPacks: ProofPackManager;
   readonly missionControl: MissionControlState;
   readonly runtimeSettings: RuntimeSettings;
-  private dashboardRateLimitSettings?: RateLimitSettings;
   readonly verifications: VerificationManager;
   workspaceStartupError: string | null = null;
   /**
@@ -85,7 +81,6 @@ export class Container {
       this.policy,
     );
     this.verifications = new VerificationManager(config.workspace.defaultProject);
-    this.rateLimiter = new RateLimiter(config.rateLimit);
     this.workspace = new WorkspaceManager(config.workspace.allowedDirectories);
     this.audit = new AuditLog(config.workspace.defaultProject, config.audit);
     this.isolation = new WorktreeManager(
@@ -186,15 +181,6 @@ export class Container {
         );
       }
     }
-  }
-
-  /** Activate persisted operator quota only for an actual Dashboard, never for
-   * dashboardless MCP/Fleet children that happen to share a project directory. */
-  get rateLimitSettings(): RateLimitSettings {
-    this.dashboardRateLimitSettings ??= new RateLimitSettings(
-      this.config.workspace.defaultProject, this.config,
-    );
-    return this.dashboardRateLimitSettings;
   }
 
   /** Lazy macOS/Linux on-host consent; agent workspaces cannot access grant state. */

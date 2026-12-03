@@ -5,7 +5,7 @@ export type AuditEventType =
   | "tool_error"
   | "policy_deny"
   | "policy_change"
-  | "rate_limited"
+  | "rate_limited" // Read compatibility for pre-retirement audit history only.
   | "approval_request"
   | "approval_resolved"
   | "workspace_activate"

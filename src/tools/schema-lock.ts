@@ -272,7 +272,6 @@ export const FROZEN_TOOLS: readonly FrozenTool[] = [
   // --- policy / audit / approvals ---
   { name: 'policy_get', mutates: false, risk: 'LOW' },
   { name: 'policy_explain', mutates: false, risk: 'LOW' },
-  { name: 'policy_ratelimits', mutates: false, risk: 'LOW' },
   { name: 'policy_set_mode', mutates: true, risk: 'MEDIUM' },
   { name: 'audit_recent', mutates: false, risk: 'LOW' },
   // NOTE: audit_export and approval_request are not in TOOL_RISK, so they fall

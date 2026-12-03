@@ -212,24 +212,6 @@ export interface GitConfig {
 }
 
 /**
- * Per-tool rate limiting and quotas. A sliding window of `windowMs` bounds how
- * many times a tool may run (`maxCalls`); `dailyQuota` caps total calls per
- * 24h. `overrides` lets a specific tool relax or tighten the defaults. Set
- * `enabled: false` to disable enforcement entirely.
- */
-export interface RateLimitRule {
-  maxCalls: number;
-  windowMs: number;
-  dailyQuota?: number;
-}
-
-export interface RateLimitConfig {
-  enabled: boolean;
-  default: RateLimitRule;
-  overrides: Record<string, RateLimitRule>;
-}
-
-/**
  * Secret-scanning configuration. Beyond the built-in regex rules, an
  * entropy-based detector can flag high-entropy tokens that don't match a known
  * pattern (e.g. bespoke API keys). `minEntropy` is bits/char (Shannon) and
@@ -362,7 +344,6 @@ export interface FolderForgeConfig {
   capsule: CapsuleConfig;
   terminal: TerminalConfig;
   git: GitConfig;
-  rateLimit: RateLimitConfig;
   secretScan: SecretScanConfig;
   adapters: AdaptersConfig;
   tools?: ToolsConfig;
@@ -390,7 +371,7 @@ export interface ToolAnnotations {
 }
 
 export interface ToolCallClassification {
-  /** Effective policy/audit/rate-limit identity for this invocation. */
+  /** Effective policy/audit identity for this invocation. */
   name: string;
   /** Effective risk after inspecting the concrete call arguments. */
   risk: RiskLevel;

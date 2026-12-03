@@ -1,0 +1,67 @@
+# TEMPORARY, TASK-BRANCH-ONLY diagnostic; never merge this workflow.
+# The required .github/workflows/ci.yml pixel and compatibility checks stay unchanged.
+name: P0 visual baseline regeneration (diagnostic)
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  regenerate:
+    if: github.head_ref == 'fix/p0-remove-artificial-limits'
+    name: Generate and recheck canonical screenshots
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /tmp/folderforge-ci-chromium
+      FF_VISUAL_REQUIRE_BROWSER: '1'
+      FF_VISUAL_SNAPSHOTS: '1'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install exact lockfile dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --prefix packages/mission-control --ignore-scripts
+      - name: Build actual SPA and runtime
+        run: |
+          npm run build:adapter-godot
+          npm run build:mission-control
+          test -s packages/mission-control/dist/index.html
+      - name: Install lockfile Playwright Chromium and system dependencies
+        run: node node_modules/playwright-core/cli.js install --with-deps chromium
+      - name: Intentionally regenerate reviewed visual baselines
+        id: regenerate
+        env:
+          FF_VISUAL_UPDATE: '1'
+        run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
+      - name: Strict comparison against freshly generated baselines
+        env:
+          FF_VISUAL_UPDATE: '0'
+        run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
+      - name: Preserve generated baseline screenshots
+        if: always() && steps.regenerate.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: p0-canonical-visual-baselines-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 3
+          path: tests/visual/baselines/*.png
+      - name: Preserve actual strict pixel failure screenshots, if any
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: p0-visual-strict-diff-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 3
+          path: /tmp/ff-visual-*/*.png

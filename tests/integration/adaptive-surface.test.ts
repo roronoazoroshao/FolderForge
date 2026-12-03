@@ -23,7 +23,6 @@ function fakeContainer(denyTools: string[] = [], events: Array<Record<string, un
         events.push(event);
       },
     },
-    rateLimiter: { hit: () => ({ allowed: true }) },
     policy: {
       evaluate: (name: string) =>
         denyTools.includes(name)
@@ -213,6 +212,46 @@ describe('adaptive surface — tool_manifest (unit)', () => {
     expect(unnamed.ok).toBe(false);
   });
 
+  it('describes more than 50 distinct tools in one request without exposing admin metadata', async () => {
+    const registry = new ToolRegistry(fakeContainer() as never);
+    const names = Array.from({ length: 65 }, (_, i) => 'extra_tool_' + i);
+    for (const name of names) registry.register(stubTool(name, 'test'));
+    registry.register(stubTool('private_admin_tool', 'test', { audience: 'admin' }));
+    registry.registerAll(buildGatewayTools(registry));
+    const requested = [...names, 'private_admin_tool'];
+    const batch = await registry.call('tool_manifest', { names: requested });
+    expect(batch.ok).toBe(true);
+    const page = batch.data as { manifests: Array<Record<string, unknown>>; nextOffset: number | null };
+    expect(page.manifests.map(manifest => manifest.name)).toEqual(requested);
+    expect(page.nextOffset).toBeNull();
+    expect(page.manifests.at(-1)).toEqual({ name: 'private_admin_tool', availability: 'unavailable' });
+  });
+
+  it('offers continuation for large metadata responses rather than dropping requested names', async () => {
+    const registry = new ToolRegistry(fakeContainer() as never);
+    const names = Array.from({ length: 8 }, (_, i) => 'large_tool_' + i);
+    for (const name of names) {
+      const tool = stubTool(name, 'test');
+      tool.description = 'x'.repeat(80_000);
+      registry.register(tool);
+    }
+    registry.registerAll(buildGatewayTools(registry));
+    const received: string[] = [];
+    let offset: number | null = 0;
+    while (offset !== null) {
+      const batch: Awaited<ReturnType<ToolRegistry['call']>> = await registry.call('tool_manifest', { names, offset });
+      expect(batch.ok, batch.error).toBe(true);
+      const page = batch.data as { manifests: Array<{ name: string }>; nextOffset: number | null };
+      expect(page.manifests.length).toBeGreaterThan(0);
+      expect(page.manifests.length).toBeLessThan(names.length);
+      received.push(...page.manifests.map(manifest => manifest.name));
+      if (page.nextOffset !== null) expect(page.nextOffset).toBeGreaterThan(offset);
+      offset = page.nextOffset;
+      expect(received.length).toBeLessThanOrEqual(names.length);
+    }
+    expect(received).toEqual(names);
+  });
+
   it('describes several tools in one batch call via names[]', async () => {
     const registry = new ToolRegistry(fakeContainer() as never);
     registry.register(stubTool('visible_tool', 'file'));
@@ -315,6 +354,14 @@ describe('adaptive surface over MCP', () => {
       );
       expect(names.length).toBeLessThanOrEqual(30);
       expect(adaptivePayload.length).toBeLessThan(fullPayload.length / 3);
+
+      const requested = registry.listAll().filter(tool => tool.audience === 'agent')
+        .slice(0, 65).map(tool => tool.name);
+      const manifest = await client.callTool({ name: 'tool_manifest', arguments: { names: requested } });
+      expect(manifest.isError).not.toBe(true);
+      expect(manifest.structuredContent).toMatchObject({ total: 65, nextOffset: null, truncated: false });
+      const manifestData = manifest.structuredContent as { manifests: Array<{ name: string }> };
+      expect(manifestData.manifests.map(item => item.name)).toEqual(requested);
 
       // Gateway dispatch over the wire: a read-only target passes the scope gate.
       const okCall = await client.callTool({

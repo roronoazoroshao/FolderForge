@@ -6,7 +6,7 @@
 
 FolderForge supplies **eyes, hands, senses, workspace and verification** for an independently chosen AI agent, especially an actual chat-web client. The brain remains external; FolderForge provides free, complete owner-authorized tools and an execution environment to code, test, use real applications, create and refine art/3D assets, and playtest/build games. Primary user: a developer/artist/solo maker with their own host. Independent multi-agent isolation is a separate capability, not a prerequisite for one trusted owner.
 
-**Product contract:** Apache-2.0; no FolderForge paywall, premium capability tier, usage charge or artificial per-window/day call quota in the owner-authorized Full Access profile. All installed, supported, granted tools are discoverable and usable without repeat routine approval. This is a target, not a claim that existing non-terminal quotas are gone. OS permissions, owner grant, hard policy boundaries, finite message/output sizes, managed long-running process controls, cancellation, resource capacity, audit and revocation remain enforced. Third-party model/adapter licensing, provider access and hardware cost are external. Resource or protocol exhaustion must be reported, not hidden behind an arbitrary commercial throttle.
+**Product contract — Free, Unlimited, Full Access:** Apache-2.0; no FolderForge paywall, premium capability tier, usage charge, usage budget, artificial count quota or inventory cardinality gate in any runtime profile. All installed, supported and granted tools are discoverable and usable under applicable owner/security policy. P0 removes the artificial limit mechanism, its configuration/API/UI and obsolete controls, not merely the default values or a special exemption. Inventory is discovery/management only; pagination must support enumeration of all authorized entries. Migrate old configuration safely without deleting projects or unrelated owner state. OS permissions, owner grant, hard policy boundaries, finite message/output sizes, managed long-running process controls, cancellation, actual resource capacity, audit and revocation remain enforced. Third-party model/adapter licensing, provider access and hardware cost are external. Resource or protocol exhaustion must be reported truthfully, not hidden behind a renamed quota. This is a product requirement pending P0 integration evidence.
 
 **Not in scope:** a built-in model/chatbot or mandatory AI reviewer; unconditional root, unsupported native apps, automatic credential extraction, guaranteed GPU, or claiming independent isolation for a shared UID or shared bearer.
 
@@ -108,7 +108,7 @@ Implementation must **reuse/converge**, not duplicate, existing ToolPrincipal, T
 
 - Each distinct agent slot binds authenticated principal → grant → capsule. **A chat/thread ID supplied by a client is untrusted** unless the platform provides a verifiable authenticated binding. Ten chat tabs sharing one OAuth bearer are one security identity until a supported independent binding is proven.
 - Same project across agents: separate writable clone/worktree/volume by default; a verified merge/review mechanism is required before sharing changes. `git worktree` separates working directories, **not OS permissions**.
-- Admission uses actual CPU/RAM/disk/process/port availability and optional enforceable owner-configured resource ceilings; queue or deny accurately when unsafe. Resource controls are not artificial call-count quotas. Long jobs use existing managed processes, cancellation and evidence.
+- Admission uses actual CPU/RAM/disk/process/port availability and optional enforceable owner-configured resource ceilings; queue or deny accurately when unsafe. Capacity protection must reflect concurrent resource exhaustion, actual resource availability or protocol/integrity needs, never cumulative call counts, artificial inventory cardinality, usage tier or a renamed quota. Long jobs use existing managed processes, cancellation and evidence.
 - Trusted-host direct mode is not an isolated principal boundary; independently authenticated slots need isolated mode for OS separation. Advanced host broker retains explicit TTL/allowlist/audit and cannot self-grant.
 
 ### 3.3 Observe/Act/Verify/Repair action semantics
@@ -158,7 +158,7 @@ Implementation must **reuse/converge**, not duplicate, existing ToolPrincipal, T
 | UA-AC16 | Host Broker cannot self-grant via child MCP, token or prompt; trusted-host not marketed as isolated | Security / C2/C8 |
 | UA-AC17 | Neutral OpenHands/native benchmark shows measured completion, elapsed time, setup steps and failures | Product / C7 |
 | UA-AC18 | Exact source+artifact+process, safe canary, backup/restore, capacity and rollback approved before prod | Operator / C8 |
-| UA-AC19 | Signed owner Full Access allows repeated authorized calls across installed/granted tool groups past legacy count limits, no FolderForge billing/premium gate; narrow/revoked scope, hard deny, cancellation and owner resource limits still enforced; diagnostics accurate | Policy / C3 |
+| UA-AC19 | After P0 source regression and integration proof, actual signed-owner external AI discovers and repeatedly uses all applicable installed/granted tool groups beyond legacy usage thresholds, without premium gates; narrow/revoked scope, hard deny, cancellation and actual resource constraints still enforced; diagnostics accurate | Policy / C3 |
 | UA-AC20 | Native/window-scoped computer use on real local/headless display; before/after images viewable, click/type changes expected window, wrong target denied; absent display unavailable | Desktop / C7 |
 | UA-AC21 | Real AI imports Blender GLB into Godot, verifies mesh/material, runs game, input changes asserted state, screenshot/debug evidence, supported export artifact | Game / C7 |
 | UA-AC22 | Real free/local 2D tool creates editable SVG/layered source, export image, re-open and change named element/layer, show revised preview; absent tool unavailable | Creative / C5 |
@@ -180,7 +180,7 @@ All 22 criteria require an actual verifier/fixture and evidence before they can 
 
 ## 7. Non-functional requirements / scope ceilings
 
-- No model/API credentials committed or logged. No FolderForge usage charge or artificial Full Access call quota. Owner sees real provider costs/limits and may configure explicit job/resource bounds; no infinite physical capacity claim.
+- No model/API credentials committed or logged. No FolderForge usage charge, artificial usage ceiling, inventory cap or billing-based feature restriction in any profile. Owner sees real provider costs/limits and may configure explicit job/resource bounds; no infinite physical capacity claim.
 - No mandatory choice of Docker vs Podman vs VM until OS/platform matrix and negative tests; sandbox adapter selected by available safe capability.
 - CLI/Web/API compatibility preserved; deprecate legacy tool behavior intentionally, never silently.
 - No speculative microservices/graph database/autonomous council mandatory for runtime.

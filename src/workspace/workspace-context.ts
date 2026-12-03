@@ -42,7 +42,7 @@ export class WorkspaceContextResolver {
   bind(instanceId: string, principal: ToolPrincipal): WorkspaceBinding {
     const current = this.current(instanceId, principal);
     const binding = Object.freeze({}) as WorkspaceBinding;
-    // Limit the age of the authentication binding independently of tool quotas.
+    // Limit the age of the authentication binding to keep authority fresh.
     this.#bindings.set(binding, { ...current, expiresAt: this.now() + 300_000 });
     return binding;
   }

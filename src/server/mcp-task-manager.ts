@@ -18,7 +18,6 @@ const MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_POLL_MS = 1000;
 const MIN_POLL_MS = 250;
 const MAX_POLL_MS = 5000;
-const MAX_TASKS = 1000;
 const PAGE_SIZE = 50;
 const MAX_RESULT_BYTES = 1024 * 1024;
 const MAX_STATUS_MESSAGE = 1000;
@@ -93,9 +92,6 @@ export class McpTaskManager {
 
   async createToolTask(options: CreateToolTaskOptions): Promise<Task> {
     this.cleanupExpired();
-    if (this.records.size >= MAX_TASKS) {
-      throw new Error(`MCP task limit reached (${MAX_TASKS}); remove or wait for expired tasks.`);
-    }
     const definition = options.registry.get(options.tool);
     if (!definition || definition.audience !== 'agent') {
       throw new Error(`Unknown or unavailable agent tool: ${options.tool}`);

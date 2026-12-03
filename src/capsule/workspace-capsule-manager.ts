@@ -26,8 +26,6 @@ export type CapsuleNetworkPolicy = 'none' | 'restricted';
 export type ClientCompatibilityProfile = 'chatgpt' | 'claude' | 'generic';
 
 export interface CapsuleLimits {
-  maxCalls: number;
-  maxMutations: number;
   maxFilesPerCall: number;
   maxCommandLength: number;
 }
@@ -52,6 +50,7 @@ export interface WorkspaceCapsule {
   limits: CapsuleLimits;
   evidenceDestination: string;
   clientCompatibility: ClientCompatibilityProfile;
+  /** Observational counters only; never a condition of authorization. */
   usage: {
     calls: number;
     mutations: number;
@@ -95,22 +94,22 @@ const PROFILE_DEFAULTS: Record<PermissionProfile, {
   observe: {
     isolation: 'direct',
     networkPolicy: 'none',
-    limits: { maxCalls: 500, maxMutations: 0, maxFilesPerCall: 25, maxCommandLength: 0 },
+    limits: { maxFilesPerCall: 25, maxCommandLength: 0 },
   },
   propose: {
     isolation: 'worktree',
     networkPolicy: 'none',
-    limits: { maxCalls: 1_500, maxMutations: 300, maxFilesPerCall: 50, maxCommandLength: 2_000 },
+    limits: { maxFilesPerCall: 50, maxCommandLength: 2_000 },
   },
   develop: {
     isolation: 'checkpoint',
     networkPolicy: 'restricted',
-    limits: { maxCalls: 3_000, maxMutations: 1_000, maxFilesPerCall: 100, maxCommandLength: 8_000 },
+    limits: { maxFilesPerCall: 100, maxCommandLength: 8_000 },
   },
   autopilot: {
     isolation: 'worktree',
     networkPolicy: 'restricted',
-    limits: { maxCalls: 5_000, maxMutations: 2_000, maxFilesPerCall: 150, maxCommandLength: 8_000 },
+    limits: { maxFilesPerCall: 150, maxCommandLength: 8_000 },
   },
 };
 
@@ -203,14 +202,14 @@ export class WorkspaceCapsuleManager {
     if (!['chatgpt', 'claude', 'generic'].includes(clientCompatibility)) {
       throw new Error(`Unknown client compatibility profile: ${String(clientCompatibility)}`);
     }
-    const limits = { ...defaults.limits, ...(input.limits ?? {}) };
+    const limits: CapsuleLimits = {
+      maxFilesPerCall: input.limits?.maxFilesPerCall ?? defaults.limits.maxFilesPerCall,
+      maxCommandLength: input.limits?.maxCommandLength ?? defaults.limits.maxCommandLength,
+    };
     for (const [name, value] of Object.entries(limits)) {
       if (!Number.isInteger(value) || value < 0) {
         throw new Error(`limits.${name} must be a non-negative integer.`);
       }
-    }
-    if (input.profile === 'observe' && limits.maxMutations !== 0) {
-      throw new Error('Observe capsules must have maxMutations=0.');
     }
     const createdAt = new Date();
     const capsule: WorkspaceCapsule = {
@@ -332,12 +331,6 @@ export class WorkspaceCapsuleManager {
         reason: 'Autopilot capsules cannot execute CRITICAL operations.',
       };
     }
-    if (capsule.usage.calls >= capsule.limits.maxCalls) {
-      return { kind: 'deny', capsule, reason: 'Capsule call budget exhausted.' };
-    }
-    if (call.mutates && capsule.usage.mutations >= capsule.limits.maxMutations) {
-      return { kind: 'deny', capsule, reason: 'Capsule mutation budget exhausted.' };
-    }
     const referencedPaths = [...new Set(pathLikeValues(call.args))];
     const capsuleRoot = canonicalCandidatePath(capsule.workspaceRoot);
     for (const value of referencedPaths) {
@@ -406,14 +399,13 @@ export class WorkspaceCapsuleManager {
   reserve(id: string, mutates: boolean): WorkspaceCapsule {
     const capsule = this.capsules.get(id);
     if (!capsule) throw new Error(`Capsule not found: ${id}`);
-    if (capsule.usage.calls >= capsule.limits.maxCalls) {
-      throw new Error('Capsule call budget exhausted.');
-    }
-    if (mutates && capsule.usage.mutations >= capsule.limits.maxMutations) {
-      throw new Error('Capsule mutation budget exhausted.');
-    }
-    capsule.usage.calls += 1;
-    if (mutates) capsule.usage.mutations += 1;
+    // Recheck the authorization state after asynchronous policy/approval steps.
+    if (capsule.revokedAt) throw new Error('Workspace Capsule has been revoked.');
+    if (Date.parse(capsule.expiresAt) <= Date.now()) throw new Error('Workspace Capsule has expired.');
+    if (capsule.profile === 'observe' && mutates) throw new Error('Observe profile blocks all mutations.');
+    // Telemetry cannot exhaust authority, even if a counter reaches numeric precision.
+    capsule.usage.calls = Math.min(Number.MAX_SAFE_INTEGER, capsule.usage.calls + 1);
+    if (mutates) capsule.usage.mutations = Math.min(Number.MAX_SAFE_INTEGER, capsule.usage.mutations + 1);
     capsule.usage.lastUsedAt = new Date().toISOString();
     this.persist();
     return cloneCapsule(capsule);
@@ -544,17 +536,16 @@ export class WorkspaceCapsuleManager {
       throw new Error('Capsule revocation timestamp is invalid.');
     }
     if (!capsule.limits || typeof capsule.limits !== 'object') throw new Error('Capsule limits are invalid.');
-    for (const [name, limit] of Object.entries(capsule.limits)) {
-      if (!nonNegativeInteger(limit)) throw new Error(`Capsule limit ${name} is invalid.`);
+    const { maxFilesPerCall, maxCommandLength } = capsule.limits;
+    if (!nonNegativeInteger(maxFilesPerCall) || !nonNegativeInteger(maxCommandLength)) {
+      throw new Error('Capsule per-call limits are invalid.');
     }
-    if (capsule.profile === 'observe' && capsule.limits.maxMutations !== 0) {
-      throw new Error('Observe capsule mutation limit is invalid.');
-    }
+    // The existing on-disk digest has already been checked. Preserve the grant,
+    // security limits, and usage history; retire the legacy lifetime quota keys.
+    // The normalized record is written by the next authorized store mutation.
+    capsule.limits = { maxFilesPerCall, maxCommandLength };
     if (!capsule.usage || !nonNegativeInteger(capsule.usage.calls) || !nonNegativeInteger(capsule.usage.mutations)) {
       throw new Error('Capsule usage counters are invalid.');
-    }
-    if (capsule.usage.calls > capsule.limits.maxCalls || capsule.usage.mutations > capsule.limits.maxMutations) {
-      throw new Error('Capsule usage exceeds its persisted limits.');
     }
     if (capsule.usage.lastUsedAt !== undefined && !validDate(capsule.usage.lastUsedAt)) {
       throw new Error('Capsule last-used timestamp is invalid.');

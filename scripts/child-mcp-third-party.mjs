@@ -695,8 +695,6 @@ async function runProfile(profile, packageInfo, installRoot, workRoot) {
     inheritEnv: false,
     requestTimeoutMs: 20_000,
     heartbeatIntervalMs: 0,
-    maxCatalogPages: 100,
-    maxCatalogTools: 10_000,
     maxPendingRequests: 64,
   });
   let evidence;

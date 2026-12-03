@@ -103,7 +103,6 @@ describe('MissionControlState', () => {
 
   it('keeps agents readonly while allowing audited dashboard containment', async () => {
     const config = defaultConfig(root);
-    config.rateLimit.enabled = false;
     const container = new Container(config);
     const registry = buildRegistry(container);
     const owner = {

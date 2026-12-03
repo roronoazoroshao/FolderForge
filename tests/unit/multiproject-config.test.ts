@@ -1,5 +1,5 @@
 import { describe, expect, it, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProjectGatewaySpec } from "../../src/multiproject/cli.js";
@@ -25,7 +25,7 @@ describe("F14 multi-project operator allowlist", () => {
     expect(resolved.projects).toEqual([{ id: "frontend", root: join(f.parent, "frontend") }]);
     expect(resolved.host).toBe("127.0.0.1");
     expect(resolved.port).toBe(7339);
-    expect(resolved.maxSessions).toBeUndefined();
+    expect(resolved).not.toHaveProperty("maxSessions");
     expect(resolved.token).toBe(token);
     expect(() => loadProjectGatewaySpec(f.configPath, {})).toThrow(/token/i);
     expect(() => loadProjectGatewaySpec(f.configPath, { FOLDERFORGE_MULTI_PROJECT_GATEWAY_TOKEN: "weak" })).toThrow(/token/i);
@@ -36,12 +36,19 @@ describe("F14 multi-project operator allowlist", () => {
     const manifest = {
       parentRoot: f.parent, port: 7339,
       projects: [{ id: "frontend", root: join(f.parent, "frontend") }],
+      maxWorkers: 4, maxSessions: 1,
       scheduling: { globalConcurrency: 2, perProjectConcurrency: 1,
-        maxRequestsPerProject: 5, maxRequestsGlobal: 15 },
+        maxRequestsPerProject: 1, maxRequestsGlobal: 1, rateWindowMs: 60000 },
     };
     const env = { FOLDERFORGE_MULTI_PROJECT_GATEWAY_TOKEN: token };
     writeFileSync(f.configPath, JSON.stringify(manifest));
-    expect(loadProjectGatewaySpec(f.configPath, env).scheduling).toEqual(manifest.scheduling);
+    const migrated = loadProjectGatewaySpec(f.configPath, env);
+    expect(migrated.scheduling).toEqual({ globalConcurrency: 2, perProjectConcurrency: 1 });
+    expect(migrated).not.toHaveProperty("maxSessions");
+    expect(migrated).not.toHaveProperty("maxWorkers");
+    expect(migrated.projects).toEqual(manifest.projects);
+    expect(readFileSync(f.configPath, "utf8")).toBe(JSON.stringify(manifest));
+
     writeFileSync(f.configPath, JSON.stringify({
       ...manifest, scheduling: { ...manifest.scheduling, undocumentedPermission: true },
     }));

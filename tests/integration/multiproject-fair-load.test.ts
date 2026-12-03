@@ -41,7 +41,6 @@ describe("F15 bounded fair multi-project HTTP load", () => {
       scheduling: {
         globalConcurrency: 4, perProjectConcurrency: 2,
         maxQueuedPerProject: 24, maxQueuedBytes: 1024 * 1024,
-        maxRequestsPerProject: 500, maxRequestsGlobal: 1500,
         queueTimeoutMs: 15000,
       },
     }, workerFactory);

@@ -26,7 +26,6 @@ function setup() {
   execFileSync('git', ['commit', '-m', 'initial'], { cwd: root });
   const config = defaultConfig(root);
   config.capsule.enforcement = 'remote';
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const registry = buildRegistry(container);
   return { root, container, registry };

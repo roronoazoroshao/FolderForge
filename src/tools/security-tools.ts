@@ -197,23 +197,6 @@ export function securityTools(): ToolDefinition[] {
       },
     }),
     defineTool({
-      name: 'policy_ratelimits',
-      description:
-        'Show per-tool rate-limit usage: configured window/quota and how many ' +
-        'calls have been used in the current window and rolling 24h.',
-      group: 'security',
-      mutates: false,
-      inputSchema: { type: 'object', properties: {} },
-      handler: async (_a, ctx) => ({
-        ok: true,
-        data: {
-          enabled: ctx.config.rateLimit.enabled,
-          default: ctx.config.rateLimit.default,
-          usage: ctx.container.rateLimiter.snapshot(),
-        },
-      }),
-    }),
-    defineTool({
       name: 'secret_scan',
       description: 'Scan a file or text for potential secrets.',
       group: 'security',

@@ -26,7 +26,6 @@ async function setup(authMode: 'api-key' | 'none' = 'api-key', withBroker = true
   const root = mkdtempSync(join(tmpdir(), 'ff-ssh-oneclick-'));
   roots.push(root);
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const project = join(root, 'workspace');
   mkdirSync(project);

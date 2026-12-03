@@ -23,12 +23,11 @@ export interface ProjectGatewayOptions {
   host: "127.0.0.1" | "::1";
   port: number;
   token: string;
+  /** Concurrent live worker process capacity, not an allowlist or usage cap. */
   maxWorkers?: number;
   sessionTtlMs?: number;
-  /** Hard-bounded gateway session affinity table (default 1024, maximum 4096). */
-  maxSessions?: number;
   maxBodyBytes?: number;
-  /** Independently bounded project queues and shared abuse limits. */
+  /** Independently bounded live concurrency and retained queue resources. */
   scheduling?: FairSchedulingOptions;
 }
 export interface ProjectGateway {
@@ -86,12 +85,12 @@ function validate(options: ProjectGatewayOptions): Map<string, ProjectSpec> {
   if (realpathSync(parent) !== parent || lstatSync(parent).isSymbolicLink()) {
     throw new Error("Parent root must be canonical and not a symlink");
   }
-  if (!options.projects.length || options.projects.length > 32) {
-    throw new Error("Project allowlist must contain between 1 and 32 entries");
+  if (!options.projects.length) {
+    throw new Error("Project allowlist must contain at least one entry");
   }
   if (options.maxWorkers !== undefined &&
-    (!Number.isInteger(options.maxWorkers) || options.maxWorkers < 1 || options.maxWorkers > 32)) {
-    throw new Error("Maximum workers must be between 1 and 32");
+    (!Number.isSafeInteger(options.maxWorkers) || options.maxWorkers < 1)) {
+    throw new Error("Concurrent worker capacity must be a positive safe integer");
   }
   const found = new Map<string, ProjectSpec>();
   const roots = new Set<string>();
@@ -127,17 +126,13 @@ export async function createProjectGateway(
   const maxWorkers = options.maxWorkers ?? 8;
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
   const sessionTtlMs = options.sessionTtlMs ?? 30 * 60_000;
-  const maxSessions = options.maxSessions ?? 1024;
-  if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 4096) {
-    throw new Error("Invalid MCP session capacity (1..4096)");
-  }
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1 || maxBodyBytes > 8 * 1024 * 1024) {
     throw new Error("Invalid request body limit");
   }
   if (!Number.isFinite(sessionTtlMs) || sessionTtlMs < 1000) {
     throw new Error("Invalid session lifetime");
   }
-  const scheduler = new FairProjectScheduler(options.scheduling, Date.now, projects.size);
+  const scheduler = new FairProjectScheduler(options.scheduling, projects.size);
   const workers = new Map<string, Promise<ProjectWorker>>();
   const sessions = new Map<string, SessionAffinity>();
   function pruneExpiredSessions(): void {
@@ -156,6 +151,10 @@ export async function createProjectGateway(
     }
     let worker = workers.get(project.id);
     if (worker) return worker;
+    // These are real, concurrently live processes. An apparently idle HTTP
+    // worker can still own managed background process trees, so reclaiming it
+    // automatically would risk destroying authorized work. Never evict it
+    // merely to make capacity for a different project.
     if (workers.size >= maxWorkers) throw new Error("worker_capacity");
     worker = Promise.resolve().then(() => startWorker(project)).then((ready) => {
       if (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65535 ||
@@ -238,7 +237,7 @@ export async function createProjectGateway(
       } catch (error) {
         if (res.destroyed) return;
         if (error instanceof AdmissionError) {
-          if (error.status === 429 || error.status === 503) res.setHeader("retry-after", "1");
+          if (error.status === 503) res.setHeader("retry-after", "1");
           json(res, error.status === 499 ? 503 : error.status, error.code);
         } else {
           json(res, 503, "admission_unavailable");
@@ -259,25 +258,6 @@ export async function createProjectGateway(
         chunks.push(bytes);
       }
       if (shuttingDown) { json(res, 503, "gateway_shutting_down"); return; }
-      // A well-formed new stateful initialize must not create unlimited
-      // session-affinity entries, nor launch a worker when at capacity.
-      if (req.method === "POST" && !sessionId && sessions.size >= maxSessions) {
-        pruneExpiredSessions();
-        if (sessions.size >= maxSessions) {
-          let method: unknown;
-          try {
-            const incoming = JSON.parse(Buffer.concat(chunks).toString("utf8")) as
-              { method?: unknown } | null;
-            method = incoming?.method;
-          } catch {
-            // Forward malformed JSON to the MCP worker's regular validator.
-          }
-          if (method === "initialize") {
-            json(res, 503, "session_capacity");
-            return;
-          }
-        }
-      }
       let worker: ProjectWorker;
       try {
         worker = await getWorker(project);
@@ -308,14 +288,6 @@ export async function createProjectGateway(
             workerResponse.destroy();
             json(res, 502, "invalid_worker_session");
             return;
-          }
-          if (!sessions.has(workerSessionId) && sessions.size >= maxSessions) {
-            pruneExpiredSessions();
-            if (sessions.size >= maxSessions) {
-              workerResponse.destroy();
-              json(res, 503, "session_capacity");
-              return;
-            }
           }
           sessions.set(workerSessionId, { projectId, expiresAt: Date.now() + sessionTtlMs });
         }
@@ -353,6 +325,12 @@ export async function createProjectGateway(
     server.close();
     throw error;
   }
+
+  // Expired session state is reclaimed even with no subsequent initialize.
+  // Affinity expiry and worker exit still invalidate old session IDs.
+  const sessionPruner = setInterval(pruneExpiredSessions, Math.min(sessionTtlMs, 60_000));
+  sessionPruner.unref();
+  server.once("close", () => clearInterval(sessionPruner));
 
   return {
     server,

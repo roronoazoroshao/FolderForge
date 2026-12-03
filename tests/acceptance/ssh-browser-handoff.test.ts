@@ -98,7 +98,6 @@ describe.skipIf(!required)(
       const root = mkdtempSync(join(tmpdir(), 'ff-real-owner-ui-'));
       roots.push(root);
       const config = defaultConfig(root);
-      config.rateLimit.enabled = false;
       const container = new Container(config);
       const project = join(root, 'project');
       mkdirSync(project);

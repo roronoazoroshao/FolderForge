@@ -20,7 +20,6 @@ Audit baseline `main@8c00b15` (2026-11-10). This is a source snapshot, **not a p
 | Dashboard SPA | `/app/`; UI routes to REST | Signed owner credential/SSH proof for privileged host flows; anonymous forwarding not authority | `src/dashboard/server.ts:950-1028,1240-1249` |
 | Fleet and host operator | `/fleet`, `/fleet/quickstart`, `/fleet/:id/one-click-trusted-host`, profile intents, auth/tunnel controls | Explicit signed owner/verified SSH, same-origin checks, scoped grant, audit | `src/dashboard/server.ts:950-1028,1789-1921,2556-2765` |
 | Isolation | `/isolations`, `/isolations/:id/{status,diff,apply,rollback,discard,reconcile,...}` depending handler | Governed mutation; reconcile/restore **fail closed** absent external kernel writer fence | `src/dashboard/server.ts:2504-2556`; `src/isolation/worktree-manager.ts:1289-1294` |
-| Configuration | `GET /operator/config`, `GET /operator/config/quota`, `POST /operator/config/validate` or `apply` | Read allowlist; write bounded parent `shell_exec` quota only; owner signed auth, freeze, revision and audit | `src/dashboard/server.ts:2899-2972`; `src/operator/rate-limit-settings.ts:184-225` |
 | Operational controls | `/status`, `/audit`, `/runtime/settings`, `/policy/mode`, `/mission-control/write-freeze` | Distinct read vs owner mutation handlers, not universally anonymous | `src/dashboard/server.ts:1346-1374,1701-1725,2491,2975-3040` |
 | Child integrations | Serena, Playwright, Desktop Commander, Godot | Adapter existence, child schema and bounded risk policy; no auto-trust | `src/runtime/config.ts:274-279`; `src/tools/adapter-tools.ts:38-50` |
 | Extension | VS Code Remote-SSH owner verification optional | Verified SSH broker and consent; not required for signed Dashboard owner flow | `src/operator/trusted-host-consent.ts:46-76`; `README.md:53-57` |
@@ -33,7 +32,7 @@ Audit baseline `main@8c00b15` (2026-11-10). This is a source snapshot, **not a p
 
 1. Tool metadata: `name`, `group`, `mutates`, `risk`, `audience`, `inputSchema` and optional `outputSchema` (`src/tools/registry.ts:64-101`). Read-only hints are metadata, **not** a permission grant (`src/tools/registry.ts:25-51`).
 2. Agent-facing list excludes admin audience even if the internal registry holds admin tools (`src/tools/registry.ts:262-275`).
-3. Invocation must pass principal, rate limit, policy decision/approval and audit (`src/tools/registry.ts:529-600`). High/critical tool annotations are not automatically sufficient consent.
+3. Invocation must pass principal, policy decision/approval and audit (`src/tools/registry.ts:529-600`). High/critical tool annotations are not automatically sufficient consent.
 4. Adaptive and facade dispatchers must classify **target** sub-operation before governance; avoid bypass by name substitution (`src/tools/adaptive-surface.ts:9-17`; `src/tools/adapter-tools.ts:29-35,121-126`).
 5. Request validation is **tool-specific**, not all schemas are complete OpenAPI documents. Use the cited source and tests before issuing high-risk parameters.
 

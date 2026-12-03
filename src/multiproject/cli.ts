@@ -8,7 +8,6 @@ interface Manifest {
   parentRoot: string;
   port: number;
   maxWorkers?: number;
-  maxSessions?: number;
   scheduling?: FairSchedulingOptions;
   projects: Array<{ id: string; root: string }>;
 }
@@ -49,8 +48,10 @@ export function loadProjectGatewaySpec(
   if ("host" in manifest) {
     throw new Error("Project gateway must remain loopback-only; host override refused");
   }
-  const allowed = new Set(["parentRoot", "port", "maxWorkers", "maxSessions", "projects", "scheduling"]);
+  const allowed = new Set(["parentRoot", "port", "maxWorkers", "projects", "scheduling"]);
   for (const key of Object.keys(manifest)) {
+    // Retired usage setting is inert; preserve the original owner file.
+    if (key === "maxSessions") continue;
     if (!allowed.has(key)) throw new Error("Unknown gateway configuration key: " + key);
   }
   if (typeof manifest.parentRoot !== "string" || !Array.isArray(manifest.projects) ||
@@ -65,16 +66,19 @@ export function loadProjectGatewaySpec(
       Array.isArray(manifest.scheduling)) throw new Error("Invalid scheduling policy");
     const limits = new Set([
       "globalConcurrency", "perProjectConcurrency", "maxQueuedPerProject",
-      "maxQueuedBytes", "queueTimeoutMs", "maxRequestsPerProject",
-      "maxRequestsGlobal", "rateWindowMs",
+      "maxQueuedBytes", "queueTimeoutMs",
     ]);
+    const migrated: Record<string, number> = {};
     for (const [key, value] of Object.entries(manifest.scheduling)) {
+      // Retire only the old usage-window controls. Unknown fields still fail closed.
+      if (key === "maxRequestsPerProject" || key === "maxRequestsGlobal" || key === "rateWindowMs") continue;
       if (!limits.has(key)) throw new Error("Unknown scheduling limit: " + key);
-      if (!Number.isSafeInteger(value) || (value as number) <= 0) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
         throw new Error("Invalid scheduling limit: " + key);
       }
+      migrated[key] = value;
     }
-    scheduling = manifest.scheduling;
+    scheduling = migrated;
     // Apply the exact same cross-field invariants as the request runtime.
     new FairProjectScheduler(scheduling);
   }
@@ -85,7 +89,6 @@ export function loadProjectGatewaySpec(
     port: manifest.port,
     token,
     ...(manifest.maxWorkers !== undefined ? { maxWorkers: manifest.maxWorkers } : {}),
-    ...(manifest.maxSessions !== undefined ? { maxSessions: manifest.maxSessions } : {}),
     ...(scheduling ? { scheduling } : {}),
   };
 }

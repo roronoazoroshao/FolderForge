@@ -187,9 +187,6 @@ export class McpResourceSubscriptions {
 
   async subscribe(uri: string): Promise<void> {
     if (!this.catalog.has(uri)) throw new Error(`Unknown resource URI: ${uri}`);
-    if (this.subscribed.size >= 32 && !this.subscribed.has(uri)) {
-      throw new Error('Resource subscription limit reached (32).');
-    }
     this.subscribed.set(uri, await this.catalog.fingerprint(uri));
     this.start();
   }

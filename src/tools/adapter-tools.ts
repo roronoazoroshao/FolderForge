@@ -248,7 +248,7 @@ function buildFacadeTools(container: Container, name: AdapterName): ToolDefiniti
     },
     // The public envelope is conservatively MEDIUM/mutating, but every concrete
     // call is reclassified before OAuth and governance. This keeps one pipeline:
-    // readonly, approval, rate limit, and audit all use the real sub-op contract.
+    // readonly, approval, and audit all use the real sub-op contract.
     group: `adapter:${name}`,
     mutates: true,
     risk: 'MEDIUM',

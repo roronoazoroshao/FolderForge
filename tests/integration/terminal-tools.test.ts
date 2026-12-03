@@ -17,7 +17,7 @@ describe('terminal tool diagnostics', () => {
 
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it.each(['token', 'oauth'] as const)('exempts authenticated %s trusted-host danger Fleet shell calls from call quotas, not other tools or hard denies', async (authMode) => {
+  it.each(['token', 'oauth'] as const)('runs authorized %s trusted-host danger Fleet terminal and other tool calls while preserving hard denies', async (authMode) => {
     const parentConfig = defaultConfig(root);
     parentConfig.terminal.sandbox = { mode: 'process', requireInDanger: false };
     const parent = new Container(parentConfig);
@@ -33,9 +33,6 @@ describe('terminal tool diagnostics', () => {
       } } : {}),
     });
     const config = loadConfig({ projectRoot: root, configPath: join(root, '.folderforge', 'fleet', `${instance.id}.yaml`) });
-    config.rateLimit.overrides.shell_exec = { maxCalls: 1, windowMs: 60_000, dailyQuota: 1 };
-    config.rateLimit.overrides.process_start = { maxCalls: 1, windowMs: 60_000, dailyQuota: 1 };
-    config.rateLimit.overrides.workspace_status = { maxCalls: 1, windowMs: 60_000 };
     const child = new Container(config);
     const registry = buildRegistry(child);
     const principal = {
@@ -59,16 +56,14 @@ describe('terminal tool diagnostics', () => {
         if (session.status === 'running') child.processes.kill(session.sessionId);
       }
     }
-    expect((await registry.call('workspace_status', {}, { principal })).ok).toBe(true);
-    expect((await registry.call('workspace_status', {}, { principal })).error).toMatch(/Rate limit/i);
+    for (let i = 0; i < 65; i++) {
+      expect((await registry.call('workspace_status', {}, { principal })).ok).toBe(true);
+    }
     const denied = await registry.call('shell_exec', { command: 'git push --force origin main' }, { principal });
     expect(denied.error).toMatch(/Blocked destructive command/i);
-    const anon = { id: 'agent:anonymous', role: 'agent' as const, authMode: 'none' as const };
-    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal: anon })).ok).toBe(true);
-    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal: anon })).error).toMatch(/Rate limit/i);
   });
 
-  it('keeps shell quotas on a standalone trusted-host danger runtime', async () => {
+  it('runs standalone trusted-host danger commands beyond the former call window', async () => {
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
     config.terminal.sandbox = { mode: 'process', requireInDanger: false };
@@ -76,18 +71,18 @@ describe('terminal tool diagnostics', () => {
     config.server.http.auth = { mode: 'token' };
     config.server.http.token = 'standalone-runtime-test-token';
     config.server.http.requireAuth = true;
-    config.rateLimit.overrides.shell_exec = { maxCalls: 1, windowMs: 60_000, dailyQuota: 1 };
     const registry = buildRegistry(new Container(config));
     const principal = { id: 'agent:standalone', role: 'agent' as const, authMode: 'token' as const };
-    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal })).ok).toBe(true);
-    expect((await registry.call('shell_exec', { command: 'echo bounded' }, { principal })).error).toMatch(/Rate limit/i);
+    for (let i = 0; i < 21; i++) {
+      const result = await registry.call('shell_exec', { command: 'echo allowed' }, { principal });
+      expect(result.ok, result.error).toBe(true);
+    }
   });
 
   it('preserves a useful primary error and structured output on non-zero exit', async () => {
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
     config.terminal.sandbox = { mode: 'process', requireInDanger: false };
-    config.rateLimit.enabled = false;
     const registry = buildRegistry(new Container(config));
 
     const script = join(root, 'exit-seven.cjs');
@@ -113,7 +108,6 @@ describe('terminal tool diagnostics', () => {
     config.policy.defaultMode = 'danger';
     config.terminal.sandbox = { mode: 'process', requireInDanger: false };
     config.terminal.shell = join(root, 'missing-shell') as typeof config.terminal.shell;
-    config.rateLimit.enabled = false;
     const registry = buildRegistry(new Container(config));
 
     const result = await registry.call('shell_exec', { command: 'echo unreachable' });
@@ -130,7 +124,6 @@ describe('terminal tool diagnostics', () => {
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
     config.terminal.sandbox = { mode: 'process', requireInDanger: false };
-    config.rateLimit.enabled = false;
     const registry = buildRegistry(new Container(config));
 
     // Unique argv0 marker: the backgrounded sleep is the orphaned grandchild

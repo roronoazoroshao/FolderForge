@@ -17,7 +17,6 @@ function setup(mode: 'readonly' | 'safe' | 'dev' | 'danger') {
   tempRoots.push(root);
   const config = defaultConfig(root);
   config.policy.defaultMode = mode;
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   container.policy.setMode(mode);
   const registry = buildRegistry(container);
@@ -143,7 +142,6 @@ describe('P0 authorization boundary', () => {
 
     const config = defaultConfig(root);
     config.policy.defaultMode = 'safe';
-    config.rateLimit.enabled = false;
     const container = new Container(config);
     container.policy.setMode('safe');
     const registry = buildRegistry(container);

@@ -77,7 +77,6 @@ describe('plugin lifecycle tools', () => {
     process.env.PLUGIN_SECRET = 'must-not-reach-plugin';
     const config = defaultConfig(root);
     config.policy.defaultMode = 'danger';
-    config.rateLimit.enabled = false;
     container = new Container(config);
     buildRegistry(container);
   });

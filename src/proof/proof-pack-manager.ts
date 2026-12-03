@@ -270,6 +270,7 @@ export class ProofPackManager {
           run.steps.some((step) => step.approvalId === approval.id),
       ),
       securityEvents: input.auditEvents.filter((event) =>
+        // Include retired throttling events from historical, immutable audit chains.
         ['policy_deny', 'approval_request', 'approval_resolved', 'rate_limited', 'tool_error'].includes(
           event.type,
         ),

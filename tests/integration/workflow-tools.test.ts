@@ -10,7 +10,6 @@ function setup(root: string) {
   const config = defaultConfig(root);
   config.policy.defaultMode = 'safe';
   config.policy.requireApproval = ['file_write'];
-  config.rateLimit.enabled = false;
   const container = new Container(config);
   const registry = buildRegistry(container);
   return { container, registry };

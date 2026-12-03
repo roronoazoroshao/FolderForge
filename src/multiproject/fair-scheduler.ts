@@ -4,9 +4,6 @@ export interface FairSchedulingOptions {
   maxQueuedPerProject?: number;
   maxQueuedBytes?: number;
   queueTimeoutMs?: number;
-  maxRequestsPerProject?: number;
-  maxRequestsGlobal?: number;
-  rateWindowMs?: number;
 }
 export class AdmissionError extends Error {
   constructor(readonly code: string, readonly status: number) {
@@ -20,9 +17,6 @@ interface RequiredScheduling {
   maxQueuedPerProject: number;
   maxQueuedBytes: number;
   queueTimeoutMs: number;
-  maxRequestsPerProject: number;
-  maxRequestsGlobal: number;
-  rateWindowMs: number;
 }
 interface PendingRequest {
   projectId: string;
@@ -40,10 +34,11 @@ const MAXIMUMS: RequiredScheduling = {
   maxQueuedPerProject: 1024,
   maxQueuedBytes: 64 * 1024 * 1024,
   queueTimeoutMs: 60_000,
-  maxRequestsPerProject: 100_000,
-  maxRequestsGlobal: 100_000,
-  rateWindowMs: 3_600_000,
 };
+
+// Even zero-byte pending requests retain a socket, promise and timeout.
+// Keep a finite global ceiling on simultaneously retained queue entries.
+const MAX_PENDING_REQUESTS = 32_768;
 
 const DEFAULTS: RequiredScheduling = {
   globalConcurrency: 16,
@@ -51,23 +46,18 @@ const DEFAULTS: RequiredScheduling = {
   maxQueuedPerProject: 512,
   maxQueuedBytes: 16 * 1024 * 1024,
   queueTimeoutMs: 15000,
-  maxRequestsPerProject: 1000,
-  maxRequestsGlobal: 10000,
-  rateWindowMs: 60000,
 };
 
 /**
  * Bounded, fair admission across independently authorized project IDs.
- * Quota is charged on accepted submission, even when an admitted request
- * later times out. This prevents retries from bypassing rate controls.
+ * Limits apply only to live concurrency and retained queue resources.
+ * Completed requests never reduce available admission capacity.
  */
 export class FairProjectScheduler {
   private readonly config: RequiredScheduling;
   private readonly pending = new Map<string, PendingRequest[]>();
   private readonly activeProjects = new Map<string, number>();
   private readonly pendingBytes = new Map<string, number>();
-  private readonly projectCalls = new Map<string, number[]>();
-  private globalCalls: number[] = [];
   private active = 0;
   private queued = 0;
   private queuedBytes = 0;
@@ -77,14 +67,18 @@ export class FairProjectScheduler {
   private rejected = 0;
   constructor(
     options: FairSchedulingOptions = {},
-    private readonly now: () => number = Date.now,
     private readonly authorizedProjectCount = 1,
   ) {
-    if (!Number.isInteger(authorizedProjectCount) || authorizedProjectCount < 1 ||
-        authorizedProjectCount > 32) {
+    if (!Number.isSafeInteger(authorizedProjectCount) || authorizedProjectCount < 1) {
       throw new Error("Invalid authorized project count");
     }
-    this.config = { ...DEFAULTS, ...options };
+    this.config = {
+      globalConcurrency: options.globalConcurrency ?? DEFAULTS.globalConcurrency,
+      perProjectConcurrency: options.perProjectConcurrency ?? DEFAULTS.perProjectConcurrency,
+      maxQueuedPerProject: options.maxQueuedPerProject ?? DEFAULTS.maxQueuedPerProject,
+      maxQueuedBytes: options.maxQueuedBytes ?? DEFAULTS.maxQueuedBytes,
+      queueTimeoutMs: options.queueTimeoutMs ?? DEFAULTS.queueTimeoutMs,
+    };
     for (const [key, value] of Object.entries(this.config)) {
       const maximum = MAXIMUMS[key as keyof RequiredScheduling];
       if (!Number.isSafeInteger(value) || value <= 0 || value > maximum) {
@@ -156,17 +150,6 @@ export class FairProjectScheduler {
       return Promise.reject(this.fail("invalid_admission"));
     }
     if (signal?.aborted) return Promise.reject(this.fail("queue_cancelled", 499));
-    const time = this.now();
-    this.globalCalls = this.globalCalls.filter((at) => time - at < this.config.rateWindowMs);
-    const projectCalls = (this.projectCalls.get(projectId) ?? [])
-      .filter((at) => time - at < this.config.rateWindowMs);
-    this.projectCalls.set(projectId, projectCalls);
-    if (this.globalCalls.length >= this.config.maxRequestsGlobal) {
-      return Promise.reject(this.fail("global_rate_limited", 429));
-    }
-    if (projectCalls.length >= this.config.maxRequestsPerProject) {
-      return Promise.reject(this.fail("project_rate_limited", 429));
-    }
     // A project may never occupy another authorized project's reserved queue
     // memory. Do not penalize a ready-to-run request for queue bytes it does
     // not actually retain while waiting.
@@ -175,15 +158,12 @@ export class FairProjectScheduler {
       (this.activeProjects.get(projectId) ?? 0) < this.config.perProjectConcurrency;
     const reservedPerProject = Math.floor(this.config.maxQueuedBytes / this.authorizedProjectCount);
     if (!dispatchImmediately &&
-        ((this.pending.get(projectId)?.length ?? 0) >= this.config.maxQueuedPerProject ||
+        (this.queued >= MAX_PENDING_REQUESTS ||
+          (this.pending.get(projectId)?.length ?? 0) >= this.config.maxQueuedPerProject ||
           bytes + this.queuedBytes > this.config.maxQueuedBytes ||
           bytes + (this.pendingBytes.get(projectId) ?? 0) > reservedPerProject)) {
       return Promise.reject(this.fail("queue_full", 503));
     }
-    // A strict global cap survives the per-project split. These counters use
-    // the project ID chosen by the authenticated router, never a raw path/header.
-    this.globalCalls.push(time);
-    projectCalls.push(time);
     this.accepted++;
     return new Promise<() => void>((resolve, reject) => {
       const waiter: PendingRequest = {

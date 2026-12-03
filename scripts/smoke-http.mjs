@@ -205,8 +205,13 @@ try {
   }
 
   const listed = await rpc(`${base}/mcp`, 'tools/list', undefined, 2);
-  if (!Array.isArray(listed?.tools) || listed.tools.length !== 50) {
-    throw new Error(`Expected vibe-lite to advertise 50 tools, got ${listed?.tools?.length}.`);
+  if (!Array.isArray(listed?.tools) || listed.tools.length <= 50) {
+    throw new Error(`Expected uncapped vibe-lite to advertise more than 50 tools, got ${listed?.tools?.length}.`);
+  }
+  for (const name of ['file_write', 'git_status', 'process_kill', 'code_rename_symbol']) {
+    if (!listed.tools.some((tool) => tool.name === name)) {
+      throw new Error(`Expected vibe-lite to retain formerly auto-removed ${name}.`);
+    }
   }
 
   if (!listed.tools.some((tool) => tool.name === 'pkg_audit')) {

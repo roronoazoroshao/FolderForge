@@ -194,6 +194,17 @@ lines.on('line', (line) => {
       }
       return;
     }
+    if (mode === 'large-tool-catalog' || mode === 'large-page-catalog' || mode === 'infinite-pagination') {
+      const page = Number(message.params?.cursor ?? 0);
+      const perPage = mode === 'large-tool-catalog' ? 1001 : 1;
+      const pages = mode === 'large-tool-catalog' ? 10 : 1001;
+      const result = {
+        tools: Array.from({ length: perPage }, (_, index) => tool(`tool-${page}-${index}`)),
+        ...(mode === 'infinite-pagination' || page + 1 < pages ? { nextCursor: String(page + 1) } : {}),
+      };
+      send({ jsonrpc: '2.0', id: message.id, result });
+      return;
+    }
     if (mode === 'pagination-cycle') {
       send({
         jsonrpc: '2.0',

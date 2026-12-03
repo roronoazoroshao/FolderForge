@@ -36,6 +36,26 @@ describe('McpResourceSubscriptions', () => {
     }
   });
 
+  it('allows subscriptions to all known resources beyond the former arbitrary count cap', async () => {
+    const sendResourceUpdated = vi.fn(async () => undefined);
+    const server = { sendResourceUpdated } as unknown as Server;
+    const uris = Array.from({ length: 40 }, (_, index) => `folderforge://resource-${index}`);
+    let fingerprint = 'before';
+    const catalog = {
+      has: (uri: string) => uris.includes(uri),
+      fingerprint: async () => fingerprint,
+    } as unknown as McpResourceCatalog;
+    const subscriptions = new McpResourceSubscriptions(server, catalog, 10);
+    try {
+      for (const uri of uris) await subscriptions.subscribe(uri);
+      fingerprint = 'after';
+      await vi.waitFor(() => expect(sendResourceUpdated).toHaveBeenCalledTimes(40));
+      expect(sendResourceUpdated).toHaveBeenCalledWith({ uri: uris.at(-1) });
+    } finally {
+      subscriptions.dispose();
+    }
+  });
+
   it('rejects unknown resources before allocating a polling timer', async () => {
     const server = { sendResourceUpdated: vi.fn() } as unknown as Server;
     const catalog = {

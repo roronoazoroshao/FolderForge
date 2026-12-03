@@ -116,7 +116,6 @@ async function startHarness(withGit = false, auth: { token?: string; requireAuth
     execFileSync('git', ['commit', '-m', 'fixture'], { cwd: root });
   }
   const config = defaultConfig(root);
-  config.rateLimit.enabled = false;
   config.policy.defaultMode = 'dev';
   const container = new Container(config);
   const registry = buildRegistry(container);
@@ -411,72 +410,26 @@ describe.skipIf(!CHROMIUM)('Mission Control SPA visual regression (proposal 018)
     }
   });
 
-  it('renders the read-only configuration inventory without enabling quota edits', { timeout: 30_000 }, async () => {
-    const page = await desktop.newPage();
-    try {
-      await page.goto(`${harness.baseUrl}/app/settings`, { waitUntil: 'networkidle' });
-      await page.getByText('Configuration inventory', { exact: true }).waitFor({ state: 'visible' });
-      await page.getByText('shell_exec daily calls (per process, rolling 24h)').waitFor();
-      await page.getByText('Rate limiting enabled').waitFor();
-      expect(await page.getByText('Source: unknown · Read-only').count()).toBe(4);
-      expect(await page.getByRole('button', { name: /save quota|apply quota|disable rate limiting/i }).count()).toBe(0);
-    } finally {
-      await page.close();
-    }
-  });
-
-  it('edits a bounded shell_exec quota only from a signed Dashboard owner', { timeout: 30_000 }, async () => {
-    const local = await startHarness(false, { token: 'quota-test-signed-owner', requireAuth: true });
-    local.container.config.rateLimit.enabled = true;
+  it.each([false, true])('shows terminal and policy settings without quota controls (signed=%s)', { timeout: 30_000 }, async signed => {
+    const token = 'retired-quota-test-signed-owner';
+    const local = await startHarness(false, signed ? { token, requireAuth: true } : {});
     const context = await browser.newContext({ viewport: DESKTOP });
     const page = await context.newPage();
     try {
-      const quotaRequests: Array<{ url: string; authorization: string | undefined }> = [];
+      const retiredRequests: string[] = [];
       page.on('request', request => {
-        if (new URL(request.url()).pathname === '/operator/config/quota') {
-          quotaRequests.push({
-            url: request.url(), authorization: request.headers()['authorization'],
-          });
-        }
+        const path = new URL(request.url()).pathname;
+        if (path.startsWith('/operator/config')) retiredRequests.push(path);
       });
-      await page.goto(`${local.baseUrl}/app/settings?token=quota-test-signed-owner`, { waitUntil: 'networkidle' });
-      expect(quotaRequests.length).toBeGreaterThan(0);
-      expect(quotaRequests.every(request =>
-        !new URL(request.url).searchParams.has('token') &&
-        request.authorization === 'Bearer quota-test-signed-owner',
-      )).toBe(true);
-      const quota = page.getByRole('button', { name: 'Save shell quota' });
-      await quota.waitFor({ state: 'visible' });
-      expect(await quota.isEnabled()).toBe(true);
-      await page.getByRole('spinbutton', { name: 'shell_exec daily quota' }).fill('250');
-      const next = page.waitForResponse(r =>
-        new URL(r.url()).pathname === '/operator/config/apply' && r.request().method() === 'POST');
-      await quota.click();
-      expect((await next).status()).toBe(200);
-      expect(local.container.rateLimiter.ruleFor('shell_exec').dailyQuota).toBe(250);
-      await page.getByText(/Quota saved for this process/i).waitFor();
-      await page.reload({ waitUntil: 'networkidle' });
-      expect(await page.getByRole('spinbutton', { name: 'shell_exec daily quota' }).inputValue()).toBe('250');
+      await page.goto(`${local.baseUrl}/app/settings${signed ? '?token=' + token : ''}`, { waitUntil: 'networkidle' });
+      await page.getByText('Terminal execution', { exact: true }).waitFor({ state: 'visible' });
+      await page.getByLabel('Terminal timeout in milliseconds').waitFor({ state: 'visible' });
+      expect(await page.getByLabel('Policy mode').isVisible()).toBe(true);
+      expect(await page.getByRole('button', { name: 'Save terminal limits' }).isVisible()).toBe(true);
+      expect(await page.getByText(/shell_exec quota|daily quota|rate limiting enabled|calls per window/i).count()).toBe(0);
+      expect(retiredRequests).toEqual([]);
     } finally {
       await context.close();
-      local.server.closeAllConnections();
-      await new Promise<void>(resolve => local.server.close(() => resolve()));
-      rmSync(local.root, { recursive: true, force: true });
-    }
-  });
-
-  it('does not offer an anonymous forwarded tab a quota mutation', { timeout: 30_000 }, async () => {
-    const local = await startHarness();
-    local.container.config.rateLimit.enabled = true;
-    const page = await desktop.newPage();
-    try {
-      await page.goto(`${local.baseUrl}/app/settings`, { waitUntil: 'networkidle' });
-      const quota = page.getByRole('button', { name: 'Save shell quota' });
-      await quota.waitFor({ state: 'visible' });
-      expect(await quota.isEnabled()).toBe(false);
-      expect(local.container.rateLimiter.ruleFor('shell_exec').dailyQuota).toBe(1000);
-    } finally {
-      await page.close();
       local.server.closeAllConnections();
       await new Promise<void>(resolve => local.server.close(() => resolve()));
       rmSync(local.root, { recursive: true, force: true });
