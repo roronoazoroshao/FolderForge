@@ -1,14 +1,16 @@
 # FolderForge — Universal Agent Task Ledger (UA-001…UA-022)
 
 **Decision baseline:** [Goal Map](../docs/strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md) → [Roadmap](../docs/strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md) → [Spec](../docs/superpowers/specs/2026-11-15-universal-agent-work-environment-design.md) → [Plan](../docs/superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md) → this ledger → [Current context](../docs/continuation/CURRENT_CONTEXT.md).
-**Revision:** 2026-12-03. **Planning baseline:** main@eb8467c23298844c38f7116290e4b96500b62ba6, PR #254; GitHub main only at inspection. UA-001 source baseline merged by #205; operational C0 HOLD. UA-002…UA-022 remain not verified as complete. Existing shipped tools are reusable foundations, not proof of end-to-end journeys. No historical FF/UA evidence erased.
+**Revision:** 2026-12-03. **Planning baseline:** main@e038e5e850a4124e143054d4302545279855cf1d, PR #256. UA-001 source baseline merged by #205; operational C0 HOLD. UA-002…UA-022 remain not verified as complete. Existing shipped tools are reusable foundations, not proof of end-to-end journeys. No historical FF/UA evidence erased.
 
 ## Current priority and status (2026-12-03)
 
 - #247 security, #250 CORE RULES, #252 owner access/bulk-delete, #253 single-delete + terminal call-quota exemption, #254 stale-writer correction all merged. #254 exact PR CI 7/7, main build and 100/100 focused tests, actual same-root Fleet deletion PASS (PR receipt); post-merge CI [46843432335](https://github.com/roronoazoroshao/FolderForge/actions/runs/46843432335) 6/7 success, macOS Node 22 cancelled. Recheck exact main/CI before code.
-- Next bounded task UA-002 (workspace/authority contract), then UA-003, UA-006 and UA-019. Use current owner-trusted flow and reusable code. Relevant C0 risk blocks affected operation, not unrelated source/fixtures; no C0/C1/C2 certification without evidence.
+- [#256](https://github.com/roronoazoroshao/FolderForge/pull/256) merged directory-bound owner grants. [Exact PR CI 47029930754](https://github.com/roronoazoroshao/FolderForge/actions/runs/47029930754) and [main CI 47030824763](https://github.com/roronoazoroshao/FolderForge/actions/runs/47030824763) each completed 7/7. The old workstation [PR #219](https://github.com/roronoazoroshao/FolderForge/pull/219) was confirmed closed without merge. Preserve its unmerged workstation work.
+- UA-002 candidate scope is a server-private direct-host contract using static credentials. It verifies the persisted Fleet record and grant and an active normal lease, binds the static principal, session and expiry to an immutable opaque context, and checks that exact binding against current authority on re-resolution, failing closed on stale inventory or pending profile journals. The recorded logical executor does not attest child health or applied profile. Production reattachment, remaining authentication modes and transports are pending. This candidate does not establish transport or tunnel enforcement, OAuth, OS isolation, a rebind API or C0/C1/C2 certification. Record exact checks, review and integration in the final PR receipt.
+- Continue UA-002, then UA-003, UA-006 and UA-019. Use the current owner-trusted flow and reusable code. The owner permanently authorized maximum safe parallel sub-agent work for independent tasks under [CORE RULES](../AGENTS.md) and [MASTER_PROMPT revision 35](../docs/continuation/MASTER_PROMPT.md).
 - Golden A: UA-007–010 Web coding/real E2E/repair. Golden B: UA-011/012/021 Blender editable asset→Godot playable/export. These outrank optional ten-agent scale/benchmark/Figma. UA-020 desktop and UA-022 2D extend the same body, not prerequisites for a native headless Blender operation.
-- New Full Access task UA-019 covers all owner-authorized tool groups (current exemption only terminal); retain hard security, OS/resource and protocol boundaries. Current plan intentionally does not change runtime.
+- UA-019 covers all owner-authorized tool groups (current exemption only terminal); retain hard security, OS/resource and protocol boundaries.
 - #118 writer fencing/recovery/process tree, #202 reviewer provenance (verify actual current source), #218 archived evidence remain tracked. No host/recovery/exposure mutations or release claims.
 
 Historical checkpoints below retain their original as-of-date facts; do not treat their old branch/CI/blocked-next statements as current.
@@ -26,14 +28,14 @@ Historical checkpoints below retain their original as-of-date facts; do not trea
 
 - `PLANNED` = specification only, not started; `IN_PROGRESS` = work performed, no passed gate yet; `SOURCE_TESTED` = source checks on exact SHA; `E2E_VERIFIED` = actual runtime/browser/creative checks; `MERGED_MAIN` = actual merge and new `main` SHA confirmed; `LIVE_VERIFIED` = explicit operator runtime proof; `BLOCKED` = verified missing prerequisite.
 - An unchecked checkbox stays unchecked until ALL acceptance and relevant gate proof exists. `CI success` alone never certifies OS isolation, production or creative design quality.
-- **Next target:** UA-002 source contract in a safe fixture, conditional on relevant risk checks. Keep operational C0 HOLD and do not claim C1/C2 passed until applicable gates close. No forced host recovery; dates are targets only.
+- **Next target:** Verify the static-credential UA-002 source candidate in safe fixtures, then address production reattachment and remaining authority gaps. Keep operational C0 HOLD and do not claim C1/C2 passed until applicable gates close. No forced host recovery; dates are targets only.
 
 ## Target matrix and dependencies
 
 | ID / phase | One focused deliverable | Depends on | Gate / AC | Existing modules / FF mapping | State |
 | --- | --- | --- | --- | --- | --- |
 | UA-001 / M0 | Source+contract baseline/risk | — | C0 | FF-001–003 (#162–164) | SOURCE_TESTED + MERGED_MAIN #205; operational HOLD |
-| UA-002 / M1 | Immutable context + persisted owner grants | UA-001 | C1 / AC02 | FF-004–006/013 (#165–167, #174), current grant store | IN_PROGRESS — directory-bound grant increment; remaining identity/session/capsule / safe reattach unresolved |
+| UA-002 / M1 | Immutable context + persisted owner grants | UA-001 | C1 / AC02 | FF-004–006/013 (#165–167, #174), current grant store | IN_PROGRESS — directory-bound grants merged in #256, static-credential context candidate, production reattachment and remaining authentication modes and transports pending |
 | UA-003 / M1 | Authenticated MCP stdio/HTTP request scope | UA-002 | C1/C3 / AC01–03,05 | FF-007/008 (#168/169), transports | PLANNED |
 | UA-004 / M6 | Verified OS capsule or unavailable | UA-002 | C2 / AC04,16 | FF-009 (#170), sandbox/capsule | PLANNED |
 | UA-005 / M6 | Two-principal OS negative suite/revoke | UA-003, UA-004 | C1/C2 / AC02–04,06 | FF-009/013 (#170/#174) | PLANNED |

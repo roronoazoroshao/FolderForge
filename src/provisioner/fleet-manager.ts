@@ -473,6 +473,20 @@ export class FleetManager {
     return cloneInstance(this.mutable(id));
   }
 
+  /** Point-in-time read for a live executor. Never recover a journal or adopt another writer's state. */
+  getCurrentForAuthorization(id: string): FleetInstance {
+    const journal = resolve(dirname(this.statePath), 'fleet-profile.journal');
+    if (lstatSync(journal, { throwIfNoEntry: false })) throw new Error('FLEET_PROFILE_BUSY');
+    this.assertDeletionInventoryCurrent();
+    const record = this.instances.find(instance => instance.id === id);
+    const persisted = (JSON.parse(this.persistedInventorySnapshot) as FleetInstance[]).find(instance => instance.id === id);
+    // Restart reconciliation may make persisted sessions unactionable in this
+    // manager. Legacy fields normalized by load must never establish authority.
+    if (!record || !persisted || JSON.stringify(record) !== JSON.stringify(persisted) ||
+        lstatSync(journal, { throwIfNoEntry: false })) throw new Error('FLEET_AUTHORITY_STALE');
+    return cloneInstance(record);
+  }
+
   /** An opt-in service is never inherited from the Dashboard request or parent defaults. */
   bindTrustedHostConsent(service: TrustedHostConsentService): void {
     this.trustedHostConsent = service;

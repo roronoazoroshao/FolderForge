@@ -1,11 +1,13 @@
 # FolderForge — Recursive Execution Master Prompt
 
 **PROMPT_ID:** `FF-RECURSIVE-01` (stable)
-**REVISION:** 34 · **UPDATED:** 2026-12-03 Asia/Ho_Chi_Minh
+**REVISION:** 35 · **UPDATED:** 2026-12-03 Asia/Ho_Chi_Minh
 **ENTRY:** `docs/continuation/MASTER_PROMPT.md`
 **STATE:** `docs/continuation/CURRENT_CONTEXT.md`
 
 Follow the owner-approved [CORE RULES](../../AGENTS.md). North Star: the external AI is the brain; FolderForge is the free full-capability body (eyes, hands, senses, environment, evidence). Reuse existing runtime, no proprietary model agent or rebuild. Deliver one bounded working goal: verified merged main, no leftover task branches, explicitly recorded deferred risk. This prompt is a continuation aid, not a substitute for current source and owner instructions.
+
+Use the maximum permitted parallel sub-agents for independent work that can run safely. Assign disjoint write scopes and serialize dependent steps or operations that share state. The lead agent coordinates integration and verifies results. Keep reviewers independent of implementers, record only genuine and authorized approvals, and preserve every quality gate. Serialize updates to main and respect permission limits for every agent.
 
 1. Read actual main, PRs/diffs, review and exact-head CI, branch protections, worktree/local refs and recovery state. Mark missing facts UNKNOWN. Consult the relevant [Goal Map](../strategy/UNIVERSAL_AGENT_GOALMAP_2026-11-15.md), [Roadmap](../strategy/UNIVERSAL_AGENT_ROADMAP_2026-11-15.md), [Spec](../superpowers/specs/2026-11-15-universal-agent-work-environment-design.md), [Implementation Plan](../superpowers/plans/2026-11-15-universal-agent-work-environment-implementation.md), [Ledger](../../tasks/universal-agent-todo.md), [Current handoff](../handoffs/NEXT_SESSION.md), relevant ADRs and issues. Use skills as appropriate, not mechanically.
 2. Prioritize actual chat-web first action and free Full Access (UA-002/003/006/019), real Web golden (UA-007–010) and Blender→Godot golden (UA-011/012/021), alongside relevant mode-specific security. Desktop UA-020 and 2D UA-022 extend these; ten isolated agents, Figma/other commercial adapters and benchmark do not gate one owner trusted-host workflow. Identify acceptance criteria and risks; prefer finishing existing eligible PRs before adding branches. Work in a temporary branch from current main. TDD for changed behavior, smallest sufficient implementation, focused and whole-suite tests, build, architecture/docs checks, real-runtime checks when relevant. Review diff; prefer independent review when available, and never invent review/CI evidence.

@@ -34,7 +34,7 @@ export interface RedactedConsentView {
 }
 
 export interface TrustedHostConsentOptions {
-  fleet: Pick<FleetManager, 'get'>;
+  fleet: Pick<FleetManager, 'get'> & Partial<Pick<FleetManager, 'getCurrentForAuthorization'>>;
   store: TrustedHostStore;
   installationId: string;
   serviceUid: number;
@@ -59,8 +59,13 @@ function fleetRevision(record: FleetInstance): string {
 export class TrustedHostConsentService {
   constructor(private readonly deps: TrustedHostConsentOptions) {}
 
-  private identityFor(instanceId: string, tokenUpgrade = false): ConsentIdentity {
-    const record = this.deps.fleet.get(instanceId);
+  usesFleet(fleet: FleetManager): boolean {
+    return this.deps.fleet === fleet;
+  }
+
+  private identityFor(instanceId: string, tokenUpgrade = false, fresh = false): ConsentIdentity {
+    const record = fresh ? this.deps.fleet.getCurrentForAuthorization?.(instanceId) : this.deps.fleet.get(instanceId);
+    if (!record) throw new Error('FLEET_AUTHORITY_UNAVAILABLE');
     if (record.authMode === 'none' && !tokenUpgrade) throw new Error('TRUSTED_HOST_AUTH_REQUIRED');
     if (tokenUpgrade && record.authMode !== 'none') throw new Error('INVALID_TOKEN_UPGRADE');
     const workspaceRealpath = realpathSync(record.projectPath);
@@ -180,8 +185,8 @@ export class TrustedHostConsentService {
    * authenticate a caller or accept principal/session claims from tool arguments.
    * Transport binding is separate; never expose this as a client authority API.
    */
-  resolveWorkspaceGrant(instanceId: string, tuple: FleetProfileTuple): WorkspaceGrantContext {
-    const identity = this.identityFor(instanceId);
+  resolveWorkspaceGrant(instanceId: string, tuple: FleetProfileTuple, fresh = false): WorkspaceGrantContext {
+    const identity = this.identityFor(instanceId, false, fresh);
     const grant = this.deps.store.readGrantByScope(scopeDigest(tuple, identity));
     if (!grant || grant.instanceId !== identity.instanceId) throw new Error('TRUSTED_HOST_CONSENT_REQUIRED');
     return Object.freeze({
