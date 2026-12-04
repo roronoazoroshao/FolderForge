@@ -24,6 +24,7 @@ const REQUIRED = process.env.FF_NATIVE_BROWSER_GOLDEN === '1';
 const DESKTOP = { width: 1280, height: 800 };
 const MOBILE = { width: 390, height: 844 };
 const BUTTON = { width: 120, height: 40 };
+const BUTTON_POSITION = { left: 20, top: 160 };
 const SOURCE = 'status.json';
 
 function urlOf(server: Server): string {
@@ -116,8 +117,8 @@ describe.skipIf(!REQUIRED)('Golden A native pinned child browser / authenticated
           res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Golden A fixture</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <body><h1>State: ${safeState}</h1><label>Repair note <input id="note"></label>
-<button id="apply" style="box-sizing:border-box;width:${BUTTON.width}px;height:${BUTTON.height}px;background:#075985;color:white">Apply repair note</button>
-<p id="result" role="status"></p><script>document.querySelector('#apply').onclick=()=>{document.querySelector('#result').textContent='Applied: '+document.querySelector('#note').value;};</script></body></html>`);
+<button id="apply" style="position:absolute;left:${BUTTON_POSITION.left}px;top:${BUTTON_POSITION.top}px;box-sizing:border-box;width:${BUTTON.width}px;height:${BUTTON.height}px;background:#075985;color:white">Apply repair note</button>
+<p id="result" role="status"></p><script>const button=document.querySelector('#apply');button.onclick=()=>{const r=button.getBoundingClientRect();document.querySelector('#result').textContent='Applied: '+document.querySelector('#note').value+'; Button bounds: '+[r.x,r.y,r.width,r.height].join(',');};</script></body></html>`);
         } else {
           res.statusCode = 404;
           res.end();
@@ -215,6 +216,12 @@ describe.skipIf(!REQUIRED)('Golden A native pinned child browser / authenticated
       await call('browser_click', { element: 'Apply repair note', ref: snapshotRef(typed, 'button', 'Apply repair note') });
       const clicked = snapshotText(await call('browser_snapshot'));
       expect(clicked).toContain('Applied: verified');
+      // Playwright encloses the exact document rectangle in integer pixels.
+      // A fractional origin can produce a 121x41 crop for a 120x40 button.
+      // Check observed geometry as well as exact PNG dimensions, rather than
+      // widening the screenshot assertion for platform font/layout rounding.
+      const buttonBounds = clicked.match(/Button bounds: ([\d.,]+)/)?.[1];
+      expect(buttonBounds).toBe([BUTTON_POSITION.left, BUTTON_POSITION.top, BUTTON.width, BUTTON.height].join(','));
       await capture('desktop-element', { element: 'Apply repair note', ref: snapshotRef(clicked, 'button', 'Apply repair note') }, BUTTON);
       await capture('desktop', {}, DESKTOP);
       await call('browser_set_viewport', MOBILE);
@@ -225,7 +232,7 @@ describe.skipIf(!REQUIRED)('Golden A native pinned child browser / authenticated
       expect(launch).toMatchObject({ state: 'ready', launch: { source: 'package-local', packageVersion: runtime.mcpVersion } });
       await call('browser_close');
       console.log(JSON.stringify({ evidence: 'native-child-sdk-fixture-not-external-chat', mcpVersion: runtime.mcpVersion,
-        playwrightVersion: runtime.playwrightVersion, source: SOURCE, red: observedState(before.snapshot), green: observedState(after.snapshot), snapshots }));
+        playwrightVersion: runtime.playwrightVersion, source: SOURCE, red: observedState(before.snapshot), green: observedState(after.snapshot), buttonBounds, snapshots }));
     } finally {
       try {
         await client?.close();
