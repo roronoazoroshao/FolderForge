@@ -44,12 +44,12 @@ jobs:
         run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
 
   # Real package-local browser/MCP SDK acceptance needs an otherwise idle
-  # sandbox-capable runner: macOS's free-memory signal is used by the actual
-  # screenshot decoder safety gate, not a spoofed/mocked value. Preserve the
-  # independent Ubuntu pinned pixel baseline and all six compatibility jobs.
+  # sandbox-capable runner with sufficient genuine screenshot decode memory.
+  # The isolated macOS runner still failed the unmodified free-memory guard.
+  # Preserve the independent Ubuntu pinned pixel baseline and compatibility jobs.
   native-golden:
     name: Native Golden A browser repair and screenshot integrity
-    runs-on: macos-latest
+    runs-on: windows-latest
     timeout-minutes: 20
     env:
       FF_NATIVE_BROWSER_GOLDEN: '1'
