@@ -1,3 +1,6 @@
+import { randomBytes } from 'node:crypto';
+import { canonicalExistingPath, isPathWithin, samePath } from '../core/path-identity.js';
+import type { ProcessManager } from '../managers/process-manager.js';
 import { defineTool } from './registry.js';
 import type { ToolDefinition, ToolContext, ToolResult } from '../core/types.js';
 import { defaultShell, quoteShellArg } from '../core/shell.js';
@@ -27,15 +30,69 @@ function cli(ctx: ToolContext): GodotCli {
   return new GodotCli(godot);
 }
 
+// The secret is server-private, scoped to the selected managed run, and not
+// part of config, session display commands, audit events, or tool results.
+// Once managed mode is selected, retirement is a deny state, not a fallback
+// to any unrelated legacy listener occupying the configured TCP port.
+interface GodotRunBinding {
+  canonicalRoot: string;
+  workspaceFingerprint: string | null;
+  principalId: string;
+  role: string;
+}
+interface ManagedGodotRun {
+  sessionId: string | null;
+  port: number;
+  secret: string | null;
+  binding: GodotRunBinding | null;
+}
+
+async function runBinding(ctx: ToolContext): Promise<GodotRunBinding> {
+  const attachment = ctx.control?.workspaceAttachment;
+  const canonicalRoot = canonicalExistingPath(ctx.projectRoot);
+  if (ctx.control?.assertAuthority && !attachment) throw new Error('Godot managed workspace attachment unavailable.');
+  const grant = attachment ? await attachment() : null;
+  if (ctx.control?.signal?.aborted) throw new Error('Godot runtime call cancelled before dispatch.');
+  if (grant && !samePath(grant.canonicalRoot, canonicalRoot)) throw new Error('Godot managed workspace attachment changed.');
+  return {
+    canonicalRoot,
+    workspaceFingerprint: grant?.workspaceFingerprint ?? null,
+    principalId: ctx.control?.principal?.id ?? 'local:direct',
+    role: ctx.control?.principal?.role ?? 'local',
+  };
+}
+const managedRuns = new WeakMap<ProcessManager, ManagedGodotRun>();
+
 /** Build the runtime-bridge client (RUN channel) from the configured port. */
-function runtime(ctx: ToolContext): GodotRuntime {
+async function runtime(ctx: ToolContext): Promise<GodotRuntime> {
   const godot = ctx.container.config.adapters?.godot ?? {
     enabled: false,
     godotPath: 'godot',
     editorPort: 6550,
     runtimePort: 9090,
   };
-  return new GodotRuntime(godot);
+  const processes: ProcessManager = ctx.container.processes;
+  const managed = managedRuns.get(processes);
+  if (!managed) {
+    // Only unbound external/manual games retain legacy compatibility.
+    return new GodotRuntime(godot, '127.0.0.1',
+      ctx.control?.workspaceAttachment || ctx.control?.assertAuthority ? null : undefined);
+  }
+  const binding = managed.binding;
+  const caller = await runBinding(ctx);
+  if (!binding || !samePath(binding.canonicalRoot, caller.canonicalRoot) ||
+      binding.workspaceFingerprint !== caller.workspaceFingerprint || binding.principalId !== caller.principalId ||
+      binding.role !== caller.role || managedRuns.get(processes) !== managed) {
+    return new GodotRuntime({ runtimePort: managed.port }, '127.0.0.1', null);
+  }
+  if (!processes.list().some(session => session.sessionId === managed.sessionId && session.status === 'running')) {
+    managed.secret = null;
+  }
+  const key = managed.secret;
+  return new GodotRuntime({ runtimePort: managed.port }, '127.0.0.1', key, () =>
+    !ctx.control?.signal?.aborted && managedRuns.get(processes) === managed && key !== null && managed.secret === key &&
+    processes.list().some(session => session.sessionId === managed.sessionId && session.status === 'running'));
+
 }
 
 // This is the existing ArtifactStore per-object byte bound, not an operation
@@ -49,7 +106,7 @@ async function captureScreenshot(args: Record<string, unknown>, ctx: ToolContext
 
   // Do not fall back to the legacy "screenshot" operation: even without a
   // path it writes to user://. An older addon must be upgraded instead.
-  const result = await runtime(ctx).send('capture_screenshot', {});
+  const result = await (await runtime(ctx)).send('capture_screenshot', {});
   if (!result.ok) {
     return { ok: false, error: `Godot screenshot unavailable: ${result.error ?? 'capture failed'}. This operation requires the updated runtime bridge.` };
   }
@@ -119,7 +176,7 @@ function runtimeTool(
     for (const key of Object.keys(props)) {
       if (args[key] !== undefined) params[key] = args[key];
     }
-    const res = await runtime(ctx).send(op, params);
+    const res = await (await runtime(ctx)).send(op, params);
     return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
   });
 }
@@ -172,7 +229,31 @@ async function launchGodot(
       break;
   }
   const command = parts.join(' ');
-  const session = ctx.container.processes.start(command, root, shell);
+  const processes: ProcessManager = ctx.container.processes;
+  const port = ctx.container.config.adapters?.godot?.runtimePort ?? 9090;
+  let session;
+  if (mode === 'run') {
+    // Install the deny state before any asynchronous binding or launch step.
+    // Neither a failed spawn nor a retired process can reopen legacy access.
+    const managed: ManagedGodotRun = { sessionId: null, port, secret: null, binding: null };
+    managedRuns.set(processes, managed);
+    const binding = await runBinding(ctx);
+    if (managedRuns.get(processes) !== managed) return { ok: false, error: 'Godot run superseded before launch.' };
+    if (binding.workspaceFingerprint !== null && !isPathWithin(binding.canonicalRoot, canonicalExistingPath(root))) {
+      return { ok: false, error: 'Godot project is outside the managed workspace.' };
+    }
+    const secret = randomBytes(32).toString('hex');
+    session = processes.start(command, root, shell, {
+      FOLDERFORGE_RUNTIME_PORT: String(port),
+      FOLDERFORGE_RUNTIME_AUTH_SECRET: secret,
+    });
+    managed.sessionId = session.sessionId;
+    managed.binding = binding;
+    managed.secret = secret;
+    processes.onExit(session.sessionId, () => { managed.secret = null; });
+  } else {
+    session = processes.start(command, root, shell);
+  }
   ctx.container.audit.record({ type: 'process_event', summary: `game ${mode}: ${session.sessionId}` });
   return { ok: true, data: { sessionId: session.sessionId, command, mode, status: session.status } };
 }
@@ -615,8 +696,9 @@ export function gameTools(): ToolDefinition[] {
       false,
       {},
       async (_args, ctx) => {
-        const running = await runtime(ctx).isRunning();
-        return { ok: true, data: { running, port: ctx.container.config.adapters?.godot?.runtimePort ?? 9090 } };
+        const selected = await runtime(ctx);
+        const running = await selected.isRunning();
+        return { ok: true, data: { running, port: selected.runtimePort } };
       }
     ),
 
@@ -629,7 +711,7 @@ export function gameTools(): ToolDefinition[] {
       },
       async (args, ctx) => {
         const depth = typeof args.maxDepth === 'number' ? args.maxDepth : undefined;
-        const res = await runtime(ctx).getSceneTree(depth);
+        const res = await (await runtime(ctx)).getSceneTree(depth);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -644,7 +726,7 @@ export function gameTools(): ToolDefinition[] {
       async (args, ctx) => {
         const path = String(args.path ?? '');
         if (!path) return { ok: false, error: 'path is required.' };
-        const res = await runtime(ctx).getNodeInfo(path);
+        const res = await (await runtime(ctx)).getNodeInfo(path);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -655,7 +737,7 @@ export function gameTools(): ToolDefinition[] {
       false,
       {},
       async (_args, ctx) => {
-        const res = await runtime(ctx).getUi();
+        const res = await (await runtime(ctx)).getUi();
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -666,7 +748,7 @@ export function gameTools(): ToolDefinition[] {
       false,
       {},
       async (_args, ctx) => {
-        const res = await runtime(ctx).performance();
+        const res = await (await runtime(ctx)).performance();
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -681,7 +763,7 @@ export function gameTools(): ToolDefinition[] {
       async (args, ctx) => {
         const group = String(args.group ?? '');
         if (!group) return { ok: false, error: 'group is required.' };
-        const res = await runtime(ctx).getNodesInGroup(group);
+        const res = await (await runtime(ctx)).getNodesInGroup(group);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -696,7 +778,7 @@ export function gameTools(): ToolDefinition[] {
       async (args, ctx) => {
         const className = String(args.className ?? '');
         if (!className) return { ok: false, error: 'className is required.' };
-        const res = await runtime(ctx).findNodesByClass(className);
+        const res = await (await runtime(ctx)).findNodesByClass(className);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -707,7 +789,7 @@ export function gameTools(): ToolDefinition[] {
       false,
       {},
       async (_args, ctx) => {
-        const res = await runtime(ctx).getErrors();
+        const res = await (await runtime(ctx)).getErrors();
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -721,7 +803,7 @@ export function gameTools(): ToolDefinition[] {
       },
       async (args, ctx) => {
         const lines = typeof args.lines === 'number' ? args.lines : undefined;
-        const res = await runtime(ctx).getLogs(lines);
+        const res = await (await runtime(ctx)).getLogs(lines);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -734,7 +816,7 @@ export function gameTools(): ToolDefinition[] {
         paused: { type: 'boolean', description: 'true to pause, false to resume.' },
       },
       async (args, ctx) => {
-        const res = await runtime(ctx).pause(args.paused === true);
+        const res = await (await runtime(ctx)).pause(args.paused === true);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -749,7 +831,7 @@ export function gameTools(): ToolDefinition[] {
       async (args, ctx) => {
         const seconds = typeof args.seconds === 'number' ? args.seconds : 0;
         if (seconds <= 0) return { ok: false, error: 'seconds must be a positive number.' };
-        const res = await runtime(ctx).wait(seconds);
+        const res = await (await runtime(ctx)).wait(seconds);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),
@@ -764,7 +846,7 @@ export function gameTools(): ToolDefinition[] {
       async (args, ctx) => {
         const code = String(args.code ?? '');
         if (!code) return { ok: false, error: 'code is required.' };
-        const res = await runtime(ctx).evaluate(code);
+        const res = await (await runtime(ctx)).evaluate(code);
         return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error ?? 'Godot operation failed' };
       }
     ),

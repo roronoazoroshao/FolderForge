@@ -1,4 +1,5 @@
 import { Socket } from 'node:net';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { GodotAdapterConfig } from './types.js';
 
 /**
@@ -14,6 +15,10 @@ import type { GodotAdapterConfig } from './types.js';
  *   request : {"id": <n>, "op": "<name>", "params": { ... }}\n
  *   response: {"id": <n>, "ok": true,  "data": { ... }}\n
  *          or {"id": <n>, "ok": false, "error": "<message>"}\n
+ *
+ * Strict managed runtime (FFG1): a per-run secret authenticates a fresh
+ * client/server nonce exchange, then MACs the exact request and response
+ * bytes. A configured secret never falls back to the legacy plaintext wire.
  *
  * Design notes:
  *  - "Is the game running?" is a normal, recoverable state. A refused/closed
@@ -51,6 +56,18 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 // before connecting. This permits an existing 20 MiB PNG capture plus base64
 // and JSON overhead. It is a per-message integrity guard, not a usage quota.
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+const AUTH_HEX = /^[0-9a-f]{64}$/;
+const AUTH_ERROR = 'Godot runtime authentication failed; use the matching current runtime bridge.';
+
+function mac(secret: string, label: string, client: string, server: string, payload?: Buffer | string): string {
+  const hmac = createHmac('sha256', secret).update(`FFG1 ${label} ${client} ${server}\n`);
+  if (payload !== undefined) hmac.update(payload);
+  return hmac.digest('hex');
+}
+
+function equalMac(actual: string, expected: string): boolean {
+  return AUTH_HEX.test(actual) && timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
+}
 
 export class GodotRuntime {
   private readonly host: string;
@@ -59,10 +76,15 @@ export class GodotRuntime {
   constructor(
     config: Pick<GodotAdapterConfig, 'runtimePort'>,
     host: string = DEFAULT_HOST,
+    /** undefined explicitly selects legacy mode; null denies retired managed calls. */
+    private readonly authSecret?: string | null,
+    private readonly runCurrent?: () => boolean,
   ) {
     this.host = host;
     this.port = config.runtimePort;
   }
+
+  get runtimePort(): number { return this.port; }
 
   /** True if a runtime bridge replies to ping with a matching explicit success. */
   async isRunning(): Promise<boolean> {
@@ -139,6 +161,15 @@ export class GodotRuntime {
     params: Record<string, unknown>,
     timeoutMs: number = DEFAULT_TIMEOUT_MS
   ): Promise<GodotRuntimeResult<unknown>> {
+    const secret = this.authSecret;
+    if (this.runCurrent && !this.runCurrent()) return Promise.resolve({ ok: false, error: 'Managed Godot run is no longer current.' });
+    if (secret !== undefined && (secret === null || !AUTH_HEX.test(secret) || this.host !== DEFAULT_HOST)) {
+      return Promise.resolve({ ok: false, error: AUTH_ERROR });
+    }
+    const clientNonce = secret === undefined ? '' : randomBytes(32).toString('hex');
+    let serverNonce = '';
+    let responseMac = '';
+    let phase: 'legacy' | 'challenge' | 'response-mac' | 'response' = secret === undefined ? 'legacy' : 'challenge';
     const id = Math.floor(Math.random() * 1e9);
     let request: string;
     try {
@@ -173,7 +204,7 @@ export class GodotRuntime {
       );
 
       socket.on('connect', () => {
-        socket.write(`${request}\n`);
+        socket.write(secret === undefined ? `${request}\n` : `FFG1 HELLO ${clientNonce}\n`);
       });
 
       socket.on('data', (chunk: Buffer) => {
@@ -183,6 +214,10 @@ export class GodotRuntime {
           const nl = chunk.indexOf(0x0a, offset);
           const end = nl === -1 ? chunk.length : nl;
           const needed = frameBytes + end - offset;
+          if ((phase === 'challenge' || phase === 'response-mac') && needed > 256) {
+            finish({ ok: false, error: AUTH_ERROR });
+            return;
+          }
           if (needed > MAX_FRAME_BYTES) {
             finish({ ok: false, error: `Godot runtime response frame exceeds ${MAX_FRAME_BYTES} bytes (${op})` });
             return;
@@ -200,17 +235,68 @@ export class GodotRuntime {
           offset = nl + 1;
           const bytes = frame.subarray(0, frameBytes);
           frameBytes = 0;
+          // Authenticate the exact bytes, not a parse-and-reserialize
+          // approximation. No operation is sent before the server proves its
+          // run key; an invalid proof or payload cannot trigger a retry.
+          if (secret !== undefined && secret !== null && phase !== 'legacy') {
+            if (phase === 'challenge') {
+              const match = /^FFG1 CHALLENGE ([0-9a-f]{64}) ([0-9a-f]{64})$/.exec(bytes.toString('latin1'));
+              const nonce = match?.[1];
+              const proof = match?.[2];
+              if (!nonce || !proof || !equalMac(proof, mac(secret, 'challenge', clientNonce, nonce))) {
+                finish({ ok: false, error: AUTH_ERROR });
+                return;
+              }
+              if (this.runCurrent && !this.runCurrent()) {
+                finish({ ok: false, error: 'Managed Godot run retired before request dispatch.' });
+                return;
+              }
+              serverNonce = nonce;
+              phase = 'response-mac';
+              socket.write(`FFG1 REQUEST ${mac(secret, 'request', clientNonce, serverNonce, request)}\n${request}\n`);
+              continue;
+            }
+            if (phase === 'response-mac') {
+              const match = /^FFG1 RESPONSE ([0-9a-f]{64})$/.exec(bytes.toString('latin1'));
+              const proof = match?.[1];
+              if (!proof) {
+                finish({ ok: false, error: AUTH_ERROR });
+                return;
+              }
+              responseMac = proof;
+              phase = 'response';
+              continue;
+            }
+            if (!equalMac(responseMac, mac(secret, 'response', clientNonce, serverNonce, bytes))) {
+              finish({ ok: false, error: AUTH_ERROR });
+              return;
+            }
+          }
           let msg: unknown;
           try {
             const line = decoder.decode(bytes).trim();
-            if (!line) continue;
+            if (!line) throw new Error('empty frame');
             msg = JSON.parse(line);
           } catch {
+            if (phase === 'response') {
+              finish({ ok: false, error: AUTH_ERROR });
+              return;
+            }
             continue; // ignore malformed UTF-8/JSON, not replacement characters
           }
           // Only a response with the exact request ID and an explicit boolean
-          // outcome can settle the operation. This is correlation, not authentication.
-          if (!isMatchingResponse(msg, id)) continue;
+          // outcome can settle the operation.
+          if (!isMatchingResponse(msg, id)) {
+            if (phase === 'response') {
+              finish({ ok: false, error: AUTH_ERROR });
+              return;
+            }
+            continue;
+          }
+          if (this.runCurrent && !this.runCurrent()) {
+            finish({ ok: false, error: 'Managed Godot run retired after request dispatch; operation outcome may be uncertain.' });
+            return;
+          }
           if (msg.ok === false) {
             finish({
               ok: false,

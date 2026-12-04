@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statfsSync, statSync, writeFileSync,
+  closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statfsSync, statSync, writeFileSync,
   type BigIntStats,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -13,8 +13,8 @@ export interface WorkspaceRootHandle {
   readDirectLeaf(name: string): Buffer;
   /** Read a lexical relative path through held directory identities. */
   readRelativeLeaf(path: string): Buffer;
-  /** Prepare one existing lexical regular leaf for an identity-bound text edit. */
-  prepareRelativeLeafEdit(path: string): { before: string; commit(after: string, markStarted: () => void): void };
+  /** Prepare a lexical regular leaf for an identity-bound text edit or exclusive creation. */
+  prepareRelativeLeafEdit(path: string, allowCreation?: boolean): { before: string; commit(after: string, markStarted: () => void): void };
   /** Recheck the held root, last nested directory chain and any prepared edit leaf. */
   assertCurrent(): void;
   close(): void;
@@ -101,6 +101,9 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
   // caller revalidation after its async broker await, a new read, or close.
   const directories: { fd: number; name: string; stat: BigIntStats }[] = [];
   let editLeaf: { fd: number; name: string; stat: BigIntStats } | undefined;
+  // First missing lexical component beneath the still-held existing ancestors.
+  // An entry appearing during the broker await must not become our edit target.
+  let pendingCreate: string | undefined;
 
   function clearDirectories(): void {
     let firstError: unknown;
@@ -134,7 +137,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     return parent;
   }
 
-  function verifyCurrent(): { fd: number; stat: BigIntStats; procPath: string } {
+  function verifyCurrent(): { fd: number; stat: BigIntStats; procPath: string; parentProcPath: string } {
     if (activeFd === undefined) throw new Error('WORKSPACE_ROOT_HANDLE_CLOSED');
     assertCurrent();
     if (activeFd === undefined) throw new Error('WORKSPACE_ROOT_HANDLE_CLOSED');
@@ -145,6 +148,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     }
     const procPath = verifiedProcFd(activeFd, stat);
     const parent = verifyDirectories(procPath);
+    if (pendingCreate) assertAbsent(parent, pendingCreate);
     if (editLeaf) {
       try {
         const attached = lstatSync(`${parent}/${editLeaf.name}`, { bigint: true });
@@ -157,7 +161,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
         throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
       }
     }
-    return { fd: activeFd, stat, procPath };
+    return { fd: activeFd, stat, procPath, parentProcPath: parent };
   }
 
   function close(): void {
@@ -168,6 +172,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
       if (editLeaf) closeSync(editLeaf.fd);
     } finally {
       editLeaf = undefined;
+      pendingCreate = undefined;
       try { clearDirectories(); } finally { closeSync(fd); }
     }
   }
@@ -223,7 +228,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
 
   function readDirectLeaf(name: string): Buffer {
     if (!safeSegment(name)) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
-    if (editLeaf) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
+    if (editLeaf || pendingCreate) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
     clearDirectories();
     const { stat: rootStat, procPath } = verifyCurrent();
     const bytes = readLeaf(procPath, rootStat, name);
@@ -242,35 +247,103 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     return { name, segments };
   }
 
+  function openNestedDirectory(directoryName: string, parent: string, rootStat: BigIntStats, expected?: BigIntStats): string {
+    // Open each lexical component from its already-verified parent.
+    // O_PATH never performs data I/O; O_NOFOLLOW rejects symlink identity.
+    const fd = openSync(`${parent}/${directoryName}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+    let stat: BigIntStats;
+    let procPath: string;
+    try {
+      stat = fstatSync(fd, { bigint: true });
+      if (!stat.isDirectory() || stat.dev !== rootStat.dev) {
+        throw new Error('WORKSPACE_ROOT_UNSAFE_DIRECTORY');
+      }
+      if (expected && fingerprint(stat) !== fingerprint(expected)) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+      procPath = verifiedProcFd(fd, stat);
+    } catch (error) {
+      closeSync(fd);
+      throw error;
+    }
+    directories.push({ fd, name: directoryName, stat });
+    return procPath;
+  }
+
   function openNestedDirectories(segments: string[], rootStat: BigIntStats, rootProcPath: string): string {
     let parent = rootProcPath;
-    for (const directoryName of segments) {
-      // Open each lexical component from its already-verified parent.
-      // O_PATH never performs data I/O; O_NOFOLLOW rejects symlink identity.
-      const fd = openSync(`${parent}/${directoryName}`, LINUX_O_PATH | constants.O_NOFOLLOW);
-      let stat: BigIntStats;
-      try {
-        stat = fstatSync(fd, { bigint: true });
-        if (!stat.isDirectory() || stat.dev !== rootStat.dev) {
-          throw new Error('WORKSPACE_ROOT_UNSAFE_DIRECTORY');
-        }
-        parent = verifiedProcFd(fd, stat);
-      } catch (error) {
-        closeSync(fd);
-        throw error;
-      }
-      directories.push({ fd, name: directoryName, stat });
-    }
+    for (const directoryName of segments) parent = openNestedDirectory(directoryName, parent, rootStat);
     return verifyDirectories(rootProcPath);
   }
 
-  function prepareRelativeLeafEdit(path: string) {
-    if (editLeaf) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
+  function assertAbsent(parent: string, name: string): void {
+    try {
+      lstatSync(`${parent}/${name}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    throw new Error('WORKSPACE_ROOT_EDIT_CONTEXT_CHANGED');
+  }
+
+  function prepareRelativeLeafCreation(missingDirectories: string[], name: string) {
+    pendingCreate = missingDirectories[0] ?? name;
+    verifyCurrent();
+    let committed = false;
+    return {
+      before: '',
+      commit(after: string, markStarted: () => void): void {
+        if (committed) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_COMMITTED');
+        const { stat: rootStat } = verifyCurrent();
+        committed = true;
+        pendingCreate = undefined;
+        // Create missing components one at a time under the verified parent.
+        // Refuse an existing directory name (mkdir must succeed) or an
+        // existing leaf (O_EXCL must succeed). No asynchronous yield here.
+        // Node lacks atomic mkdir-and-open: the created directory's identity
+        // is first observed by lstat, not returned by mkdir. Attachment is
+        // rechecked, but post-mkdir substitution and last-check races remain.
+        for (const directoryName of missingDirectories) {
+          const { parentProcPath: parent } = verifyCurrent();
+          const path = `${parent}/${directoryName}`;
+          mkdirSync(path);
+          markStarted();
+          const expected = lstatSync(path, { bigint: true });
+          openNestedDirectory(directoryName, parent, rootStat, expected);
+          verifyCurrent();
+        }
+        const { parentProcPath: parent } = verifyCurrent();
+        const fd = openSync(`${parent}/${name}`,
+          constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY | constants.O_NONBLOCK, 0o666);
+        try {
+          markStarted();
+          const stat = fstatSync(fd, { bigint: true });
+          if (!stat.isFile() || stat.dev !== rootStat.dev) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+          editLeaf = { fd, name, stat };
+        } catch (error) {
+          closeSync(fd);
+          throw error;
+        }
+        verifyCurrent();
+        writeFileSync(fd, after, 'utf8');
+        verifyCurrent();
+      },
+    };
+  }
+
+  function prepareRelativeLeafEdit(path: string, allowCreation = false) {
+    if (editLeaf || pendingCreate) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
     const { name, segments } = splitLeaf(path);
     clearDirectories();
     const { stat: rootStat, procPath: rootProcPath } = verifyCurrent();
-    const parent = openNestedDirectories(segments, rootStat, rootProcPath);
-    const fd = openSync(`${parent}/${name}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+    let fd: number;
+    try {
+      const parent = openNestedDirectories(segments, rootStat, rootProcPath);
+      fd = openSync(`${parent}/${name}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+    } catch (error) {
+      if (!allowCreation || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // Successful opens remain held; absence is anchored at exactly the
+      // next lexical component, not inferred from a pathname existence check.
+      return prepareRelativeLeafCreation(segments.slice(directories.length), name);
+    }
     let stat: BigIntStats;
     try {
       stat = fstatSync(fd, { bigint: true });
@@ -329,7 +402,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
   return Object.freeze({
     readDirectLeaf,
     readRelativeLeaf(path: string): Buffer {
-      if (editLeaf) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
+      if (editLeaf || pendingCreate) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
       const { name, segments } = splitLeaf(path);
       if (segments.length === 0) return readDirectLeaf(name);
       clearDirectories();

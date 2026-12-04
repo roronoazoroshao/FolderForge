@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
@@ -497,6 +497,70 @@ describe('game tools integration (Godot Step 3 - runtime read tier)', () => {
     const res = await registry.call('game_get_scene_tree', {});
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/no running godot game|connection closed/i);
+  });
+
+  it('never sends a managed game operation to a legacy listener and does not fall back after exit', async () => {
+    const requests: string[] = [];
+    server = createServer(socket => {
+      sockets.add(socket);
+      socket.setEncoding('utf8');
+      socket.on('data', (line: string) => {
+        requests.push(line);
+        // Simulate a legacy listener that reports success to unsigned calls.
+        if (line.startsWith('{')) {
+          const req = JSON.parse(line);
+          socket.end(JSON.stringify({ id: req.id, ok: true }) + '\n');
+        } else {
+          socket.end('{"ok":true}\n');
+        }
+      });
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', () => socket.destroy());
+    });
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+    port = address.port;
+    const { container, registry } = runtimeSetup(port, 'danger');
+    const session = { sessionId: 'proc_godot_test', pid: 1, cwd: tmpdir(), command: 'godot', status: 'running' as const,
+      exitCode: null, startedAt: Date.now() };
+    const start = vi.spyOn(container.processes, 'start').mockReturnValue(session);
+    const list = vi.spyOn(container.processes, 'list').mockReturnValue([session]);
+    vi.spyOn(container.processes, 'onExit').mockReturnValue(() => {});
+    const control = { principal: { id: 'agent:godot-owner', role: 'agent' as const },
+      workspaceAttachment: async () => ({ canonicalRoot: realpathSync.native(tmpdir()), workspaceFingerprint: 'fixture' }),
+      assertAuthority: async () => {} };
+    expect(await registry.call('game_runtime_status', {}, control)).toMatchObject({ ok: true, data: { running: false } });
+    expect(requests).toHaveLength(0);
+    const launched = await registry.call('game_run_project', {}, control);
+    expect(launched.ok).toBe(true);
+    const env = start.mock.calls[0][3];
+    expect(env).toMatchObject({ FOLDERFORGE_RUNTIME_PORT: String(port),
+      FOLDERFORGE_RUNTIME_AUTH_SECRET: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(JSON.stringify(launched)).not.toContain(env!.FOLDERFORGE_RUNTIME_AUTH_SECRET);
+    expect(await registry.call('game_runtime_status', {}, control)).toMatchObject({ ok: true, data: { running: false } });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatch(/^FFG1 HELLO [0-9a-f]{64}\n$/);
+    expect(await registry.call('game_runtime_status', {}, { ...control, principal: { id: 'agent:other', role: 'agent' } })).toMatchObject({ ok: true, data: { running: false } });
+    expect(await registry.call('game_runtime_status', {}, { ...control, workspaceAttachment: async () => ({ canonicalRoot: realpathSync.native(tmpdir()), workspaceFingerprint: 'reattached' }) })).toMatchObject({ ok: true, data: { running: false } });
+    expect(requests).toHaveLength(1);
+    list.mockReturnValue([{ ...session, status: 'exited' }]);
+    expect(await registry.call('game_runtime_status', {}, control)).toMatchObject({ ok: true, data: { running: false } });
+    expect(requests).toHaveLength(1);
+
+    const cancelled = new AbortController();
+    const cancelledLaunch = await registry.call('game_run_project', {}, {
+      ...control,
+      signal: cancelled.signal,
+      workspaceAttachment: async () => {
+        cancelled.abort();
+        return { canonicalRoot: realpathSync.native(tmpdir()), workspaceFingerprint: 'fixture' };
+      },
+    });
+    expect(cancelledLaunch).toMatchObject({ ok: false, error: expect.stringMatching(/cancelled/i) });
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(await registry.call('game_runtime_status', {}, control)).toMatchObject({ ok: true, data: { running: false } });
+    expect(requests).toHaveLength(1);
   });
 
   it('reports running:true and reads the live scene tree over the bridge', async () => {

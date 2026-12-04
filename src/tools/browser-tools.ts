@@ -1,6 +1,7 @@
 import { defineTool } from './registry.js';
 import type { ToolContentBlock, ToolDefinition, ToolContext, ToolResult } from '../core/types.js';
 import { childCallToToolResult } from '../adapters/child-mcp/result.js';
+import type { ChildToolDescriptor } from '../adapters/child-mcp/client.js';
 import type { BrowserEmulationInput } from '../browser/emulation-manager.js';
 
 const PW_MAP: Record<string, string> = {
@@ -192,8 +193,46 @@ async function callPlaywright(
     return { ok: false, error: 'Playwright adapter is disabled. Enable adapters.playwright in config.' };
   }
   try {
+    const targetedAction = childTool === 'browser_click' || childTool === 'browser_type';
+    const screenshot = childTool === 'browser_take_screenshot';
+    const targeted = targetedAction || (screenshot && (args.ref !== undefined || args.element !== undefined));
+    const childArgs = { ...args };
+    if ((targetedAction || screenshot) && args.target !== undefined) {
+      throw new Error('Use the FolderForge element and ref inputs, not the child target key.');
+    }
+    const ref = childArgs.ref;
+    if (targeted) {
+      // The pinned child accepts arbitrary selectors in target, whereas the
+      // FolderForge facade promises an exact accessibility snapshot ref.
+      if (typeof ref !== 'string' || ref.trim() !== ref || !/^(?:f\d+)?e\d+$/.test(ref) ||
+          typeof childArgs.element !== 'string' || !childArgs.element.trim()) {
+        throw new Error('Element targeting requires a non-empty element description and exact browser_snapshot ref.');
+      }
+      if (screenshot && childArgs.fullPage === true) {
+        throw new Error('fullPage cannot be combined with an element screenshot.');
+      }
+    }
     const client = await ctx.container.adapters.ensure('playwright');
-    const result = await client.callTool(childTool, args);
+    if (targeted) {
+      // Discover on the same client we will call. Modern pinned Playwright
+      // uses target; configured older children may still use ref. Do not
+      // guess, send both, retry a mutation or silently capture the viewport.
+      const catalog: ChildToolDescriptor[] = await client.listTools({ signal: ctx.control?.signal });
+      const descriptors = catalog.filter((tool) => tool.name === childTool);
+      const schema = descriptors.length === 1 ? descriptors[0]?.inputSchema : undefined;
+      const properties = schema?.type === 'object' && isRecord(schema.properties) ? schema.properties : {};
+      const hasRef = Object.hasOwn(properties, 'ref');
+      const hasTarget = Object.hasOwn(properties, 'target');
+      const key = hasRef ? 'ref' : 'target';
+      const targetSchema = properties[key];
+      if (hasRef === hasTarget || !isRecord(targetSchema) || targetSchema.type !== 'string') {
+        throw new Error('Playwright child does not advertise an unambiguous element target schema.');
+      }
+      if (ctx.control?.signal?.aborted) throw new Error('Browser action cancelled before dispatch.');
+      delete childArgs.ref;
+      childArgs[key] = ref;
+    }
+    const result = await client.callTool(childTool, childArgs);
     return childCallToToolResult(result, label);
   } catch (error) {
     return { ok: false, error: `Playwright call failed: ${String(error)}` };
@@ -632,7 +671,7 @@ export function browserTools(): ToolDefinition[] {
       },
       handler: async (args, ctx) => {
         const screenshotArgs: Record<string, unknown> = { type: 'png' };
-        for (const key of ['element', 'ref', 'fullPage'] as const) {
+        for (const key of ['element', 'ref', 'fullPage', 'target'] as const) {
           if (args[key] !== undefined) screenshotArgs[key] = args[key];
         }
         const captured = persistBrowserImage(

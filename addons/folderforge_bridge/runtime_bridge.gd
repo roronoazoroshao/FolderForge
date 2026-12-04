@@ -29,6 +29,8 @@ const RECV_CHUNK := 65536
 const MAX_FRAME_BYTES := 32 * 1024 * 1024
 # Match the parent ArtifactStore per-object byte bound. This is not a usage quota.
 const MAX_SCREENSHOT_PNG_BYTES := 20 * 1024 * 1024
+const AUTH_ENV := "FOLDERFORGE_RUNTIME_AUTH_SECRET"
+const AUTH_HEADER_BYTES := 256
 
 var _server := TCPServer.new()
 var _peers: Array[StreamPeerTCP] = []
@@ -36,9 +38,23 @@ var _peer_buffers: Dictionary = {}            # peer -> PackedByteArray (pending
 var _logs: Array[String] = []
 var _errors: Array[String] = []
 var _port := DEFAULT_PORT
+var _auth_required := false
+var _auth_secret := ""
+var _auth_peers: Dictionary = {}
+var _crypto := Crypto.new()
 
 
 func _ready() -> void:
+	# A present (even empty) auth setting selects strict mode. An invalid
+	# managed secret must never start an unauthenticated listener.
+	if OS.has_environment(AUTH_ENV):
+		_auth_required = true
+		_auth_secret = OS.get_environment(AUTH_ENV)
+		OS.unset_environment(AUTH_ENV)
+		if not _is_auth_hex(_auth_secret):
+			push_warning("FolderForge bridge: invalid runtime authentication configuration; listener disabled.")
+			return
+
 	# Allow override via env or project setting; fall back to the default port.
 	var env_port := OS.get_environment("FOLDERFORGE_RUNTIME_PORT")
 	if env_port != "" and env_port.is_valid_int():
@@ -70,6 +86,8 @@ func _process(_delta: float) -> void:
 		if peer != null:
 			_peers.append(peer)
 			_peer_buffers[peer] = PackedByteArray()
+			if _auth_required:
+				_auth_peers[peer] = {"phase": "hello"}
 
 	# Service existing peers.
 	var still: Array[StreamPeerTCP] = []
@@ -82,10 +100,12 @@ func _process(_delta: float) -> void:
 				still.append(peer)
 			else:
 				_peer_buffers.erase(peer)
+				_auth_peers.erase(peer)
 		elif st == StreamPeerTCP.STATUS_CONNECTING:
 			still.append(peer)
 		else:
 			_peer_buffers.erase(peer)
+			_auth_peers.erase(peer)
 	_peers = still
 
 
@@ -106,7 +126,10 @@ func _pump_peer(peer: StreamPeerTCP) -> void:
 		# Search only the new chunk, never re-scan a large pending frame.
 		var nl := bytes.find(10, offset)
 		var end := bytes.size() if nl < 0 else nl
-		if buf.size() + end - offset > MAX_FRAME_BYTES:
+		var limit := MAX_FRAME_BYTES
+		if _auth_required and _auth_peers[peer]["phase"] in ["hello", "request_mac"]:
+			limit = AUTH_HEADER_BYTES
+		if buf.size() + end - offset > limit:
 			peer.disconnect_from_host()
 			return
 		buf.append_array(bytes.slice(offset, end))
@@ -116,7 +139,13 @@ func _pump_peer(peer: StreamPeerTCP) -> void:
 		# Decode only complete frames. Godot replaces invalid UTF-8 during
 		# decoding, so require an exact roundtrip before any JSON dispatch.
 		var line := buf.get_string_from_utf8()
-		if line.to_utf8_buffer() != buf:
+		if _auth_required:
+			# All strict frames, including control headers, are exact UTF-8.
+			# Invalid or unauthorized bytes never reach the JSON dispatcher.
+			if line.to_utf8_buffer() != buf or not _handle_auth_frame(peer, line, buf):
+				peer.disconnect_from_host()
+				return
+		elif line.to_utf8_buffer() != buf:
 			_send(peer, {"ok": false, "error": "Malformed UTF-8 request frame."})
 		else:
 			line = line.strip_edges()
@@ -124,6 +153,53 @@ func _pump_peer(peer: StreamPeerTCP) -> void:
 				_handle_line(peer, line)
 		buf = PackedByteArray()
 	_peer_buffers[peer] = buf
+
+
+# Domain-separated mutual challenge and one-request-per-connection MACs.
+# Both nonces are fresh for each connection; replays cannot reuse a proof.
+func _is_auth_hex(value: String) -> bool:
+	if value.length() != 64:
+		return false
+	for c in value:
+		if not "0123456789abcdef".contains(c):
+			return false
+	return true
+
+
+func _auth_mac(label: String, state: Dictionary, payload := PackedByteArray()) -> PackedByteArray:
+	var bytes := ("FFG1 %s %s %s\n" % [label, state["client"], state["server"]]).to_utf8_buffer()
+	bytes.append_array(payload)
+	return _crypto.hmac_digest(HashingContext.HASH_SHA256, _auth_secret.to_utf8_buffer(), bytes)
+
+
+func _handle_auth_frame(peer: StreamPeerTCP, line: String, bytes: PackedByteArray) -> bool:
+	var state: Dictionary = _auth_peers[peer]
+	match state["phase"]:
+		"hello":
+			if not line.begins_with("FFG1 HELLO ") or not _is_auth_hex(line.substr(11)):
+				return false
+			var nonce := _crypto.generate_random_bytes(32)
+			if nonce.size() != 32:
+				return false
+			state["client"] = line.substr(11)
+			state["server"] = nonce.hex_encode()
+			state["phase"] = "request_mac"
+			var reply := "FFG1 CHALLENGE %s %s\n" % [state["server"], _auth_mac("challenge", state).hex_encode()]
+			return peer.put_data(reply.to_utf8_buffer()) == OK
+		"request_mac":
+			if not line.begins_with("FFG1 REQUEST ") or not _is_auth_hex(line.substr(13)):
+				return false
+			state["request_mac"] = line.substr(13).hex_decode()
+			state["phase"] = "request"
+			return true
+		"request":
+			if not _crypto.constant_time_compare(state["request_mac"], _auth_mac("request", state, bytes)):
+				return false
+			state["phase"] = "dispatched"
+			_handle_line(peer, line)
+			return true
+		_:
+			return false
 
 
 func _handle_line(peer: StreamPeerTCP, line: String) -> void:
@@ -145,8 +221,15 @@ func _handle_line(peer: StreamPeerTCP, line: String) -> void:
 
 
 func _send(peer: StreamPeerTCP, obj: Dictionary) -> void:
-	var text := JSON.stringify(obj) + "\n"
-	peer.put_data(text.to_utf8_buffer())
+	var bytes := JSON.stringify(obj).to_utf8_buffer()
+	if _auth_required:
+		if not _auth_peers.has(peer) or _auth_peers[peer]["phase"] != "dispatched":
+			return
+		var header := "FFG1 RESPONSE %s\n" % _auth_mac("response", _auth_peers[peer], bytes).hex_encode()
+		if peer.put_data(header.to_utf8_buffer()) != OK:
+			return
+	bytes.append(10)
+	peer.put_data(bytes)
 
 
 # --------------------------------------------------------------------------
@@ -168,15 +251,18 @@ func _node(path_str: String) -> Node:
 		return get_tree().root
 	var n := get_node_or_null(NodePath(path_str))
 	if n != null:
-		return n
+		return null if _auth_required and n == self else n
 	var scene := get_tree().current_scene
 	if scene != null:
 		if scene.name == path_str:
-			return scene
+			return null if _auth_required and scene == self else scene
 		n = scene.get_node_or_null(NodePath(path_str))
 		if n != null:
-			return n
-	return get_tree().root.get_node_or_null(NodePath(path_str))
+			return null if _auth_required and n == self else n
+	n = get_tree().root.get_node_or_null(NodePath(path_str))
+	# Ordinary node-property and method tools must not inspect, mutate or
+	# disable the strict listener's own authentication/control state.
+	return null if _auth_required and n == self else n
 
 
 func _dispatch(op: String, p: Dictionary):
@@ -441,11 +527,24 @@ func _collect_by_class(node: Node, cls: String, out: Array) -> void:
 		_collect_by_class(c, cls, out)
 
 
+# A project may expose the autoload through its own object property. Guard
+# indexed property paths as well as direct self lookup for auth internals.
+func _private_auth_property(path: String) -> bool:
+	if not _auth_required:
+		return false
+	for segment in path.split(":"):
+		if segment.begins_with("_auth") or segment == "_crypto":
+			return true
+	return false
+
+
 func _op_get_property(p: Dictionary) -> Dictionary:
 	var node := _node(str(p.get("path", "")))
 	if node == null:
 		return _err("Node not found: %s" % str(p.get("path", "")))
 	var prop := str(p.get("property", ""))
+	if _private_auth_property(prop):
+		return _err("Bridge authentication internals are private.")
 	var v = node.get_indexed(NodePath(prop))
 	return _ok({"property": prop, "value": _to_jsonable(v)})
 
@@ -522,6 +621,8 @@ func _op_set_property(p: Dictionary) -> Dictionary:
 	if node == null:
 		return _err("Node not found: %s" % str(p.get("path", "")))
 	var prop := str(p.get("property", ""))
+	if _private_auth_property(prop):
+		return _err("Bridge authentication internals are private.")
 	node.set_indexed(NodePath(prop), _from_param(p.get("value")))
 	return _ok({"property": prop, "value": _to_jsonable(node.get_indexed(NodePath(prop)))})
 
@@ -545,6 +646,8 @@ func _op_generic_node_property(p: Dictionary) -> Dictionary:
 	var prop := str(p.get("property", ""))
 	if prop == "":
 		return _err("Missing 'property'.")
+	if _private_auth_property(prop):
+		return _err("Bridge authentication internals are private.")
 	node.set_indexed(NodePath(prop), value)
 	return _ok({"property": prop})
 

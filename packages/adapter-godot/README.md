@@ -27,3 +27,14 @@ const runtime = new GodotRuntime(config);
 This package is currently a local extraction candidate. Publishing it requires a
 separate versioning, compatibility, and release decision; the root FolderForge
 package temporarily consumes its built artifact through an internal import map.
+
+### Authenticated runtime bridge
+
+A managed game launch supplies an ephemeral run key to the updated addon.
+A direct client with the same 64-character lowercase hexadecimal key may
+construct `new GodotRuntime(config, '127.0.0.1', runKey)`. This requires the
+FFG1 mutual nonce/HMAC exchange and does not retry using the legacy protocol.
+Without a key, the constructor retains the original external/manual
+loopback development mode. A `null` key represents a disabled/retired
+managed runtime and makes no connection. Do not expose the key, reuse it
+across runs, or expose the TCP endpoint to untrusted networks.

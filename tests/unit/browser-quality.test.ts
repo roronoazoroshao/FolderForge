@@ -32,7 +32,8 @@ const jpegFixtures = [
 
 function context(
   root: string,
-  callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>
+  callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>,
+  listTools: () => Promise<unknown[]> = async () => []
 ): ToolContext {
   return {
     projectRoot: root,
@@ -41,7 +42,7 @@ function context(
       artifacts: new ArtifactStore(root),
       adapters: {
         isEnabled: (name: string) => name === 'playwright',
-        ensure: async () => ({ callTool }),
+        ensure: async () => ({ callTool, listTools }),
       },
       policy: { getMode: () => 'dev' },
     },
@@ -58,6 +59,114 @@ describe('browser artifact, visual, and accessibility quality tools', () => {
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
+  });
+
+  // Playwright's current pinned target schema treats an unknown ref field
+  // as absent for screenshots, silently capturing the viewport. Model that
+  // behavior in the child fixture rather than assuming all image successes
+  // represent the requested element.
+  function targetCatalog(key: string) {
+    return ['browser_click', 'browser_type', 'browser_take_screenshot'].map((name) => ({
+      name,
+      inputSchema: { type: 'object', properties: { element: { type: 'string' }, [key]: { type: 'string' } } },
+    }));
+  }
+
+  it.each([
+    ['browser_click', { element: 'submit button', ref: 'e17' }, { element: 'submit button', target: 'e17' }],
+    ['browser_type', { element: 'name field', ref: 'f2e18', text: 'Alice', submit: false, slowly: true }, {
+      element: 'name field', target: 'f2e18', text: 'Alice', submit: false, slowly: true,
+    }],
+  ] as const)('routes %s through the discovered target schema exactly once', async (name, args, expected) => {
+    const callTool = vi.fn(async (_name: string, childArgs: Record<string, unknown>) => ({
+      ...(childArgs.target ? {} : { isError: true }),
+      content: [{ type: 'text', text: childArgs.target ? 'done' : 'Missing target' }],
+    }));
+    const ctx = context(root, callTool, async () => targetCatalog('target'));
+    const result = await tools.get(name)!.handler(args, ctx);
+    expect(result.ok).toBe(true);
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledWith(name, expected);
+  });
+
+  it('preserves the ref wire key for an explicitly configured legacy child schema', async () => {
+    const callTool = vi.fn(async () => ({ content: [{ type: 'text', text: 'done' }] }));
+    const ctx = context(root, callTool, async () => targetCatalog('ref'));
+    const args = { element: 'submit button', ref: 'e17' };
+    expect(await tools.get('browser_click')!.handler(args, ctx)).toMatchObject({ ok: true });
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledWith('browser_click', args);
+  });
+
+  it.each(['browser_screenshot', 'browser_visual_compare'])('captures true element pixels for %s instead of a viewport', async (name) => {
+    const cropped = PNG.sync.write(new PNG({ width: 3, height: 2 }));
+    const viewport = PNG.sync.write(new PNG({ width: 40, height: 30 }));
+    const callTool = vi.fn(async (_name: string, args: Record<string, unknown>) => ({
+      content: [{ type: 'image', mimeType: 'image/png', data: (args.target === 'e17' ? cropped : viewport).toString('base64') }],
+    }));
+    const ctx = context(root, callTool, async () => targetCatalog('target'));
+    const baseline = ctx.container.artifacts.put(cropped, 'image/png');
+    const args = { element: 'submit button', ref: 'e17', fullPage: false, ...(name === 'browser_visual_compare' ? { baselineId: baseline.id } : {}) };
+    const result = await tools.get(name)!.handler(args, ctx);
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({ artifact: { id: baseline.id, width: 3, height: 2 } });
+    expect(result.content).toEqual([{ kind: 'image', mimeType: 'image/png', data: cropped.toString('base64') }]);
+    if (name === 'browser_visual_compare') expect(result.data).toMatchObject({ comparison: { comparable: true, differentPixels: 0, pixels: 6 } });
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledWith('browser_take_screenshot', { element: 'submit button', target: 'e17', fullPage: false, ...(name === 'browser_visual_compare' ? { type: 'png' } : {}) });
+  });
+
+  it.each([
+    { element: 'submit button' },
+    { ref: 'e17' },
+    { element: 'submit button', ref: '' },
+    { element: 'submit button', ref: '#different-element' },
+    { element: 'submit button', ref: 'e17\n' },
+    { element: 'submit button', ref: 'e17', fullPage: true },
+    { element: 'submit button', ref: 'e17', target: 'e18' },
+    { target: 'e18' },
+  ])('rejects ambiguous or non-snapshot element screenshot args without child dispatch: %j', async (args) => {
+    const callTool = vi.fn(async () => ({ content: [{ type: 'image', mimeType: 'image/png', data: png(10).toString('base64') }] }));
+    const ctx = context(root, callTool, async () => targetCatalog('target'));
+    const baseline = ctx.container.artifacts.put(png(255), 'image/png');
+    for (const name of ['browser_screenshot', 'browser_visual_compare']) {
+      const result = await tools.get(name)!.handler({ ...args, ...(name === 'browser_visual_compare' ? { baselineId: baseline.id } : {}) }, ctx);
+      expect(result.ok).toBe(false);
+      expect(result.content?.some((block) => block.kind === 'image') ?? false).toBe(false);
+      expect(callTool).not.toHaveBeenCalled();
+      expect(ctx.container.artifacts.stats().count).toBe(1);
+    }
+  });
+
+  it.each(['browser_click', 'browser_type'])('does not allow child target injection to override an authorized %s ref', async (name) => {
+    const callTool = vi.fn(async () => ({ content: [{ type: 'text', text: 'done' }] }));
+    const ctx = context(root, callTool, async () => targetCatalog('target'));
+    const result = await tools.get(name)!.handler({ element: 'submit button', ref: 'e17', target: 'e18', ...(name === 'browser_type' ? { text: 'Alice' } : {}) }, ctx);
+    expect(result.ok).toBe(false);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing', 'ambiguous', 'non-string'])('rejects a %s child target schema before dispatch', async (kind) => {
+    const callTool = vi.fn(async () => ({ content: [{ type: 'image', mimeType: 'image/png', data: png(10).toString('base64') }] }));
+    const properties = kind === 'missing' ? {} : kind === 'ambiguous'
+      ? { ref: { type: 'string' }, target: { type: 'string' } }
+      : { target: { type: 'object' } };
+    const ctx = context(root, callTool, async () => [{
+      name: 'browser_take_screenshot', inputSchema: { type: 'object', properties },
+    }]);
+    const result = await tools.get('browser_screenshot')!.handler({ element: 'submit button', ref: 'e17' }, ctx);
+    expect(result.ok).toBe(false);
+    expect(callTool).not.toHaveBeenCalled();
+    expect(ctx.container.artifacts.stats().count).toBe(0);
+  });
+
+  it('does not retry a mutation after the targeted child call reports an error', async () => {
+    const callTool = vi.fn(async () => ({ isError: true, content: [{ type: 'text', text: 'Action outcome uncertain' }] }));
+    const ctx = context(root, callTool, async () => targetCatalog('target'));
+    const result = await tools.get('browser_click')!.handler({ element: 'submit button', ref: 'e17' }, ctx);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Action outcome uncertain') });
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledWith('browser_click', { element: 'submit button', target: 'e17' });
   });
 
   it('persists browser screenshots while preserving the MCP image block', async () => {

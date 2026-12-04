@@ -65,7 +65,7 @@ To run the real engine framing regression suite on a disposable test project
 from the FolderForge repository root, provide an installed Godot 4.x executable:
 
 ```bash
-FOLDERFORGE_TEST_GODOT=/absolute/path/to/godot npx vitest run tests/integration/godot-addon-framing.test.ts
+FOLDERFORGE_TEST_GODOT=/absolute/path/to/godot npx vitest run tests/integration/godot-addon-framing.test.ts tests/integration/godot-addon-auth.test.ts
 ```
 
 Without `FOLDERFORGE_TEST_GODOT` this opt-in native suite is skipped; if
@@ -94,10 +94,27 @@ provided, native startup or protocol failures fail the suite.
 
 ## Security
 
-- The server binds to **loopback only** (`127.0.0.1`). It is not reachable from
-  other machines directly. The bridge does not authenticate local TCP peers;
-  other local processes that can connect can invoke its operations. Do not
-  expose or forward this port to an untrusted network or principal.
+- The server binds to **loopback only** (`127.0.0.1`). A FolderForge
+  `game_run_project` launch supplies a fresh 256-bit run secret and configured
+  port via the child environment. The updated addon removes the secret from
+  its environment at startup and requires the FFG1 protocol: fresh client
+  and server nonces, mutual HMAC-SHA256 proofs covering exact request and
+  response bytes, one request per connection. A wrong key, unsupported old
+  bridge, or retired managed run cannot fall back to plaintext. The secret
+  is not part of tool output or display commands.
+- For **external/manual** development only, launching without
+  `FOLDERFORGE_RUNTIME_AUTH_SECRET` retains the original unauthenticated
+  wire. With that variable present (including an invalid or empty value),
+  the addon requires authentication or refuses to listen. Update both sides
+  before a managed run; an old addon ignores the new environment setting
+  and remains insecure to other local peers even though the new managed
+  client refuses to use it.
+- Authentication is not encryption, OS isolation, or protection against
+  hostile project code, same-UID process inspection, or already-authorized
+  arbitrary code execution inside the game. Never forward the bridge port
+  to untrusted networks. The managed client tracks the selected run only in
+  memory; it does not prove cleanup of a prior listener after restart or
+  cancel work already dispatched before process retirement.
 - `eval` runs arbitrary GDScript expressions inside your game. FolderForge
   classifies the corresponding `game_eval` tool as **CRITICAL** and routes it
   through its approval queue. Only run the bridge in development.
