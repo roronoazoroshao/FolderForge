@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agentPrincipalFromCredential, withExecutionContext } from '../../src/core/principal.js';
@@ -381,6 +382,230 @@ describe.skipIf(!supportsBackend)('managed contextual file_patch via held descri
     expect(fs.readFileSync(join(h.root, '.env'), 'utf8')).toBe('denied sentinel');
     expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
   });
+});
+
+describe.skipIf(!supportsBackend)('managed file_write and contextless file_patch via held descriptors', () => {
+  const calls = ['file_write', 'file_patch'] as const;
+  function upsert(h: ReturnType<typeof fixture>, tool: typeof calls[number], path: string, content: string,
+    workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => h.grant) {
+    return h.registry.callAgent(tool, tool === 'file_write' ? { path, content } : { path, newText: content },
+      { principal: h.principal, workspaceAttachment });
+  }
+
+  for (const tool of calls) {
+    it(`${tool}: preserves overwrite, exclusive leaf creation, nested auto-creation, result data and FD cleanup`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      for (const path of ['nested/safe.txt', 'nested/new.txt', 'nested/new/deep/file.txt']) {
+        const absolute = join(h.root, path);
+        const old = fs.existsSync(absolute) ? fs.readFileSync(absolute, 'utf8') : undefined;
+        let checks = 0;
+        const result = await upsert(h, tool, absolute, 'fresh content', async () => {
+          if (++checks === 2) {
+            expect(fs.existsSync(absolute)).toBe(old !== undefined);
+            if (old !== undefined) expect(fs.readFileSync(absolute, 'utf8')).toBe(old);
+          }
+          if (checks === 3) expect(fs.readFileSync(absolute, 'utf8')).toBe('fresh content');
+          return h.grant;
+        });
+        expect(result).toMatchObject({ ok: true, data: tool === 'file_write' ? { written: true } : { patched: true },
+          diff: expect.stringContaining('+ fresh content') });
+        expect(checks).toBe(3);
+        expect(fs.readFileSync(absolute, 'utf8')).toBe('fresh content');
+        expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+      }
+    });
+
+    it(`${tool}: refuses managed leaf or intermediate aliases and preserves unmanaged overwrite`, async () => {
+      const h = fixture();
+      symlinkSync(join(h.root, 'safe.txt'), join(h.root, 'alias'));
+      symlinkSync(join(h.root, 'nested'), join(h.root, 'nested-alias'), 'dir');
+      expect(await upsert(h, tool, 'alias', 'wrong')).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF') });
+      expect(await upsert(h, tool, 'nested-alias/new.txt', 'wrong')).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_DIRECTORY') });
+      expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+      expect(fs.existsSync(join(h.root, 'nested/new.txt'))).toBe(false);
+      const local = await h.registry.call(tool, tool === 'file_write' ? { path: 'alias', content: 'local' } : { path: 'alias', newText: 'local', oldText: '' });
+      expect(local.ok).toBe(true);
+      expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('local');
+    });
+
+    it(`${tool}: fails closed if authority is revoked or an existing parent is swapped before mutation`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      let checks = 0;
+      expect(await upsert(h, tool, 'nested/missing/deep/file.txt', 'wrong', async () => {
+        if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+        return h.grant;
+      })).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+      expect(fs.existsSync(join(h.root, 'nested/missing'))).toBe(false);
+      checks = 0;
+      expect(await upsert(h, tool, 'nested/missing/deep/file.txt', 'wrong', async () => {
+        if (++checks === 2) {
+          renameSync(join(h.root, 'nested'), join(h.parent, 'moved'));
+          mkdirSync(join(h.root, 'nested'));
+        }
+        return h.grant;
+      })).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+      expect(fs.existsSync(join(h.root, 'nested/missing'))).toBe(false);
+      expect(fs.existsSync(join(h.parent, 'moved/missing'))).toBe(false);
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+    });
+
+    it(`${tool}: never overwrites an inode or parent that appears after preparing a missing destination`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      for (const path of ['nested/new.txt', 'nested/newdir/new.txt']) {
+        const absolute = join(h.root, path);
+        let checks = 0;
+        const result = await upsert(h, tool, path, 'wrong', async () => {
+          if (++checks === 2) {
+            if (path.includes('newdir')) mkdirSync(join(h.root, 'nested/newdir'));
+            writeFileSync(absolute, 'concurrent sentinel');
+          }
+          return h.grant;
+        });
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_EDIT_CONTEXT_CHANGED') });
+        expect(result.diff).toBeUndefined();
+        expect(fs.readFileSync(absolute, 'utf8')).toBe('concurrent sentinel');
+        expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+      }
+    });
+
+    it(`${tool}: refuses an independently modified existing inode and withholds post-creation diff if revoked`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      let checks = 0;
+      expect(await upsert(h, tool, 'safe.txt', 'wrong', async () => {
+        if (++checks === 2) writeFileSync(join(h.root, 'safe.txt'), 'concurrent sentinel');
+        return h.grant;
+      })).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_EDIT_CONTEXT_CHANGED') });
+      expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('concurrent sentinel');
+      checks = 0;
+      const result = await upsert(h, tool, 'nested/new/created.txt', 'new', async () => {
+        if (++checks === 3) throw new Error('WORKSPACE_BINDING_STALE');
+        return h.grant;
+      });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Do not retry automatically'), execution: 'outcome_uncertain' });
+      expect(result.diff).toBeUndefined();
+      expect(result.data).toBeUndefined();
+      expect(fs.readFileSync(join(h.root, 'nested/new/created.txt'), 'utf8')).toBe('new');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+    });
+
+    it(`${tool}: refuses an exclusive leaf collision at the actual create syscall without changing the competitor`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      const originalOpen = fs.openSync;
+      const absolute = join(h.root, 'nested/new.txt');
+      let collided = false;
+      const spy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+        if (!collided && typeof path === 'string' && path.endsWith('/new.txt') &&
+            typeof flags === 'number' && (flags & fs.constants.O_CREAT) !== 0) {
+          collided = true;
+          expect(flags & fs.constants.O_EXCL).toBeTruthy();
+          expect(flags & fs.constants.O_NOFOLLOW).toBeTruthy();
+          writeFileSync(absolute, 'new competitor');
+        }
+        return originalOpen(path, flags, mode);
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = await upsert(h, tool, 'nested/new.txt', 'wrong');
+        expect(collided).toBe(true);
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining('EEXIST') });
+        expect(result.execution).not.toBe('outcome_uncertain');
+        expect(result.diff).toBeUndefined();
+        expect(fs.readFileSync(absolute, 'utf8')).toBe('new competitor');
+        expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+    });
+
+    it(`${tool}: detects a newly-created leaf swapped before writing, does not touch either replacement or detached leaf`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      const originalOpen = fs.openSync;
+      const absolute = join(h.root, 'nested/new.txt');
+      const detached = join(h.parent, 'new.txt');
+      let swapped = false;
+      const spy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+        const fd = originalOpen(path, flags, mode);
+        if (!swapped && typeof path === 'string' && path.endsWith('/new.txt') &&
+            typeof flags === 'number' && (flags & fs.constants.O_CREAT) !== 0) {
+          swapped = true;
+          renameSync(absolute, detached);
+          writeFileSync(absolute, 'replacement sentinel');
+        }
+        return fd;
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = await upsert(h, tool, 'nested/new.txt', 'wrong');
+        expect(swapped).toBe(true);
+        expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+        expect(result.diff).toBeUndefined();
+        expect(fs.readFileSync(absolute, 'utf8')).toBe('replacement sentinel');
+        expect(fs.readFileSync(detached, 'utf8')).toBe('');
+        expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+    });
+
+    it(`${tool}: never follows a symlink replacing a newly-created directory before the directory identity open`, async () => {
+      const h = fixture();
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      const originalMkdir = fs.mkdirSync;
+      const absolute = join(h.root, 'nested/newdir');
+      const detached = join(h.parent, 'newdir');
+      const external = join(h.parent, 'external');
+      mkdirSync(external);
+      let swapped = false;
+      const spy = vi.spyOn(fs, 'mkdirSync').mockImplementation((path, options) => {
+        const result = originalMkdir(path, options);
+        if (!swapped && typeof path === 'string' && path.endsWith('/newdir')) {
+          swapped = true;
+          renameSync(absolute, detached);
+          symlinkSync(external, absolute, 'dir');
+        }
+        return result;
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = await upsert(h, tool, 'nested/newdir/file.txt', 'wrong');
+        expect(swapped).toBe(true);
+        expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+        expect(result.diff).toBeUndefined();
+        expect(fs.existsSync(join(external, 'file.txt'))).toBe(false);
+        expect(fs.existsSync(join(detached, 'file.txt'))).toBe(false);
+        expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+    });
+
+    it(`${tool}: preserves hard path denials, rejects nonregular leaves, and imposes no new write-size quota`, async () => {
+      const h = fixture();
+      symlinkSync(join(h.root, '.env'), join(h.root, 'not-env'));
+      for (const path of ['.env', 'not-env', 'nested/.env']) {
+        expect(await upsert(h, tool, path, 'wrong')).toMatchObject({ ok: false, error: expect.stringContaining('denied by policy') });
+      }
+      execFileSync('mkfifo', [join(h.root, 'fifo')]);
+      for (const path of ['nested', 'fifo']) {
+        expect(await upsert(h, tool, path, 'wrong')).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF') });
+      }
+      expect(fs.readFileSync(join(h.root, '.env'), 'utf8')).toBe('denied sentinel');
+      expect(fs.readFileSync(join(h.root, 'nested/.env'), 'utf8')).toBe('nested denied sentinel');
+      const absolute = join(h.root, 'large.txt');
+      const payload = 'a'.repeat(2_000_001);
+      expect(await upsert(h, tool, absolute, payload)).toMatchObject({ ok: true });
+      expect(fs.readFileSync(absolute, 'utf8')).toBe(payload);
+    });
+  }
 });
 
 describe.skipIf(!supportsBackend)('managed file_read_many via held workspace descriptors', () => {

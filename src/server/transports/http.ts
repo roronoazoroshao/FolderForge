@@ -1,4 +1,4 @@
-import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse, type OutgoingHttpHeaders, type OutgoingHttpHeader } from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE, requestBodyTooLargeMessage } from '@modelcontextprotocol/sdk/server/requestBody.js';
@@ -411,7 +411,69 @@ function writeInvalidOAuthToken(res: ServerResponse, runtime: OAuthRuntime): voi
 
 // The check belongs to this HTTP exchange, never the long-lived legacy
 // session. A subsequent request may carry a renewed, equivalent JWT.
-type RequestCredentialCheck = () => boolean;
+interface RequestCredentialCheck {
+  requireFresh: () => boolean;
+  expiresAtMs: number;
+}
+
+// Node clamps larger timeout delays to 1ms. Re-arm long JWT lifetimes and
+// recheck the wall clock rather than shortening the credential's validity.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** Fence only the successful standalone GET response. The pinned SDK's Node
+ * adapter writes SSE chunks via ServerResponse.write and cancels its reader
+ * on response close. Destroying this response therefore disconnects just
+ * this stream, not the session or a later GET using a renewed JWT. */
+function fenceOAuthGetStream(res: ServerResponse, expiresAtMs: number): void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cleanup = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    res.off('close', cleanup);
+    res.off('finish', cleanup);
+  };
+  const schedule = (): void => {
+    if (res.destroyed || res.writableEnded) return;
+    timer = setTimeout(() => {
+      if (res.destroyed || res.writableEnded) return;
+      if (Date.now() >= expiresAtMs) res.destroy();
+      else schedule();
+    }, Math.max(1, Math.min(MAX_TIMEOUT_MS, expiresAtMs - Date.now())));
+    timer.unref();
+  };
+  res.once('close', cleanup);
+  res.once('finish', cleanup);
+
+  // Arm only after the SDK accepts the GET. Its 400/406/409 responses keep
+  // their usual semantics, and a rejected competing GET cannot affect the
+  // live stream. Even when already expired, schedule asynchronously so the
+  // SDK adapter can attach its stream-cancellation listener first.
+  const writeHead = res.writeHead.bind(res);
+  res.writeHead = (
+    status: number,
+    statusMessageOrHeaders?: string | OutgoingHttpHeaders | OutgoingHttpHeader[],
+    headers?: OutgoingHttpHeaders | OutgoingHttpHeader[],
+  ): ServerResponse => {
+    const result = typeof statusMessageOrHeaders === 'string'
+      ? writeHead(status, statusMessageOrHeaders, headers)
+      : writeHead(status, statusMessageOrHeaders);
+    if (status === 200) schedule();
+    return result;
+  };
+
+  // A timer alone is not an egress fence: a notification can reach the
+  // adapter before the expiry callback runs (event loop delay / clock jump).
+  const write = res.write.bind(res);
+  type WriteCallback = (error: Error | null | undefined) => void;
+  res.write = (chunk: unknown, encodingOrCallback?: BufferEncoding | WriteCallback, callback?: WriteCallback): boolean => {
+    if (res.statusCode === 200 && Date.now() >= expiresAtMs) {
+      res.destroy();
+      return false;
+    }
+    return typeof encodingOrCallback === 'string'
+      ? write(chunk, encodingOrCallback, callback)
+      : write(chunk, encodingOrCallback);
+  };
+}
 
 /** Bind the MCP server to a hardened Streamable HTTP transport with durable sessions. */
 export async function startHttpTransport(
@@ -517,7 +579,7 @@ export async function startHttpTransport(
     return false;
   };
   const requireRequestAuthority = (res: ServerResponse, credentialCheck?: RequestCredentialCheck): boolean =>
-    requireBoundProject(res) && (!credentialCheck || credentialCheck());
+    requireBoundProject(res) && (!credentialCheck || credentialCheck.requireFresh());
 
   const denyManagedAuthority = (res: ServerResponse): void => writeJson(res, 403, {
     jsonrpc: '2.0', id: null,
@@ -665,6 +727,11 @@ export async function startHttpTransport(
       try {
         await server.connect(transport as Transport);
         if (!await requireManagedAuthority(res, managedScope?.guard) || !requireRequestAuthority(res, credentialCheck)) return;
+        if (req.method === 'GET' && credentialCheck) {
+          // The SDK also permits GET SSE on its temporary stateless transport
+          // when no Mcp-Session-Id was supplied. Fence that exchange as well.
+          fenceOAuthGetStream(res, credentialCheck.expiresAtMs);
+        }
         await transport.handleRequest(req, res, parsedBody);
       } finally {
         managedScope?.close();
@@ -822,6 +889,9 @@ export async function startHttpTransport(
         return;
       }
 
+      if (req.method === 'GET' && credentialCheck) {
+        fenceOAuthGetStream(res, credentialCheck.expiresAtMs);
+      }
       session.activeRequests += 1;
       try {
         await session.transport.handleRequest(req, res, legacySessionBody);
@@ -1029,12 +1099,15 @@ export async function startHttpTransport(
           // transport boundary before dispatch, using jose's clock tolerance.
           const expiry = verified.expiresAt;
           const tolerance = runtime.config.clockToleranceSeconds ?? 5;
+          const expiresAtMs = Math.ceil(expiry + tolerance) * 1000;
           const requireFreshCredential = (): boolean => {
-            if (expiry > Math.floor(Date.now() / 1000) - tolerance) return true;
+            if (Date.now() < expiresAtMs) return true;
             writeInvalidOAuthToken(res, runtime);
             return false;
           };
-          await handleMcp(req, res, runtime.principalFor(verified), undefined, requireFreshCredential);
+          await handleMcp(req, res, runtime.principalFor(verified), undefined, {
+            requireFresh: requireFreshCredential, expiresAtMs,
+          });
           return;
         }
 

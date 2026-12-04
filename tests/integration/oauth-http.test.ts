@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT, type KeyLike } from 'jose';
+import { decodeJwt, exportJWK, generateKeyPair, SignJWT, type KeyLike } from 'jose';
 import type { ToolDefinition, ToolPrincipal, ToolResult } from '../../src/core/types.js';
 import type { ToolRegistry } from '../../src/tools/registry.js';
 import type { Container } from '../../src/runtime/container.js';
@@ -279,12 +279,14 @@ async function startOAuthMcp(options?: {
   container?: Container;
   workspaceBinding?: HttpTransportOptions['workspaceBinding'];
   protocolMode?: HttpTransportOptions['protocolMode'];
+  clockToleranceSeconds?: number;
 }): Promise<{
   key: TestKey;
   auth: AuthorizationFixture;
   resource: string;
   base: string;
   server: HttpServer;
+  mcpServers: ReturnType<typeof createMcpServer>[];
   calls: Array<{ name: string; principal?: ToolPrincipal }>;
 }> {
   const key = options?.key ?? (await createKey('key-1'));
@@ -293,14 +295,18 @@ async function startOAuthMcp(options?: {
   const base = `http://127.0.0.1:${port}`;
   const resource = `${base}/mcp`;
   const { registry, calls } = createRegistryFixture();
+  const mcpServers: ReturnType<typeof createMcpServer>[] = [];
   const server = await startHttpTransport(
-    (principal) =>
-      createMcpServer(registry, {
+    (principal) => {
+      const mcpServer = createMcpServer(registry, {
         name: 'folderforge-oauth-test',
         version: '0.0.0',
         principal,
         ...(options?.container ? { container: options.container } : {}),
-      }),
+      });
+      mcpServers.push(mcpServer);
+      return mcpServer;
+    },
     {
       host: '127.0.0.1',
       port,
@@ -318,7 +324,7 @@ async function startOAuthMcp(options?: {
         writeScope: 'folderforge:write',
         clientRegistration: 'cimd',
         algorithms: ['RS256'],
-        clockToleranceSeconds: 0,
+        clockToleranceSeconds: options?.clockToleranceSeconds ?? 0,
         requestTimeoutMs: 2_000,
         jwksCacheTtlMs: 60_000,
         jwksCooldownMs: 0,
@@ -327,7 +333,7 @@ async function startOAuthMcp(options?: {
     }
   );
   servers.push(server);
-  return { key, auth, resource, base, calls, server };
+  return { key, auth, resource, base, calls, server, mcpServers };
 }
 
 async function initializeOAuthSession(resource: string, token: string): Promise<string> {
@@ -347,6 +353,29 @@ async function initializeOAuthSession(resource: string, token: string): Promise<
   expect(acknowledged.status).toBe(202);
   await acknowledged.text();
   return sessionId!;
+}
+
+async function readSse(reader: ReadableStreamDefaultReader<Uint8Array>, timeoutMs = 2_000): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read().then(chunk => chunk.done ? 'closed' : new TextDecoder().decode(chunk.value), () => 'closed'),
+      new Promise<string>(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs); }),
+    ]);
+  } finally { if (timer) clearTimeout(timer); }
+}
+
+async function openOAuthSse(resource: string, token: string, sessionId?: string): Promise<ReadableStreamDefaultReader<Uint8Array>> {
+  const response = await fetch(resource, {
+    headers: {
+      authorization: `Bearer ${token}`, accept: 'text/event-stream',
+      ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+    },
+  });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('content-type')).toContain('text/event-stream');
+  expect(response.headers.get('mcp-session-id')).toBe(sessionId ?? null);
+  return response.body!.getReader();
 }
 
 describe('OAuth HTTP MCP protocol', () => {
@@ -511,6 +540,145 @@ describe('OAuth HTTP MCP protocol', () => {
       }
     }
   );
+
+  it.each([
+    { clockToleranceSeconds: 0, mode: 'legacy-unbound' },
+    { clockToleranceSeconds: 5, mode: 'dual-bound' },
+  ] as const)('fences standalone GET SSE at the JWT expiry boundary ($mode, $clockToleranceSeconds seconds tolerance)', async ({ clockToleranceSeconds, mode }) => {
+    const root = mkdtempSync(join(tmpdir(), 'ff-oauth-stream-'));
+    roots.push(root);
+    const fixture = await startOAuthMcp({
+      clockToleranceSeconds,
+      ...(mode === 'dual-bound' ? {
+        protocolMode: 'dual', workspaceBinding: { root, currentRoot: () => root },
+      } : {}),
+    });
+    const tokenOptions = { key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource };
+    const token = await signToken(tokenOptions);
+    const sessionId = await initializeOAuthSession(fixture.resource, token);
+    const reader = await openOAuthSse(fixture.resource, token, sessionId);
+    let renewedReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const mcpServer = fixture.mcpServers[0]!;
+    const deadline = (decodeJwt(token).exp! + clockToleranceSeconds) * 1000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // Advance wall time only: the expiry timer has NOT fired. The outgoing
+      // notification must still be fenced, even after a delayed timer.
+      vi.setSystemTime(deadline - 1);
+      await mcpServer.sendToolListChanged();
+      expect(await readSse(reader)).toContain('notifications/tools/list_changed');
+      vi.setSystemTime(deadline);
+      await mcpServer.sendToolListChanged();
+      expect(await readSse(reader)).toBe('closed');
+
+      // Expiry belongs to this GET, not the MCP session. A renewed token
+      // with equivalent claims can immediately reconnect and receive events.
+      const renewed = await signToken(tokenOptions);
+      renewedReader = await openOAuthSse(fixture.resource, renewed, sessionId);
+      await mcpServer.sendToolListChanged();
+      expect(await readSse(renewedReader)).toContain('notifications/tools/list_changed');
+      const allowed = await rpc(fixture.resource, renewed, 'tools/call', { name: 'read_test', arguments: {} }, 2,
+        { 'mcp-session-id': sessionId });
+      expect(allowed.response.status).toBe(200);
+      expect(fixture.calls.map(call => call.name)).toEqual(['read_test']);
+    } finally {
+      vi.useRealTimers();
+      await reader.cancel().catch(() => {});
+      await renewedReader?.cancel().catch(() => {});
+    }
+  });
+
+  it('closes an idle OAuth GET stream at expiry without revoking the MCP session', async () => {
+    const fixture = await startOAuthMcp();
+    const tokenOptions = { key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource };
+    const longToken = await signToken(tokenOptions);
+    const sessionId = await initializeOAuthSession(fixture.resource, longToken);
+    const shortToken = await signToken({ ...tokenOptions, expiresInSeconds: 4 });
+    const reader = await openOAuthSse(fixture.resource, shortToken, sessionId);
+    let renewedReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      // SDK's existing one-GET-per-session conflict remains intact.
+      const duplicate = await fetch(fixture.resource, {
+        headers: {
+          authorization: `Bearer ${longToken}`, accept: 'text/event-stream', 'mcp-session-id': sessionId,
+        },
+      });
+      expect(duplicate.status).toBe(409);
+      await duplicate.text();
+      expect(await readSse(reader, 7_000)).toBe('closed');
+      renewedReader = await openOAuthSse(fixture.resource, longToken, sessionId);
+      await fixture.mcpServers[0]!.sendToolListChanged();
+      expect(await readSse(renewedReader)).toContain('notifications/tools/list_changed');
+    } finally {
+      await reader.cancel().catch(() => {});
+      await renewedReader?.cancel().catch(() => {});
+    }
+  });
+
+  it('also fences an OAuth GET without an MCP session ID, preserving the SDK stateless route', async () => {
+    const fixture = await startOAuthMcp();
+    const tokenOptions = { key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource };
+    const token = await signToken(tokenOptions);
+    const reader = await openOAuthSse(fixture.resource, token);
+    const mcpServer = fixture.mcpServers[0]!;
+    let renewedReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await mcpServer.sendToolListChanged();
+      expect(await readSse(reader)).toContain('notifications/tools/list_changed');
+      vi.setSystemTime(decodeJwt(token).exp! * 1000);
+      await mcpServer.sendToolListChanged();
+      expect(await readSse(reader)).toBe('closed');
+
+      const renewed = await signToken(tokenOptions);
+      renewedReader = await openOAuthSse(fixture.resource, renewed);
+      expect(fixture.mcpServers).toHaveLength(2);
+      await fixture.mcpServers[1]!.sendToolListChanged();
+      expect(await readSse(renewedReader)).toContain('notifications/tools/list_changed');
+    } finally {
+      vi.useRealTimers();
+      await reader.cancel().catch(() => {});
+      await renewedReader?.cancel().catch(() => {});
+    }
+  });
+
+  it('keeps the renewed GET alive after disconnected and rejected GET deadlines, even beyond Node timer range', async () => {
+    const fixture = await startOAuthMcp();
+    const tokenOptions = { key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource };
+    const longToken = await signToken({ ...tokenOptions, expiresInSeconds: 60 * 24 * 60 * 60 });
+    const sessionId = await initializeOAuthSession(fixture.resource, longToken);
+    const shortToken = await signToken({ ...tokenOptions, expiresInSeconds: 4 });
+    const closed = Promise.withResolvers<void>();
+    fixture.server.prependOnceListener('request', (_incoming, outgoing) => outgoing.once('close', closed.resolve));
+    const reader = await openOAuthSse(fixture.resource, shortToken, sessionId);
+    let renewedReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      await reader.cancel();
+      await closed.promise;
+      renewedReader = await openOAuthSse(fixture.resource, longToken, sessionId);
+      const duplicate = await fetch(fixture.resource, {
+        headers: {
+          authorization: `Bearer ${shortToken}`, accept: 'text/event-stream', 'mcp-session-id': sessionId,
+        },
+      });
+      expect(duplicate.status).toBe(409);
+      await duplicate.text();
+      const malformed = await fetch(fixture.resource, {
+        headers: {
+          authorization: `Bearer ${shortToken}`, accept: 'application/json', 'mcp-session-id': sessionId,
+        },
+      });
+      expect(malformed.status).toBe(406);
+      await malformed.text();
+      const waitMs = decodeJwt(shortToken).exp! * 1000 - Date.now() + 100;
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, waitMs)));
+      await fixture.mcpServers[0]!.sendToolListChanged();
+      expect(await readSse(renewedReader)).toContain('notifications/tools/list_changed');
+    } finally {
+      await reader.cancel().catch(() => {});
+      await renewedReader?.cancel().catch(() => {});
+    }
+  });
 
   it('preserves the legacy unbound OAuth session SDK payload boundary and error order', async () => {
     const fixture = await startOAuthMcp();

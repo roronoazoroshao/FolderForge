@@ -187,6 +187,11 @@ function planBlockEdit(before: string, args: Record<string, unknown>): FileEditP
   return { after, result: { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { replaced: count } } };
 }
 
+function planFileWrite(before: string, args: Record<string, unknown>): FileEditPlan & { after: string } {
+  const after = String(args.content);
+  return { after, result: { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { written: true } } };
+}
+
 function planFilePatch(before: string, args: Record<string, unknown>): FileEditPlan {
   let after: string;
   if (args.oldText) {
@@ -201,14 +206,14 @@ function planFilePatch(before: string, args: Record<string, unknown>): FileEditP
   return { after, result: { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { patched: true } } };
 }
 
-/** Hold the edited inode and directory chain through live authority checks.
- * This narrow existing-leaf operation is not an OS sandbox or an atomic CAS
- * against an unrelated writer. Never fall back to a pathname write. */
-async function managedExistingFileEdit(
+/** Hold the edited inode or missing destination's ancestor chain through live
+ * authority checks. This is not an OS sandbox or an atomic CAS against an
+ * unrelated writer. Never fall back to a pathname write. */
+async function managedFileEdit(
   args: Record<string, unknown>,
   ctx: ToolContext,
   planEdit: (before: string, args: Record<string, unknown>) => FileEditPlan,
-  missingContextIsEmpty = false,
+  missing: 'error' | 'context' | 'create' = 'error',
 ): Promise<ToolResult> {
   const attachment = ctx.control?.workspaceAttachment;
   if (!attachment) throw new Error('WORKSPACE_BINDING_STALE');
@@ -240,9 +245,9 @@ async function managedExistingFileEdit(
       }
       let edit: ReturnType<WorkspaceRootHandle['prepareRelativeLeafEdit']>;
       try {
-        edit = handle.prepareRelativeLeafEdit(leaf);
+        edit = handle.prepareRelativeLeafEdit(leaf, missing === 'create');
       } catch (error) {
-        if (!missingContextIsEmpty || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if (missing !== 'context' || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         // A contextual patch of a missing file historically reports an empty
         // context diagnostic. Revalidate held authority before returning it;
         // neither read nor create anything via a pathname after this failure.
@@ -404,12 +409,15 @@ export function fileTools(): ToolDefinition[] {
         required: ['path', 'content'],
       },
       handler: async (args, ctx) => {
+        if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          return managedFileEdit(args, ctx, planFileWrite, 'create');
+        }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         const before = existsSync(abs) ? readFileSync(abs, 'utf8') : '';
-        const after = String(args.content);
+        const plan = planFileWrite(before, args);
         mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, after, 'utf8');
-        return { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { written: true } };
+        writeFileSync(abs, plan.after, 'utf8');
+        return plan.result;
       },
     }),
 
@@ -430,7 +438,7 @@ export function fileTools(): ToolDefinition[] {
       },
       handler: async (args, ctx) => {
         if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
-          return managedExistingFileEdit(args, ctx, planBlockEdit);
+          return managedFileEdit(args, ctx, planBlockEdit);
         }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         const before = readFileSync(abs, 'utf8');
@@ -451,10 +459,8 @@ export function fileTools(): ToolDefinition[] {
         required: ['path', 'newText'],
       },
       handler: async (args, ctx) => {
-        // Only the contextual patch is an existing-leaf edit. Creating or
-        // replacing without context still needs a separate descriptor write primitive.
-        if (args.oldText && ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
-          return managedExistingFileEdit(args, ctx, planFilePatch, true);
+        if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          return managedFileEdit(args, ctx, planFilePatch, args.oldText ? 'context' : 'create');
         }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         const before = existsSync(abs) ? readFileSync(abs, 'utf8') : '';

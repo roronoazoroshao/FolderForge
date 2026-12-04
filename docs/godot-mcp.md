@@ -125,11 +125,18 @@ Headless mode or a missing/empty viewport reports an error, not a successful
 screenshot.
 
 Image integrity and per-payload memory/byte guards are not a usage quota.
-The runtime bridge still uses unauthenticated loopback TCP, including legacy
-pre-JSON response accumulation without a general framing bound. Matching
-request IDs and validating PNG bytes do not establish bridge identity or
-native-render provenance. SDK/TCP fixture evidence is not a native viewport
-playtest or external chat-web acceptance.
+Updated managed game runs use a per-run environment key and FFG1 mutual
+nonce/HMAC authentication over exact bounded request and response frames.
+The selected managed run is bound to the caller principal, canonical workspace
+and, where present, verified attachment fingerprint. An unlaunched or retired
+managed authority cannot use a plaintext listener. Upgrade the addon as well
+as FolderForge; pre-managed unbound external/manual legacy runs still use
+unauthenticated loopback TCP. The key is not an OS sandbox or encryption,
+and process retirement, durable restart, same-UID inspection, hostile project
+code and already-dispatched operations remain distinct risks. Authenticated
+PNG transport alone does not establish native-render provenance. SDK/TCP
+fixture evidence is not a native viewport playtest or external chat-web
+acceptance.
 
 ### 6. Runtime Inspection (3)
 `game_get_ui` (LOW/RUN), `game_get_scene_tree` (LOW/RUN),
