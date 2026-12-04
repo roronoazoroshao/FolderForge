@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest, type Server as HttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,11 @@ import type { ToolPrincipal } from '../../src/core/types.js';
 import { workspaceFingerprint } from '../../src/operator/trusted-host-scope.js';
 import type { ManagedAuthorizedRunContext } from '../../src/workspace/workspace-context.js';
 import { startHttpTransport, type HttpTransportOptions } from '../../src/server/transports/http.js';
+import { Container } from '../../src/runtime/container.js';
+import { defaultConfig } from '../../src/runtime/config.js';
+import { buildRegistry } from '../../src/tools/index.js';
+import { createMcpServer } from '../../src/server/mcp-server.js';
+
 
 const token = 'managed-authority-http-fixture';
 const digest = createHash('sha256').update(token).digest('hex');
@@ -32,7 +37,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-async function fixture(protocolMode: 'legacy' | 'dual' = 'legacy', sessionTtlMs?: number) {
+async function fixture(protocolMode: 'legacy' | 'dual' = 'legacy', sessionTtlMs?: number, realTools = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ff-managed-http-')));
   roots.push(root);
   let revision = 1;
@@ -60,10 +65,17 @@ async function fixture(protocolMode: 'legacy' | 'dual' = 'legacy', sessionTtlMs?
       ...contextOverride,
     };
   };
+  const config = defaultConfig(root);
+  config.policy.defaultMode = 'danger';
+  const container = realTools ? new Container(config) : undefined;
+  const registry = container ? buildRegistry(container) : undefined;
   const server = await startHttpTransport((principal, guard) => {
     factories++;
     if (guard) guards.push(guard);
     expect(principal.capsuleId).toBeUndefined(); // logical Fleet identity is not Workspace Capsule authorization
+    if (container && registry && guard) {
+      return createMcpServer(registry, { name: 'managed-fixture', version: '1', container, principal, managedAuthority: guard });
+    }
     const sdk = new Server({ name: 'managed-fixture', version: '1' }, { capabilities: { tools: {} } });
     sdk.setRequestHandler(ListToolsRequestSchema, async () => {
       dispatches++;
@@ -135,6 +147,37 @@ async function fixture(protocolMode: 'legacy' | 'dual' = 'legacy', sessionTtlMs?
 }
 
 describe('private managed static HTTP authority', () => {
+  it.skipIf(process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch))(
+    'delivers only an uncertain receipt when real managed delete loses authority after unlink', async () => {
+      const f = await fixture('legacy', undefined, true);
+      const target = join(f.root, 'private-delete-target.txt');
+      const next = join(f.root, 'preserve-next.txt');
+      writeFileSync(target, 'private sentinel');
+      writeFileSync(next, 'preserve sentinel');
+      const sessionId = await f.connectWithoutBackgroundSse();
+      f.onAuthorize(async () => { if (!existsSync(target)) f.revoke(); });
+      const headers = { 'mcp-session-id': sessionId, 'mcp-protocol-version': '2025-11-25' };
+      const response = await f.rpc('tools/call', { name: 'file_delete', arguments: { path: 'private-delete-target.txt' } }, headers);
+      expect(response.status).toBe(200);
+      expect(existsSync(target)).toBe(false);
+      const payload = response.body.split('\n').find(line => line.startsWith('data: '))?.slice(6) ?? response.body;
+      const envelope = JSON.parse(payload);
+      expect(envelope.result).toEqual({
+        isError: true,
+        content: [
+          { type: 'text', text: 'WORKSPACE_AUTHORITY_STALE: Execution may have occurred. Result withheld. Do not retry automatically.' },
+          { type: 'text', text: JSON.stringify({ execution: 'outcome_uncertain' }, null, 2) },
+        ],
+      });
+      expect(response.body).not.toContain('private-delete-target');
+      expect(response.body).not.toContain('private-broker-error');
+      const rejected = await f.rpc('tools/call', { name: 'file_delete', arguments: { path: 'preserve-next.txt' } }, headers);
+      expect(rejected.status).toBe(403);
+      expect(existsSync(next)).toBe(true);
+    },
+  );
+
+
   it('passes only verified full digest and server-issued scoped identity, then rechecks each exchange', async () => {
     const f = await fixture();
     const connected = await f.connect();

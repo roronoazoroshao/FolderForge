@@ -82,6 +82,90 @@ async function create(client: Client) {
   return id!;
 }
 
+describe('legacy SDK managed mutation receipt', () => {
+  it.each(['during the handler', 'at delivery'] as const)(
+    'returns a generic uncertain receipt when authority is revoked %s',
+    async (revocationPoint) => {
+      const fixture = setup();
+      const name = 'test_managed_receipt_mutation';
+      const privateMarker = 'private mutation result';
+      let live = true;
+      let executions = 0;
+      fixture.registry.register(defineTool({
+        name, description: 'Disposable managed mutation', group: 'file', risk: 'LOW', mutates: true,
+        inputSchema: { type: 'object' },
+        handler: async () => {
+          executions++;
+          if (revocationPoint === 'during the handler') live = false;
+          return {
+            ok: true,
+            data: { marker: privateMarker },
+            diff: privateMarker,
+            content: [{ type: 'text', text: privateMarker }],
+          };
+        },
+      }));
+      const managed = await fixture.connect(1, undefined, undefined, undefined, () => live);
+      const original = fixture.registry.callAgent.bind(fixture.registry);
+      let registryResult: Awaited<ReturnType<typeof original>> | undefined;
+      const observed = vi.spyOn(fixture.registry, 'callAgent').mockImplementation(async (...args) => {
+        const result = await original(...args);
+        if (args[0] === name) {
+          registryResult = result;
+          // Revoke after the real registry has authorized its result, before SDK delivery.
+          if (revocationPoint === 'at delivery') live = false;
+        }
+        return result;
+      });
+      try {
+        const response = await call(managed, name).catch((error: unknown) => ({
+          code: error instanceof Error && 'code' in error ? error.code : undefined,
+          message: error instanceof Error ? error.message : String(error),
+          data: error instanceof Error && 'data' in error ? error.data : undefined,
+        }));
+
+        expect(executions).toBe(1);
+        if (revocationPoint === 'during the handler') {
+          expect(registryResult).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+        } else {
+          expect(registryResult).toMatchObject({ ok: true, execution: 'executed', data: { marker: privateMarker } });
+        }
+        expect(JSON.stringify(response)).not.toContain(privateMarker);
+        expect(response).toMatchObject({
+          isError: true,
+          content: expect.arrayContaining([
+            expect.objectContaining({ type: 'text', text: expect.stringMatching(/do not retry automatically/i) }),
+            expect.objectContaining({ type: 'text', text: expect.stringMatching(/"execution"\s*:\s*"outcome_uncertain"/) }),
+          ]),
+        });
+      } finally {
+        observed.mockRestore();
+      }
+    },
+  );
+
+  it('denies delivery of a read when managed authority is revoked during its handler', async () => {
+    const fixture = setup();
+    const privateMarker = 'private read result';
+    let live = true;
+    let executions = 0;
+    fixture.registry.register(defineTool({
+      name: 'test_managed_receipt_read', description: 'Disposable managed read', group: 'file', risk: 'LOW', mutates: false,
+      inputSchema: { type: 'object' },
+      handler: async () => {
+        executions++;
+        live = false;
+        return { ok: true, data: { marker: privateMarker } };
+      },
+    }));
+    const managed = await fixture.connect(1, undefined, undefined, undefined, () => live);
+    const response = call(managed, 'test_managed_receipt_read');
+    await expect(response).rejects.toThrow(/WORKSPACE_BINDING_STALE/);
+    await expect(response).rejects.not.toThrow(/private read result|outcome_uncertain/);
+    expect(executions).toBe(1);
+  });
+});
+
 describe('SDK managed persistent workflow authority', () => {
   it('isolates grant/lease generations across workflow tools, proof tools and resources; permits same-grant reconnect', async () => {
     const fixture = setup();
@@ -232,7 +316,14 @@ describe('SDK managed persistent workflow authority', () => {
       await running;
       live = false;
       release();
-      await expect(dispatched).rejects.toThrow(/WORKSPACE_BINDING_STALE/);
+      const receipt = await dispatched;
+      expect(receipt).toEqual({
+        isError: true,
+        content: [
+          { type: 'text', text: 'WORKSPACE_AUTHORITY_STALE: Execution may have occurred. Result withheld. Do not retry automatically.' },
+          { type: 'text', text: JSON.stringify({ execution: 'outcome_uncertain' }, null, 2) },
+        ],
+      });
       const persisted = fixture.container.workflows.get(id);
       expect(persisted).toMatchObject({ state: 'running', steps: [{ state: 'running', attempts: 1 }] });
       expect(persisted.steps[0]?.evidence).toBeUndefined();

@@ -336,6 +336,54 @@ async function managedFileCopy(args: Record<string, unknown>, ctx: ToolContext):
   }
 }
 
+/** Managed regular-leaf unlink with held parents and live grant checks.
+ * Namespace races between the final identity check and unlink are not atomic. */
+async function managedFileDelete(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+  const attachment = ctx.control?.workspaceAttachment;
+  if (!attachment) throw new Error('WORKSPACE_BINDING_STALE');
+  const initial = await attachment();
+  const grant = { canonicalRoot: initial.canonicalRoot, workspaceFingerprint: initial.workspaceFingerprint };
+  if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  const rawPath = String(args.path);
+  const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, rawPath));
+  const checkPath = (): void => {
+    ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
+    if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
+      throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+    }
+  };
+  const handle = openWorkspaceRootHandle(grant, () => {
+    if (ctx.container.projectRoot() !== grant.canonicalRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
+  });
+  const revalidate = async (): Promise<void> => {
+    const current = await attachment();
+    if (current.canonicalRoot !== grant.canonicalRoot || current.workspaceFingerprint !== grant.workspaceFingerprint) {
+      throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    }
+    checkPath();
+    handle.assertCurrent();
+  };
+  let mutationStarted = false;
+  try {
+    try {
+      checkPath();
+      const deletion = handle.prepareRegularDelete(leaf);
+      await revalidate();
+      deletion.commit(() => { mutationStarted = true; });
+      await revalidate();
+      return { ok: true, data: { deleted: rawPath } };
+    } finally { handle.close(); }
+  } catch (error) {
+    if (!mutationStarted) throw error;
+    return {
+      ok: false,
+      error: 'WORKSPACE_DELETE_OUTCOME_UNCERTAIN: deletion may have completed; result withheld. Do not retry automatically.',
+      execution: 'outcome_uncertain',
+    };
+  }
+}
+
 /**
  * Directory copies must never import symlinks or special filesystem entries.
  * A copied symlink can re-introduce an out-of-workspace alias even when the
@@ -711,11 +759,14 @@ export function fileTools(): ToolDefinition[] {
 
     defineTool({
       name: 'file_delete',
-      description: 'Delete a file within the workspace. Requires approval by default.',
+      description: 'Delete a file within the workspace. Managed Linux supports regular single-link leaves only. Requires approval by default.',
       group: 'file',
       mutates: true,
       inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
       handler: async (args, ctx) => {
+        if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          return managedFileDelete(args, ctx);
+        }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         if (!existsSync(abs)) return { ok: false, error: 'File does not exist.' };
         unlinkSync(abs);

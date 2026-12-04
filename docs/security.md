@@ -431,8 +431,32 @@ other file operations, startup, subprocesses and other platforms still lack
 this descriptor proof. Same-UID adversaries remain outside OS confinement
 claims; owner-host qualification remains outstanding.
 
-**Managed regular-file copy candidate (UA-002; integration pending):** On
-supported Linux x64/arm64, the candidate restricts managed `file_copy` to
+**Managed regular-file delete candidate (UA-002; integration pending):**
+On Linux x64/arm64, managed delete pins an ordinary same-device single-link
+regular leaf and its existing lexical directory chain. Recheck live grant
+and hard path policy before unlink and before reporting success; verify the
+held inode has zero links and the original name is absent. Reject aliases
+and unsupported entries rather than falling back to legacy pathname
+semantics. Once unlink may have started, any subsequent failure reports
+`outcome_uncertain`; do not automatically retry or attempt pathname rollback.
+Unmanaged and other-platform behavior is unchanged. This narrows asynchronous
+broker/ancestor races and detects inconsistent outcomes; **unlink is still a
+namespace operation, not an atomic compare-and-delete by inode**. A competing
+same-UID process can replace the final name after the last check, and the
+wrong entry may be unlinked; the final checks do not prove which entry was removed. No OS
+containment, mount policy, or general namespace race immunity is claimed.
+Managed move still uses legacy pathname semantics. Existing approval and
+P0 Unlimited invariants remain; C0 and external-client acceptance stay HOLD.
+For synchronous legacy MCP mutations and same-session replay, a failed final
+managed-authority check after possible execution emits only a fixed
+`outcome_uncertain` receipt (no original data, diff, operation ID or broker
+error). Initial checks and known-not-started denial remain fail closed;
+read delivery, modern read-only adapter and task augmentation are unchanged.
+This is not durable replay across sessions or a delivery guarantee on a lost
+transport.
+
+**Managed regular-file copy (UA-002; merged #272):** On
+supported Linux x64/arm64, #272 restricts managed `file_copy` to
 regular single-link source leaves and regular single-link existing overwrite
 destinations under already-existing parent chains. Retain the hard path
 policy and live broker/grant authority; pin source/destination identities
@@ -444,15 +468,14 @@ owner/group and already-open descriptor isolation are not certified.
 Refuse unsupported directory/recursive copy and missing ancestor
 creation in this managed scope, rather than falling back to pathname copies.
 This is a deliberate managed-scope compatibility restriction; unmanaged and
-other-platform behavior is unchanged and not newly qualified. Move/delete
-still use legacy pathname semantics and are not covered by this candidate.
+other-platform behavior is unchanged and not newly qualified. Move/delete were not covered by #272.
 A held descriptor does not provide atomic namespace CAS against unrelated
 writers; broader mount/hardlink, last-check, same-UID and OS containment
 claims are excluded. Preserve uncertain-outcome semantics if mutation may
 have started. Exact baseline clobber RED and permission regression RED are
 GREEN in the candidate; managed focused suite 68 PASS / 2 platform skips
 (70 total, exit 0, eight copy tests). Independent internal source reviews
-are not formal GitHub APPROVED. Full suite, CI and integration remain pending.
+are not formal GitHub APPROVED. PR #272 and exact main CI completed 8/8; see the final PR receipt for integration evidence.
 
 **Directory-bound scope migration (UA-002):** New scoped grants bind the
 canonical path and directory filesystem fingerprint (device, inode, birth time).
