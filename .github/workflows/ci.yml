@@ -42,23 +42,6 @@ jobs:
         run: node node_modules/playwright-core/cli.js install --with-deps chromium
       - name: Run strict pixel diff and 390px viewport assertions
         run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
-      # The package-local MCP child may pin a different Playwright revision
-      # from the root visual SPA suite. Resolve and install that exact runtime.
-      - name: Install exact package-local Playwright MCP Chromium
-        run: node --import tsx src/main.ts setup browser --with-deps
-      - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
-        env:
-          FF_NATIVE_BROWSER_GOLDEN: '1'
-        # Ubuntu 24.04 restricts unprivileged user namespaces for downloaded
-        # Chromium. Use Chromium's documented installed Chrome SUID sandbox
-        # helper only for this fixture; keep the exact child binary sandboxed.
-        run: |
-          sandbox=/opt/google/chrome/chrome-sandbox
-          if [[ ! -f "$sandbox" || -L "$sandbox" || ! -x "$sandbox" || ! -u "$sandbox" || "$(stat -c '%u:%a' "$sandbox")" != '0:4755' ]]; then
-            echo "::error::Expected the installed root-owned mode-4755 Google Chrome sandbox helper"
-            exit 1
-          fi
-          CHROME_DEVEL_SANDBOX="$sandbox" npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
 
   compatibility:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
@@ -175,6 +158,19 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      # Keep the Ubuntu visual pixel baseline unchanged. The native pinned
+      # MCP child requires a real Chromium sandbox; macOS needs no Linux
+      # userns or SUID-helper exception. Install exactly the child's runtime.
+      - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
+        if: matrix.os == 'macos-latest' && matrix.node == 22
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '0'
+          FF_NATIVE_BROWSER_GOLDEN: '1'
+        run: |
+          node dist/main.js setup browser
+          npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
 
       - name: Containerized child MCP boundary smoke
         if: matrix.os == 'ubuntu-latest' && matrix.node == 22

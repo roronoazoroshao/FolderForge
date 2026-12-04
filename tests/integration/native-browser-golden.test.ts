@@ -18,7 +18,7 @@ import { startHttpTransport } from '../../src/server/transports/http.js';
 import { buildRegistry } from '../../src/tools/index.js';
 
 // Opt in explicitly: this fixture exercises the real package-local child, not
-// Playwright's direct API or a fake MCP response. The visual CI job must install
+// Playwright's direct API or a fake MCP response. Its mandatory CI job installs
 // the child's exact locked runtime (different from root playwright-core).
 const REQUIRED = process.env.FF_NATIVE_BROWSER_GOLDEN === '1';
 const DESKTOP = { width: 1280, height: 800 };
