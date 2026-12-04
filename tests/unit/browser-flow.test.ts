@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -168,6 +169,69 @@ describe('browser composed flow', () => {
       },
     });
     expect(callAgent).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([false, true])('does not report success or dispatch another step after an in-flight action is cancelled (more steps=%s)', async (moreSteps) => {
+    const controller = new AbortController();
+    const callAgent = vi.fn(async () => {
+      controller.abort();
+      return { ok: true, data: { clicked: true } };
+    });
+    const ctx = {
+      projectRoot: '/tmp/project',
+      config: {} as ToolContext['config'],
+      control: { signal: controller.signal },
+      container: { registry: { callAgent }, audit: { record: vi.fn() } },
+    } as ToolContext;
+
+    const result = await flow.handler({ steps: [
+      { action: 'browser_click', args: { element: 'submit', ref: 'e1' }, continueOnError: true },
+      ...(moreSteps ? [{ action: 'browser_snapshot' }] : []),
+    ] }, ctx);
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('cancelled'),
+      data: { evidence: [{ action: 'browser_click', result: { ok: true, data: { clicked: true } } }] },
+    });
+    expect(callAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the wait step abort listener after the timer completes without removing a caller listener', async () => {
+    const controller = new AbortController();
+    const callerListener = () => {};
+    controller.signal.addEventListener('abort', callerListener);
+    const ctx = {
+      projectRoot: '/tmp/project',
+      config: {} as ToolContext['config'],
+      control: { signal: controller.signal },
+      container: { audit: { record: vi.fn() } },
+    } as ToolContext;
+
+    expect(await flow.handler({ steps: [{ action: 'wait', ms: 1 }, { action: 'wait', ms: 1 }] }, ctx))
+      .toMatchObject({ ok: true, data: { completedSteps: 2 } });
+    expect(getEventListeners(controller.signal, 'abort')).toEqual([callerListener]);
+  });
+
+  it('finishes a cancelled wait promptly, records cancellation and does not dispatch following steps', async () => {
+    const controller = new AbortController();
+    const callAgent = vi.fn();
+    const ctx = {
+      projectRoot: '/tmp/project',
+      config: {} as ToolContext['config'],
+      control: { signal: controller.signal },
+      container: { registry: { callAgent }, audit: { record: vi.fn() } },
+    } as ToolContext;
+
+    const pending = flow.handler({ steps: [{ action: 'wait', ms: 30_000 }, { action: 'browser_snapshot' }] }, ctx);
+    controller.abort();
+    expect(await pending).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('cancelled'),
+      data: { evidence: [{ action: 'wait', ok: false }] },
+    });
+    expect(callAgent).not.toHaveBeenCalled();
+    expect(getEventListeners(controller.signal, 'abort')).toEqual([]);
   });
 
   it('forbids arbitrary browser_eval and stops after the first failed step by default', async () => {

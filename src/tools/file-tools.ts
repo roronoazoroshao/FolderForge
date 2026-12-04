@@ -173,7 +173,9 @@ function contextFailure(label: string, before: string, requested: string) {
   };
 }
 
-function planBlockEdit(before: string, args: Record<string, unknown>): { after?: string; result: ToolResult } {
+type FileEditPlan = { after?: string; result: ToolResult };
+
+function planBlockEdit(before: string, args: Record<string, unknown>): FileEditPlan {
   const oldText = String(args.oldText);
   const expected = args.expectedOccurrences !== undefined ? Number(args.expectedOccurrences) : 1;
   const count = before.split(oldText).length - 1;
@@ -185,10 +187,29 @@ function planBlockEdit(before: string, args: Record<string, unknown>): { after?:
   return { after, result: { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { replaced: count } } };
 }
 
+function planFilePatch(before: string, args: Record<string, unknown>): FileEditPlan {
+  let after: string;
+  if (args.oldText) {
+    if (!before.includes(String(args.oldText))) {
+      return { result: contextFailure('Patch context not found.', before, String(args.oldText)) };
+    }
+    // Keep file_patch's first-occurrence replacement semantics.
+    after = before.replace(String(args.oldText), String(args.newText));
+  } else {
+    after = String(args.newText);
+  }
+  return { after, result: { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { patched: true } } };
+}
+
 /** Hold the edited inode and directory chain through live authority checks.
  * This narrow existing-leaf operation is not an OS sandbox or an atomic CAS
  * against an unrelated writer. Never fall back to a pathname write. */
-async function managedBlockEdit(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+async function managedExistingFileEdit(
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  planEdit: (before: string, args: Record<string, unknown>) => FileEditPlan,
+  missingContextIsEmpty = false,
+): Promise<ToolResult> {
   const attachment = ctx.control?.workspaceAttachment;
   if (!attachment) throw new Error('WORKSPACE_BINDING_STALE');
   const initial = await attachment();
@@ -217,8 +238,18 @@ async function managedBlockEdit(args: Record<string, unknown>, ctx: ToolContext)
       if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
         throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
       }
-      const edit = handle.prepareRelativeLeafEdit(leaf);
-      const plan = planBlockEdit(edit.before, args);
+      let edit: ReturnType<WorkspaceRootHandle['prepareRelativeLeafEdit']>;
+      try {
+        edit = handle.prepareRelativeLeafEdit(leaf);
+      } catch (error) {
+        if (!missingContextIsEmpty || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        // A contextual patch of a missing file historically reports an empty
+        // context diagnostic. Revalidate held authority before returning it;
+        // neither read nor create anything via a pathname after this failure.
+        await revalidate();
+        return planEdit('', args).result;
+      }
+      const plan = planEdit(edit.before, args);
       await revalidate();
       if (plan.after !== undefined) {
         edit.commit(plan.after, () => { mutationStarted = true; });
@@ -399,7 +430,7 @@ export function fileTools(): ToolDefinition[] {
       },
       handler: async (args, ctx) => {
         if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
-          return managedBlockEdit(args, ctx);
+          return managedExistingFileEdit(args, ctx, planBlockEdit);
         }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         const before = readFileSync(abs, 'utf8');
@@ -420,21 +451,19 @@ export function fileTools(): ToolDefinition[] {
         required: ['path', 'newText'],
       },
       handler: async (args, ctx) => {
-        // Pragmatic patch: treat as edit_block when oldText present, else full write.
+        // Only the contextual patch is an existing-leaf edit. Creating or
+        // replacing without context still needs a separate descriptor write primitive.
+        if (args.oldText && ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          return managedExistingFileEdit(args, ctx, planFilePatch, true);
+        }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         const before = existsSync(abs) ? readFileSync(abs, 'utf8') : '';
-        let after: string;
-        if (args.oldText) {
-          if (!before.includes(String(args.oldText))) {
-            return contextFailure('Patch context not found.', before, String(args.oldText));
-          }
-          after = before.replace(String(args.oldText), String(args.newText));
-        } else {
-          after = String(args.newText);
+        const plan = planFilePatch(before, args);
+        if (plan.after !== undefined) {
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, plan.after, 'utf8');
         }
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, after, 'utf8');
-        return { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { patched: true } };
+        return plan.result;
       },
     }),
 

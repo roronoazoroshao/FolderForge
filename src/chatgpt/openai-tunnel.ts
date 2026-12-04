@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  writeSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -55,7 +56,9 @@ const DEFAULT_MCP_PORT = 7331;
 const DEFAULT_DASHBOARD_PORT = 7332;
 const DEFAULT_TUNNEL_BASE_URL = "https://api.openai.com";
 const DEFAULT_GATEWAY_HEADER = "X-FolderForge-Tunnel-Guard";
-const MAX_RELEASE_ARCHIVE_BYTES = 100 * 1024 * 1024;
+// Compressed byte safety bound for a *single* verified upstream download, not
+// an operation/usage quota. The official v0.0.22 aggregate is ~167 MiB.
+const MAX_RELEASE_ARCHIVE_BYTES = 256 * 1024 * 1024;
 export const TUNNEL_ID_PATTERN = /^tunnel_[0-9a-f]{32}$/;
 export const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const REQUIRED_TUNNEL_CLIENT_FLAGS = [
@@ -961,6 +964,7 @@ export function selectTunnelClientReleaseAsset(
     throw new Error(`Official release asset ${expectedName} was not found`);
   if (
     typeof asset.size !== "number" ||
+    !Number.isSafeInteger(asset.size) ||
     asset.size <= 0 ||
     asset.size > MAX_RELEASE_ARCHIVE_BYTES
   ) {
@@ -973,9 +977,8 @@ export function selectTunnelClientReleaseAsset(
   if (
     url.protocol !== "https:" ||
     url.hostname !== "github.com" ||
-    !url.pathname.startsWith(
-      `/openai/tunnel-client/releases/download/${release.tag_name}/`,
-    )
+    url.port || url.username || url.password || url.search || url.hash ||
+    url.pathname !== `/openai/tunnel-client/releases/download/${release.tag_name}/${expectedName}`
   ) {
     throw new Error("Refusing a non-official tunnel-client release URL");
   }
@@ -1018,6 +1021,65 @@ function findExtractedBinary(
     }
   }
   return undefined;
+}
+
+async function writeVerifiedReleaseArchive(
+  response: Response,
+  asset: SelectedReleaseAsset,
+  archivePath: string,
+): Promise<void> {
+  if (!response.body) {
+    throw new Error("Tunnel-client archive has an invalid downloaded size");
+  }
+  const reader = response.body.getReader();
+  const digest = createHash("sha256");
+  let fd: number | undefined;
+  let size = 0;
+  let complete = false;
+  try {
+    const contentLength = response.headers.get("content-length");
+    if (contentLength !== null && Number(contentLength) > MAX_RELEASE_ARCHIVE_BYTES) {
+      throw new Error("Tunnel-client archive exceeds the maximum allowed size");
+    }
+    if (contentLength !== null && Number(contentLength) > asset.size) {
+      throw new Error("Tunnel-client archive exceeds its declared size");
+    }
+    fd = openSync(archivePath, "wx", 0o600);
+    // Validate the actual body before writing each chunk, including when no
+    // Content-Length header exists. Never buffer the whole aggregate in RAM.
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_RELEASE_ARCHIVE_BYTES) {
+        throw new Error("Tunnel-client archive exceeds the maximum allowed size");
+      }
+      if (size > asset.size) {
+        throw new Error("Tunnel-client archive exceeds its declared size");
+      }
+      digest.update(value);
+      let offset = 0;
+      while (offset < value.byteLength) {
+        const written = writeSync(fd, value, offset, value.byteLength - offset);
+        if (written <= 0) throw new Error("Unable to write tunnel-client archive");
+        offset += written;
+      }
+    }
+    complete = true;
+    if (size !== asset.size) {
+      throw new Error("Tunnel-client downloaded size does not match release metadata");
+    }
+    if (digest.digest("hex") !== asset.sha256) {
+      throw new Error("Tunnel-client SHA-256 verification failed");
+    }
+  } finally {
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } finally {
+      if (!complete) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
 }
 
 async function installOfficialTunnelClient(
@@ -1065,21 +1127,7 @@ async function installOfficialTunnelClient(
         `Tunnel-client download returned HTTP ${archiveResponse.status}`,
       );
     }
-    const contentLength = Number(
-      archiveResponse.headers.get("content-length") ?? "0",
-    );
-    if (contentLength > MAX_RELEASE_ARCHIVE_BYTES) {
-      throw new Error("Tunnel-client archive exceeds the maximum allowed size");
-    }
-    const archive = Buffer.from(await archiveResponse.arrayBuffer());
-    if (archive.length === 0 || archive.length > MAX_RELEASE_ARCHIVE_BYTES) {
-      throw new Error("Tunnel-client archive has an invalid downloaded size");
-    }
-    const digest = createHash("sha256").update(archive).digest("hex");
-    if (digest !== asset.sha256) {
-      throw new Error("Tunnel-client SHA-256 verification failed");
-    }
-    writeFileSync(archivePath, archive, { mode: 0o600 });
+    await writeVerifiedReleaseArchive(archiveResponse, asset, archivePath);
 
     const suffix = `/bin/${target}/${binaryName}`;
     await tar.x({
@@ -1105,7 +1153,7 @@ async function installOfficialTunnelClient(
 
     mkdirSync(destinationDir, { recursive: true, mode: 0o700 });
     const temporaryDestination = join(
-      destinationDir,
+      staging,
       `.${basename(destination)}-${randomUUID()}.tmp`,
     );
     copyFileSync(extractedReal, temporaryDestination, constants.COPYFILE_EXCL);

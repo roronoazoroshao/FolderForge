@@ -49,12 +49,15 @@ function fixture() {
   const edit = (path: string, oldText: string, newText: string,
     workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => grant) =>
     registry.callAgent('file_edit_block', { path, oldText, newText }, { principal, workspaceAttachment });
+  const patch = (path: string, oldText: string, newText: string,
+    workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => grant) =>
+    registry.callAgent('file_patch', { path, oldText, newText }, { principal, workspaceAttachment });
   const replace = () => {
     renameSync(root, join(parent, 'previous'));
     mkdirSync(root);
     writeFileSync(join(root, 'safe.txt'), 'replacement sentinel must never be delivered');
   };
-  return { parent, root, grant, registry, principal, read, readMany, edit, replace };
+  return { parent, root, grant, registry, principal, read, readMany, edit, patch, replace };
 }
 
 describe.skipIf(!supportsBackend)('managed file_edit_block via held root and leaf descriptors', () => {
@@ -239,6 +242,144 @@ describe.skipIf(!supportsBackend)('managed file_edit_block via held root and lea
     writeFileSync(file, `${payload}\nold`);
     expect((await h.edit(file, 'old', 'new')).ok).toBe(true);
     expect(fs.readFileSync(file, 'utf8')).toBe(`${payload}\nnew`);
+  });
+});
+
+describe.skipIf(!supportsBackend)('managed contextual file_patch via held descriptors', () => {
+  it('patches only the first occurrence and revalidates before and after writing', async () => {
+    const h = fixture();
+    const file = join(h.root, 'nested/deep/safe.txt');
+    writeFileSync(file, 'first line\nrepeated\nrepeated\n');
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.patch(file, 'repeated', 'changed', async () => {
+      ++checks;
+      if (checks === 2) expect(fs.readFileSync(file, 'utf8')).toBe('first line\nrepeated\nrepeated\n');
+      if (checks === 3) expect(fs.readFileSync(file, 'utf8')).toBe('first line\nchanged\nrepeated\n');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: true, data: { patched: true }, diff: expect.stringContaining('+ changed') });
+    expect(fs.readFileSync(file, 'utf8')).toBe('first line\nchanged\nrepeated\n');
+    expect(checks).toBe(3);
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('rejects managed lexical leaf and intermediate aliases without changing their targets', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, 'safe.txt'), join(h.root, 'alias'));
+    symlinkSync(join(h.root, 'nested'), join(h.root, 'nested-alias'), 'dir');
+    expect(await h.patch('alias', 'authoritative sentinel', 'wrong')).toMatchObject({
+      ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF'),
+    });
+    expect(await h.patch('nested-alias/safe.txt', 'nested content', 'wrong')).toMatchObject({
+      ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_DIRECTORY'),
+    });
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(await h.registry.call('file_patch', { path: 'alias', oldText: 'authoritative sentinel', newText: 'local' }))
+      .toMatchObject({ ok: true, data: { patched: true } });
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('local\nsecond line');
+  });
+
+  it('refuses a replaced directory or leaf even when there is identical context in the replacement', async () => {
+    for (const swap of ['directory', 'leaf'] as const) {
+      const h = fixture();
+      const file = join(h.root, 'nested/safe.txt');
+      const moved = join(h.parent, 'moved');
+      const movedFile = swap === 'directory' ? join(moved, 'safe.txt') : moved;
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      let checks = 0;
+      const result = await h.patch('nested/safe.txt', 'nested content', 'wrong', async () => {
+        if (++checks === 2) {
+          renameSync(swap === 'directory' ? join(h.root, 'nested') : file, moved);
+          if (swap === 'directory') mkdirSync(join(h.root, 'nested'));
+          writeFileSync(file, 'nested content');
+        }
+        return h.grant;
+      });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+      expect(result.diff).toBeUndefined();
+      expect(fs.readFileSync(file, 'utf8')).toBe('nested content');
+      expect(fs.readFileSync(movedFile, 'utf8')).toBe('nested content');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+    }
+  });
+
+  it('does not overwrite a concurrent modification of the same inode', async () => {
+    const h = fixture();
+    const file = join(h.root, 'nested/safe.txt');
+    let checks = 0;
+    const result = await h.patch('nested/safe.txt', 'nested content', 'wrong', async () => {
+      if (++checks === 2) writeFileSync(file, 'new conflicting content');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_EDIT_CONTEXT_CHANGED') });
+    expect(fs.readFileSync(file, 'utf8')).toBe('new conflicting content');
+  });
+
+  it('does not write when authority is revoked at the pre-mutation broker check', async () => {
+    const h = fixture();
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.patch('nested/safe.txt', 'nested content', 'wrong', async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(result.diff).toBeUndefined();
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('does not claim success or reveal the diff when authority is revoked after writing', async () => {
+    const h = fixture();
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.patch('nested/safe.txt', 'nested content', 'new', async () => {
+      if (++checks === 3) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Do not retry automatically'), execution: 'outcome_uncertain' });
+    expect(result.diff).toBeUndefined();
+    expect(result.data).toBeUndefined();
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('new');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('withholds context diagnostics if live authority is lost after reading', async () => {
+    const h = fixture();
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.patch('safe.txt', 'not found', 'wrong', async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(result.data).toBeUndefined();
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('preserves hard path denials and existing no-match and missing-context diagnostics', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, '.env'), join(h.root, 'not-env'));
+    for (const path of ['.env', 'not-env']) {
+      const result = await h.patch(path, 'denied sentinel', 'wrong');
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('denied by policy') });
+      expect(result.diff).toBeUndefined();
+    }
+    expect(await h.patch('safe.txt', 'authoritative  sentinel', 'wrong')).toMatchObject({
+      ok: false, data: { reason: 'context_not_found', diagnostic: { whitespaceNormalizedMatch: true } },
+    });
+    for (const path of ['uncreated.txt', 'uncreated/leaf.txt']) {
+      expect(await h.patch(path, 'required context', 'wrong')).toMatchObject({
+        ok: false, data: { reason: 'context_not_found' },
+      });
+      expect(fs.existsSync(join(h.root, path))).toBe(false);
+    }
+    expect(fs.existsSync(join(h.root, 'uncreated'))).toBe(false);
+    expect(fs.readFileSync(join(h.root, '.env'), 'utf8')).toBe('denied sentinel');
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
   });
 });
 

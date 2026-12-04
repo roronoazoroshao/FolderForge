@@ -462,9 +462,16 @@ async function runBrowserFlow(
         return { ok: false, error: `Browser flow wait step ${index + 1} must be 0-30000ms.`, data: { evidence } };
       }
       await new Promise<void>((resolveWait) => {
-        const timer = setTimeout(resolveWait, ms);
+        const signal = ctx.control?.signal;
+        const finish = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', finish);
+          resolveWait();
+        };
+        const timer = setTimeout(finish, ms);
         timer.unref();
-        ctx.control?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolveWait(); }, { once: true });
+        signal?.addEventListener('abort', finish, { once: true });
+        if (signal?.aborted) finish();
       });
       const item = { index, name: raw.name ?? `wait-${index + 1}`, action, ok: !ctx.control?.signal?.aborted, durationMs: ms };
       evidence.push(item);
@@ -486,6 +493,9 @@ async function runBrowserFlow(
       result: boundedFlowResult(action, result),
     };
     evidence.push(item);
+    // Cancellation may arrive while a child action is in flight. Preserve the
+    // observed step result but never report a cancelled flow as successful.
+    if (ctx.control?.signal?.aborted) return { ok: false, error: 'Browser flow cancelled.', data: { evidence } };
     if (!result.ok) {
       const failure = `step ${index + 1} (${action}): ${result.error ?? 'unknown error'}`;
       if (raw.continueOnError !== true) {

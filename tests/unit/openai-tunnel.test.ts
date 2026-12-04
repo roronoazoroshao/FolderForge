@@ -4,13 +4,16 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as tar from "tar";
 import { describe, expect, it } from "vitest";
 import {
   buildFolderForgeServerArgs,
@@ -33,6 +36,16 @@ import type {
 } from "../../src/chatgpt/cli.js";
 
 const TUNNEL_ID = `tunnel_${"a".repeat(32)}`;
+const INSTALL_RELEASE_TAG = "v0.0.22";
+const INSTALL_ARCHIVE_NAME = `tunnel-client-${INSTALL_RELEASE_TAG}-all.tar.gz`;
+const INSTALL_ARCHIVE_URL = `https://github.com/openai/tunnel-client/releases/download/${INSTALL_RELEASE_TAG}/${INSTALL_ARCHIVE_NAME}`;
+
+function installerRelease(size: number, digest: string) {
+  return {
+    tag_name: INSTALL_RELEASE_TAG,
+    assets: [{ name: INSTALL_ARCHIVE_NAME, size, browser_download_url: INSTALL_ARCHIVE_URL, digest: `sha256:${digest}` }],
+  };
+}
 
 function fakeTunnelClient(root: string): string {
   const bin = join(root, "tunnel-client");
@@ -43,6 +56,16 @@ function fakeTunnelClient(root: string): string {
   );
   chmodSync(bin, 0o755);
   return bin;
+}
+
+async function fakeReleaseArchive(root: string): Promise<Buffer> {
+  const releaseDir = `tunnel-client-${INSTALL_RELEASE_TAG}`;
+  const target = join(root, releaseDir, "bin", "linux_amd64");
+  mkdirSync(target, { recursive: true });
+  fakeTunnelClient(target);
+  const archivePath = join(root, INSTALL_ARCHIVE_NAME);
+  await tar.c({ cwd: root, gzip: true, file: archivePath }, [releaseDir]);
+  return readFileSync(archivePath);
 }
 
 function oauthAuth(root: string): OpenAiTunnelAuthReceipt {
@@ -249,6 +272,160 @@ describe("OpenAI Secure MCP Tunnel CLI", () => {
         ],
       }),
     ).toThrow(/non-official/);
+  });
+
+  it("accepts the observed v0.0.22 release archive metadata without removing the single-download safety bound", () => {
+    // Official release API metadata, published 2026-12-02.
+    const size = 175_462_810;
+    const digest = "6f1b70215019be54fbf7186ed69fc1acfdb2d5a45e1a71fce687035766cae47b";
+    expect(selectTunnelClientReleaseAsset(installerRelease(size, digest))).toMatchObject({
+      size,
+      sha256: digest,
+      url: INSTALL_ARCHIVE_URL,
+    });
+    for (const invalid of [0, -1, 0.5, NaN, Infinity, 256 * 1024 * 1024 + 1]) {
+      expect(() => selectTunnelClientReleaseAsset(installerRelease(invalid, digest))).toThrow(/invalid size/);
+    }
+    for (const invalidUrl of [
+      `${INSTALL_ARCHIVE_URL}.other`,
+      `${INSTALL_ARCHIVE_URL}?download=other`,
+      INSTALL_ARCHIVE_URL.replace("github.com", "user:pass@github.com"),
+    ]) {
+      const release = installerRelease(size, digest);
+      release.assets[0]!.browser_download_url = invalidUrl;
+      expect(() => selectTunnelClientReleaseAsset(release)).toThrow(/non-official/);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("streams and verifies a release before installing without buffering its entire body", async () => {
+    const root = mkdtempSync(join(tmpdir(), "folderforge-openai-stream-install-"));
+    try {
+      const project = join(root, "project");
+      mkdirSync(project);
+      const archive = await fakeReleaseArchive(root);
+      const digest = createHash("sha256").update(archive).digest("hex");
+      const response = new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(archive.subarray(0, 32));
+          controller.enqueue(archive.subarray(32));
+          controller.close();
+        },
+      }));
+      response.arrayBuffer = async () => { throw new Error("archive must be streamed"); };
+      const fetchCalls: string[] = [];
+      const result = await executeOpenAiTunnelCli(
+        ["connect", "--openai-tunnel", "--project", project, "--install-only"],
+        {
+          env: { PATH: "" }, homeDir: root, platform: "linux", arch: "x64", stdoutIsTty: false,
+          fetchImpl: async (input) => {
+            fetchCalls.push(String(input));
+            return fetchCalls.length === 1 ? Response.json(installerRelease(archive.length, digest)) : response;
+          },
+        },
+      );
+      expect(result.output).toContain("Installed verified tunnel-client v0.0.22");
+      expect(result.exitCode).toBe(0);
+      expect(fetchCalls).toEqual(["https://api.github.com/repos/openai/tunnel-client/releases/latest", INSTALL_ARCHIVE_URL]);
+      const binDir = join(root, ".folderforge", "bin");
+      expect(readdirSync(binDir)).toEqual(["tunnel-client"]);
+      expect(readFileSync(join(binDir, "tunnel-client"))).toEqual(readFileSync(join(root, `tunnel-client-${INSTALL_RELEASE_TAG}`, "bin", "linux_amd64", "tunnel-client")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["too long", -1, false, /exceeds.*declared size/i],
+    ["too short", 1, false, /downloaded size.*metadata/i],
+    ["digest mismatch", 0, true, /SHA-256 verification failed/i],
+  ] as const)("rejects a %s release stream and cleans staging before publication", async (_label, declaredSizeDelta, wrongDigest, expectedError) => {
+    const root = mkdtempSync(join(tmpdir(), "folderforge-openai-stream-reject-"));
+    try {
+      const project = join(root, "project");
+      mkdirSync(project);
+      const archive = await fakeReleaseArchive(root);
+      const digest = wrongDigest ? "a".repeat(64) : createHash("sha256").update(archive).digest("hex");
+      let fetchCalls = 0;
+      const result = await executeOpenAiTunnelCli(
+        ["connect", "--openai-tunnel", "--project", project, "--install-only"],
+        {
+          env: { PATH: "" }, homeDir: root, platform: "linux", arch: "x64", stdoutIsTty: false,
+          fetchImpl: async () => ++fetchCalls === 1
+            ? Response.json(installerRelease(archive.length + declaredSizeDelta, digest))
+            : new Response(Uint8Array.from(archive)),
+        },
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toMatch(expectedError);
+      expect(readdirSync(join(root, ".folderforge", "bin"))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["oversized stream", undefined, /exceeds.*declared size/i],
+    ["oversized header", "268435457", /exceeds the maximum allowed size/i],
+  ] as const)("cancels and unlocks an %s without reading an unbounded body", async (_label, contentLength, expectedError) => {
+    const root = mkdtempSync(join(tmpdir(), "folderforge-openai-stream-cancel-"));
+    try {
+      const project = join(root, "project");
+      mkdirSync(project);
+      let cancelled = false;
+      const response = new Response(new ReadableStream<Uint8Array>({
+        // Deliberately never reaches EOF. Overflow must cancel rather than
+        // await the remainder or depend on Content-Length being present.
+        start(controller) { controller.enqueue(new Uint8Array(17)); },
+        cancel() { cancelled = true; },
+      }), contentLength === undefined ? {} : { headers: { "content-length": contentLength } });
+      let fetchCalls = 0;
+      const result = await executeOpenAiTunnelCli(
+        ["connect", "--openai-tunnel", "--project", project, "--install-only"],
+        {
+          env: { PATH: "" }, homeDir: root, platform: "linux", arch: "x64", stdoutIsTty: false,
+          fetchImpl: async () => ++fetchCalls === 1
+            ? Response.json(installerRelease(16, "a".repeat(64))) : response,
+        },
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toMatch(expectedError);
+      expect(cancelled).toBe(true);
+      expect(response.body?.locked).toBe(false);
+      expect(readdirSync(join(root, ".folderforge", "bin"))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("removes the temporary candidate when publication fails after verification", async () => {
+    const root = mkdtempSync(join(tmpdir(), "folderforge-openai-publish-reject-"));
+    try {
+      const project = join(root, "project");
+      mkdirSync(project);
+      const archive = await fakeReleaseArchive(root);
+      const digest = createHash("sha256").update(archive).digest("hex");
+      const binDir = join(root, ".folderforge", "bin");
+      let fetchCalls = 0;
+      const result = await executeOpenAiTunnelCli(
+        ["connect", "--openai-tunnel", "--project", project, "--install-only"],
+        {
+          env: { PATH: "" }, homeDir: root, platform: "linux", arch: "x64", stdoutIsTty: false,
+          fetchImpl: async () => {
+            if (++fetchCalls === 1) return Response.json(installerRelease(archive.length, digest));
+            // Simulate an intervening occupant of the output path. Do not
+            // remove it or leave our temporary candidate outside staging.
+            mkdirSync(join(binDir, "tunnel-client"));
+            return new Response(Uint8Array.from(archive));
+          },
+        },
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.output).not.toContain("Installed verified tunnel-client");
+      expect(readdirSync(binDir)).toEqual(["tunnel-client"]);
+      expect(statSync(join(binDir, "tunnel-client")).isDirectory()).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("builds a loopback token-authenticated server without critical bypass", () => {

@@ -1,4 +1,4 @@
-import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import type { ToolDefinition, ToolPrincipal, ToolResult } from '../../src/core/t
 import type { ToolRegistry } from '../../src/tools/registry.js';
 import type { Container } from '../../src/runtime/container.js';
 import { createMcpServer } from '../../src/server/mcp-server.js';
+import { createModernMcpServer } from '../../src/server/protocol/modern-adapter.js';
 import { startHttpTransport, type HttpTransportOptions } from '../../src/server/transports/http.js';
 import { projectPrincipalId } from '../../src/core/principal.js';
 import { createOAuthRuntime } from '../../src/server/auth/oauth.js';
@@ -277,11 +278,13 @@ async function startOAuthMcp(options?: {
   key?: TestKey;
   container?: Container;
   workspaceBinding?: HttpTransportOptions['workspaceBinding'];
+  protocolMode?: HttpTransportOptions['protocolMode'];
 }): Promise<{
   key: TestKey;
   auth: AuthorizationFixture;
   resource: string;
   base: string;
+  server: HttpServer;
   calls: Array<{ name: string; principal?: ToolPrincipal }>;
 }> {
   const key = options?.key ?? (await createKey('key-1'));
@@ -303,6 +306,10 @@ async function startOAuthMcp(options?: {
       port,
       authMode: 'oauth',
       ...(options?.workspaceBinding ? { workspaceBinding: options.workspaceBinding } : {}),
+      ...(options?.protocolMode ? { protocolMode: options.protocolMode } : {}),
+      modernServerFactory: principal => createModernMcpServer(registry, {
+        name: 'folderforge-oauth-modern-test', version: '0.0.0', principal,
+      }),
       oauth: {
         resource,
         issuer: auth.issuer,
@@ -320,7 +327,26 @@ async function startOAuthMcp(options?: {
     }
   );
   servers.push(server);
-  return { key, auth, resource, base, calls };
+  return { key, auth, resource, base, calls, server };
+}
+
+async function initializeOAuthSession(resource: string, token: string): Promise<string> {
+  const initialized = await rpc(resource, token, 'initialize', {
+    protocolVersion: '2025-11-25', capabilities: {},
+    clientInfo: { name: 'request-expiry-fixture', version: '1' },
+  }, 1);
+  expect(initialized.response.status).toBe(200);
+  const sessionId = initialized.response.headers.get('mcp-session-id');
+  expect(sessionId).toBeTruthy();
+  const acknowledged = await fetch(resource, {
+    method: 'POST', headers: {
+      authorization: `Bearer ${token}`, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'mcp-session-id': sessionId!,
+    }, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  });
+  expect(acknowledged.status).toBe(202);
+  await acknowledged.text();
+  return sessionId!;
 }
 
 describe('OAuth HTTP MCP protocol', () => {
@@ -389,6 +415,159 @@ describe('OAuth HTTP MCP protocol', () => {
     expect(denied.response.status).toBe(403);
     expect(JSON.stringify(denied.message)).toContain('WORKSPACE_PRINCIPAL_SCOPE_MISMATCH');
     expect(fixture.calls).toHaveLength(1);
+  });
+
+  it.each(['legacy-stateful', 'legacy-stateful-unbound', 'legacy-stateless', 'modern'] as const)(
+    'rejects an OAuth token expiring while the %s request body is incomplete', async (mode) => {
+      const root = mkdtempSync(join(tmpdir(), 'ff-oauth-request-expiry-'));
+      roots.push(root);
+      let onRootCheck: (() => void) | undefined;
+      const fixture = await startOAuthMcp({
+        protocolMode: mode === 'modern' ? 'dual' : 'legacy',
+        ...(mode === 'legacy-stateful-unbound' ? {} : {
+          workspaceBinding: { root, currentRoot: () => { onRootCheck?.(); return root; } },
+        }),
+      });
+      const tokenOptions = {
+        key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource,
+        scopes: ['folderforge:read', 'folderforge:write'],
+      };
+      const token = await signToken({ ...tokenOptions, expiresInSeconds: 300 });
+      const headers: Record<string, string> = {};
+      if (mode === 'legacy-stateful' || mode === 'legacy-stateful-unbound') {
+        headers['mcp-session-id'] = await initializeOAuthSession(fixture.resource, token);
+      }
+      const params = mode === 'modern' ? {
+        name: 'read_test', arguments: {}, _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': { name: 'request-expiry-fixture', version: '1' },
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      } : { name: 'write_test', arguments: {} };
+      if (mode === 'modern') Object.assign(headers, {
+        'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'read_test',
+      });
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params });
+      // The first root check is reached only after actual JWT verification.
+      // Hold back the body, advance only the clock, then complete the request.
+      const authenticated = Promise.withResolvers<void>();
+      onRootCheck = () => authenticated.resolve();
+      // Standalone transports have no workspace root hook. Observe when the
+      // server begins consuming the authenticated request's stream without
+      // adding a data listener (which would consume the stream prematurely).
+      if (mode === 'legacy-stateful-unbound') {
+        fixture.server.prependOnceListener('request', incoming => {
+          incoming.on('newListener', event => {
+            if (event === 'data' || event === 'readable') authenticated.resolve();
+          });
+        });
+      }
+      const completed = Promise.withResolvers<{ status?: number; challenge?: string; body: string }>();
+      const delayed = httpRequest(fixture.resource, {
+        method: 'POST', headers: {
+          authorization: `Bearer ${token}`, 'content-type': 'application/json',
+          accept: 'application/json, text/event-stream', 'transfer-encoding': 'chunked', ...headers,
+        },
+      }, response => {
+        const chunks: Buffer[] = [];
+        response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+        response.on('end', () => completed.resolve({
+          status: response.statusCode, challenge: response.headers['www-authenticate'],
+          body: Buffer.concat(chunks).toString(),
+        }));
+        response.on('error', completed.reject);
+      });
+      delayed.on('error', completed.reject);
+      let fakeClock = false;
+      try {
+        delayed.write(body.slice(0, 1));
+        await Promise.race([
+          authenticated.promise,
+          completed.promise.then(() => { throw new Error('Request completed before authenticated body pause'); }),
+        ]);
+        onRootCheck = undefined;
+        const expiredAt = Date.now() + 600_000;
+        vi.useFakeTimers({ toFake: ['Date'] });
+        fakeClock = true;
+        vi.setSystemTime(expiredAt);
+        delayed.end(body.slice(1));
+        const denied = await completed.promise;
+        expect(denied.status).toBe(401);
+        expect(denied.challenge).toContain('error="invalid_token"');
+        expect(JSON.parse(denied.body)).toMatchObject({ error: 'invalid_token' });
+        expect(fixture.calls).toHaveLength(0);
+
+        // A fresh JWT with equivalent authorization can still use the same
+        // legacy session; one expired request must not revoke the principal.
+        const renewed = await signToken(tokenOptions);
+        const allowed = await rpc(fixture.resource, renewed, 'tools/call', params, 3, headers);
+        expect(allowed.response.status).toBe(200);
+        expect((allowed.message.result as { isError?: boolean }).isError).not.toBe(true);
+        expect(fixture.calls.map(call => call.name)).toEqual([params.name]);
+      } finally {
+        onRootCheck = undefined;
+        delayed.destroy();
+        if (fakeClock) vi.useRealTimers();
+      }
+    }
+  );
+
+  it('preserves the legacy unbound OAuth session SDK payload boundary and error order', async () => {
+    const fixture = await startOAuthMcp();
+    const token = await signToken({
+      key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource,
+      scopes: ['folderforge:read', 'folderforge:write'],
+    });
+    const sessionId = await initializeOAuthSession(fixture.resource, token);
+    const headers = {
+      authorization: `Bearer ${token}`, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'mcp-session-id': sessionId,
+    };
+    const send = async (body: string, extraHeaders: Record<string, string> = {}) => {
+      const response = await fetch(fixture.resource, {
+        method: 'POST', headers: { ...headers, ...extraHeaders }, body,
+      });
+      return { status: response.status, body: await response.text() };
+    };
+    const validBody = JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'write_test', arguments: {} },
+    });
+    const max = 4 * 1024 * 1024; // existing SDK wire bound, not a usage limit
+    const boundaryBody = ' '.repeat(max - Buffer.byteLength(validBody)) + validBody;
+    // The SDK checks headers before reading any request body, and its
+    // framework-defined body bound is 4 MiB in this standalone mode.
+    expect(await send(boundaryBody)).toMatchObject({ status: 200, body: expect.stringContaining('write_test') });
+    expect((await send('{', { accept: 'text/plain' })).status).toBe(406);
+    expect((await send('{', { 'content-type': 'text/plain' })).status).toBe(415);
+    expect((await send(boundaryBody + ' ')).status).toBe(413);
+    // Also exercise the streaming limit without a declared Content-Length or
+    // EOF. A 413 must be sent, not a socket reset during iterator cleanup;
+    // the connection must not remain open indefinitely on a stalled sender.
+    const streamed = Promise.withResolvers<{ status: number | undefined; body: string }>();
+    const closed = Promise.withResolvers<void>();
+    const oversized = httpRequest(fixture.resource, {
+      method: 'POST', headers: { ...headers, 'transfer-encoding': 'chunked' },
+    }, response => {
+      const chunks: Buffer[] = [];
+      response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+      response.on('end', () => streamed.resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString() }));
+      response.on('error', streamed.reject);
+    });
+    oversized.on('error', streamed.reject);
+    oversized.on('socket', socket => socket.once('close', () => closed.resolve()));
+    try {
+      oversized.write(boundaryBody + ' ');
+      expect(await streamed.promise).toMatchObject({ status: 413, body: expect.stringContaining('Payload Too Large') });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const disconnected = await Promise.race([
+          closed.promise.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 2000); }),
+        ]);
+        expect(disconnected).toBe(true);
+      } finally { if (timer) clearTimeout(timer); }
+    } finally { oversized.destroy(); }
+    expect((await send('{')).status).toBe(400);
+    expect(fixture.calls.map(call => call.name)).toEqual(['write_test']);
   });
 
   it('advertises per-tool OAuth scopes and enforces write scope before execution', async () => {
