@@ -272,6 +272,70 @@ async function managedFileEdit(
   }
 }
 
+/** Copy only identity-bound regular leaves in the supported managed scope.
+ * A failed or interrupted mutation may have changed its pinned destination;
+ * never retry or clean up by a name that could now identify another inode. */
+async function managedFileCopy(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+  const attachment = ctx.control?.workspaceAttachment;
+  if (!attachment) throw new Error('WORKSPACE_BINDING_STALE');
+  const initial = await attachment();
+  const grant = { canonicalRoot: initial.canonicalRoot, workspaceFingerprint: initial.workspaceFingerprint };
+  if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  const from = String(args.from);
+  const to = String(args.to);
+  const paths = (): [string, string] => {
+    const lexical = (raw: string): string => {
+      ctx.container.policy.path.resolveSafe(raw, ctx.projectRoot);
+      const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, raw));
+      if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
+        throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+      }
+      return leaf;
+    };
+    return [lexical(from), lexical(to)];
+  };
+  const handles: WorkspaceRootHandle[] = [];
+  const open = (): WorkspaceRootHandle => {
+    const handle = openWorkspaceRootHandle(grant, () => {
+      if (ctx.container.projectRoot() !== grant.canonicalRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+      if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
+    });
+    handles.push(handle);
+    return handle;
+  };
+  const revalidate = async (): Promise<void> => {
+    const current = await attachment();
+    if (current.canonicalRoot !== grant.canonicalRoot || current.workspaceFingerprint !== grant.workspaceFingerprint) {
+      throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    }
+    paths();
+    for (const handle of handles) handle.assertCurrent();
+  };
+  let mutationStarted = false;
+  try {
+    try {
+      const sourceHandle = open();
+      const destinationHandle = open();
+      const [sourcePath, destinationPath] = paths();
+      const source = sourceHandle.prepareRegularCopySource(sourcePath);
+      const destination = destinationHandle.prepareRegularCopyDestination(destinationPath, args.overwrite === true);
+      await revalidate();
+      destination.commit(source, () => { mutationStarted = true; });
+      await revalidate();
+      return { ok: true, data: { copied: true, directory: false, from, to } };
+    } finally {
+      closeReadHandles(handles);
+    }
+  } catch (error) {
+    if (!mutationStarted) throw error;
+    return {
+      ok: false,
+      error: 'WORKSPACE_COPY_OUTCOME_UNCERTAIN: copy may have completed or partially changed its destination; result withheld. Do not retry automatically.',
+      execution: 'outcome_uncertain',
+    };
+  }
+}
+
 /**
  * Directory copies must never import symlinks or special filesystem entries.
  * A copied symlink can re-introduce an out-of-workspace alias even when the
@@ -506,7 +570,8 @@ export function fileTools(): ToolDefinition[] {
       name: 'file_copy',
       description:
         'Copy a file or directory within the workspace. Directories are copied ' +
-        'recursively. Refuses to overwrite unless overwrite=true.',
+        'recursively in legacy mode. Managed Linux descriptor-backed copy supports regular files ' +
+        'with existing parent directories only. Refuses to overwrite unless overwrite=true.',
       group: 'file',
       mutates: true,
       inputSchema: {
@@ -519,6 +584,9 @@ export function fileTools(): ToolDefinition[] {
         required: ['from', 'to'],
       },
       handler: async (args, ctx) => {
+        if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          return managedFileCopy(args, ctx);
+        }
         const fromAbs = ctx.container.policy.path.resolveSafe(String(args.from), ctx.projectRoot);
         const toAbs = ctx.container.policy.path.resolveSafe(String(args.to), ctx.projectRoot);
         if (!existsSync(fromAbs)) return { ok: false, error: `Source does not exist: ${args.from}` };
