@@ -122,6 +122,18 @@ describe('ProcessManager', () => {
     expect(await waitUntil(() => !groupAlive(second.pid!))).toBe(true);
   });
 
+  itPosix('stop() retries TERM only while the exact owned supervisor remains alive', async () => {
+    await withTermResistantSession(async (pm, session) => {
+      expect(pm.hasObservedExit(session.sessionId)).toBe(false);
+      pm.stop(session.sessionId);
+      expect(await waitUntil(() => (pm.peek(session.sessionId).output.match(/TERM-received/g) ?? []).length === 2, 1_000)).toBe(true);
+      session.channel.kill('SIGKILL');
+      expect(await waitUntil(() => pm.hasObservedExit(session.sessionId))).toBe(true);
+      pm.stop(session.sessionId);
+      expect(pm.hasObservedExit('unknown-session')).toBe(false);
+    });
+  });
+
   itPosix('kill() escalates an earlier stop request when the supervisor is still alive', async () => {
     await withTermResistantSession(async (pm, session) => {
       pm.kill(session.sessionId);

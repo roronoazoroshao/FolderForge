@@ -8,6 +8,7 @@ import type {
   ToolResult,
 } from '../core/types.js';
 import type { AuditLog } from '../audit/audit-log.js';
+import { logger } from '../core/logger.js';
 import { FileRecordStore } from '../evidence/file-stores.js';
 import type { RecordStore } from '../evidence/ports.js';
 
@@ -65,8 +66,12 @@ export interface CreateToolTaskOptions {
   pollInterval?: number;
   notify?: (task: Task) => Promise<void>;
   authority?: TaskAuthority;
+  /** Server-private expiration of the original verified HTTP OAuth credential. */
+  credentialExpiresAtMs?: number;
 }
 
+const CREDENTIAL_EXPIRED = 'MCP task OAuth credential expired or unavailable; execution may have occurred. Do not replay automatically.';
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const AUTHORITY_UNAVAILABLE = 'MCP task authority is unavailable or stale.';
 
 function pinAuthority(authority: TaskAuthority): TaskAuthority {
@@ -113,6 +118,9 @@ export class McpTaskManager {
   private readonly store: RecordStore<PersistedTaskRecord>;
   private readonly records = new Map<string, PersistedTaskRecord>();
   private readonly controllers = new Map<string, AbortController>();
+  // Execution is never replayed after restart, so only the live task needs
+  // the original credential deadline. Renewed polling does not change it.
+  private readonly credentialExpiries = new WeakMap<PersistedTaskRecord, number>();
 
   constructor(
     projectRoot: string,
@@ -127,8 +135,13 @@ export class McpTaskManager {
   }
 
   async createToolTask(options: CreateToolTaskOptions): Promise<Task> {
+    const credentialExpiry = options.credentialExpiresAtMs;
     const authority = options.authority && pinAuthority(options.authority);
     const authoritySha256 = authority && await verifyAuthority(authority);
+    if ((options.principal.authMode === 'oauth' || credentialExpiry !== undefined) &&
+        (credentialExpiry === undefined || !Number.isFinite(credentialExpiry) || Date.now() >= credentialExpiry)) {
+      throw new Error(CREDENTIAL_EXPIRED);
+    }
     this.cleanupExpired();
     const definition = options.registry.get(options.tool);
     if (!definition || definition.audience !== 'agent') {
@@ -164,7 +177,9 @@ export class McpTaskManager {
       argsSummary,
       hasOutputSchema: Boolean(definition.outputSchema),
     };
+    if (credentialExpiry !== undefined && Date.now() >= credentialExpiry) throw new Error(CREDENTIAL_EXPIRED);
     this.persist(record);
+    if (credentialExpiry !== undefined) this.credentialExpiries.set(record, credentialExpiry);
     this.records.set(task.taskId, record);
     this.audit.record({
       type: 'task_event',
@@ -304,6 +319,8 @@ export class McpTaskManager {
     authority?: TaskAuthority,
   ): Promise<void> {
     let lastProgressWrite = 0;
+    const credentialExpiry = this.credentialExpiries.get(record);
+    const clearExpiryTimer = this.armCredentialExpiry(record, controller, credentialExpiry);
     try {
       if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
       if (!this.isActive(record, controller)) return;
@@ -322,6 +339,7 @@ export class McpTaskManager {
       const result = await options.registry.callAgent(record.tool, options.args, {
         principal: options.principal,
         signal: controller.signal,
+        ...(credentialExpiry !== undefined ? { credentialExpiresAtMs: credentialExpiry } : {}),
         ...(assertAuthority ? { assertAuthority } : {}),
         ...(assertAuthority && authority?.workflowAuthoritySha256 ? { workflowAuthoritySha256: async () => {
           await assertAuthority();
@@ -341,10 +359,12 @@ export class McpTaskManager {
         reportProgress: async (progress, total, message) => {
           if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
           if (!this.isActive(record, controller)) return;
-          const now = Date.now();
-          record.task.statusMessage = this.redact(
+          const statusMessage = this.redact(
             `${record.tool}: ${message ?? 'working'} (${progress}${total === undefined ? '' : `/${total}`})`,
           ).slice(0, MAX_STATUS_MESSAGE);
+          if (!this.isActive(record, controller)) return;
+          const now = Date.now();
+          record.task.statusMessage = statusMessage;
           record.task.lastUpdatedAt = new Date(now).toISOString();
           if (now - lastProgressWrite >= 250) {
             lastProgressWrite = now;
@@ -357,13 +377,15 @@ export class McpTaskManager {
       if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
       if (!this.isActive(record, controller)) return;
       const storedResult = this.boundResult(result);
-      record.result = storedResult;
-      record.task.status = storedResult.ok ? 'completed' : 'failed';
-      record.task.statusMessage = this.redact(
+      const statusMessage = this.redact(
         storedResult.ok
           ? `Completed ${record.tool}`
           : storedResult.error ?? `Failed ${record.tool}`,
       ).slice(0, MAX_STATUS_MESSAGE);
+      if (!this.isActive(record, controller)) return;
+      record.result = storedResult;
+      record.task.status = storedResult.ok ? 'completed' : 'failed';
+      record.task.statusMessage = statusMessage;
       record.task.lastUpdatedAt = new Date().toISOString();
       this.persist(record);
       this.audit.record({
@@ -378,6 +400,7 @@ export class McpTaskManager {
       if (authority && !await this.checkActiveAuthority(record, controller, authority)) return;
       if (!this.isActive(record, controller)) return;
       const message = this.redact(error instanceof Error ? error.message : String(error));
+      if (!this.isActive(record, controller)) return;
       record.result = { ok: false, error: message.slice(0, MAX_STATUS_MESSAGE) };
       record.task.status = 'failed';
       record.task.statusMessage = message.slice(0, MAX_STATUS_MESSAGE);
@@ -392,6 +415,7 @@ export class McpTaskManager {
       });
       await this.safeNotify(options.notify, record, authority);
     } finally {
+      clearExpiryTimer();
       this.controllers.delete(record.task.taskId);
     }
   }
@@ -447,6 +471,7 @@ export class McpTaskManager {
     if (!notify) return;
     const snapshot = { ...record.task };
     try {
+      if (!this.hasFreshCredential(record)) return;
       if (authority) {
         try {
           if (await verifyAuthority(authority) !== record.authoritySha256) throw new Error(AUTHORITY_UNAVAILABLE);
@@ -463,6 +488,9 @@ export class McpTaskManager {
             snapshot.status !== record.task.status || snapshot.statusMessage !== record.task.statusMessage ||
             snapshot.lastUpdatedAt !== record.task.lastUpdatedAt) return;
       }
+      // A timer or clock jump may invalidate the original credential during
+      // the broker await. Never start a new notification on expired work.
+      if (!this.hasFreshCredential(record)) return;
       await notify(snapshot);
     } catch {
       // Tasks are durable and may outlive the connection that created them.
@@ -490,7 +518,11 @@ export class McpTaskManager {
 
   private cleanupExpired(): void {
     const now = Date.now();
-    for (const record of this.records.values()) this.expireIfNeeded(record, now);
+    for (const record of this.records.values()) {
+      if (this.expireIfNeeded(record, now)) continue;
+      const controller = this.controllers.get(record.task.taskId);
+      if (controller) this.isActive(record, controller);
+    }
   }
 
   /** A delayed continuation must not dispatch or persist after cancellation/expiry. */
@@ -499,7 +531,41 @@ export class McpTaskManager {
     if (this.records.get(taskId) !== record || controller.signal.aborted || isTerminal(record.task.status)) {
       return false;
     }
-    return !this.expireIfNeeded(record, Date.now());
+    if (this.expireIfNeeded(record, Date.now())) return false;
+    if (!this.hasFreshCredential(record)) {
+      this.failActiveTask(record, controller, CREDENTIAL_EXPIRED, 'credential expired');
+      return false;
+    }
+    return true;
+  }
+
+  private hasFreshCredential(record: PersistedTaskRecord): boolean {
+    const expiry = this.credentialExpiries.get(record);
+    return expiry === undefined || Date.now() < expiry;
+  }
+
+  private armCredentialExpiry(record: PersistedTaskRecord, controller: AbortController, expiry: number | undefined): () => void {
+    if (expiry === undefined) return () => {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      controller.signal.removeEventListener('abort', cleanup);
+    };
+    const schedule = () => {
+      timer = setTimeout(() => {
+        try {
+          if (this.isActive(record, controller)) schedule();
+        } catch {
+          // In-memory denial and abort remain effective even on a durable
+          // receipt write failure; never crash the server from this timer.
+          logger.error('Unable to persist expired MCP task credential state');
+        }
+      }, Math.max(1, Math.min(MAX_TIMEOUT_MS, expiry - Date.now())));
+      timer.unref();
+    };
+    controller.signal.addEventListener('abort', cleanup, { once: true });
+    schedule();
+    return cleanup;
   }
 
   /** Broker revalidation is dispatch/result fencing, not forced cancellation of arbitrary host work. */
@@ -520,23 +586,27 @@ export class McpTaskManager {
 
   private denyActiveAuthority(record: PersistedTaskRecord, controller: AbortController): void {
     if (!this.isActive(record, controller)) return;
+    this.failActiveTask(record, controller, AUTHORITY_UNAVAILABLE, 'authority denied');
+  }
+
+  private failActiveTask(record: PersistedTaskRecord, controller: AbortController, reason: string, auditReason: string): void {
     // Set the terminal state before aborting: listeners may try to report
     // late progress synchronously. Retain only a generic denial receipt.
     record.task.status = 'failed';
-    record.task.statusMessage = AUTHORITY_UNAVAILABLE;
+    record.task.statusMessage = reason;
     record.task.lastUpdatedAt = new Date().toISOString();
-    record.result = { ok: false, error: AUTHORITY_UNAVAILABLE };
+    record.result = { ok: false, error: reason };
     try {
       this.persist(record);
       this.audit.record({
         type: 'task_event',
         tool: record.tool,
         ok: false,
-        summary: `authority denied ${record.task.taskId}`,
+        summary: `${auditReason} ${record.task.taskId}`,
         detail: { taskId: record.task.taskId, ownerId: record.ownerId },
       });
     } finally {
-      controller.abort(new Error(AUTHORITY_UNAVAILABLE));
+      controller.abort(new Error(reason));
     }
   }
 

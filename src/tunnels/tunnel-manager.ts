@@ -35,6 +35,8 @@ export interface TunnelRecord {
   createdAt: string;
   updatedAt: string;
   lastError?: string;
+  /** Acknowledgments for deletion of known provider IDs, not proof of external exposure absence. */
+  providerCleanup?: 'pending' | 'acknowledged';
 }
 
 export interface TunnelSpawnResult {
@@ -59,6 +61,8 @@ export interface TunnelManagerOptions {
   stopSession?: TunnelSessionStopper;
   readSession?: TunnelLogReader;
   onExit?: TunnelExitSubscribe;
+  /** Observe the exact in-memory supervisor session, not a reused raw PID. */
+  hasObservedExit?: (sessionId: string) => boolean;
   /** cloudflared binary name or path (default: 'cloudflared'). */
   binary?: string;
   /** Max wait for the public URL to appear in tunnel output (default 15s). */
@@ -104,6 +108,7 @@ export class TunnelManager {
   private readonly stopFn: TunnelSessionStopper | undefined;
   private readonly readFn: TunnelLogReader | undefined;
   private readonly onExitFn: TunnelExitSubscribe | undefined;
+  private readonly hasObservedExitFn: TunnelManagerOptions['hasObservedExit'];
   private readonly cloudflare: CloudflareHook | undefined;
   private readonly binary: string;
   private readonly listProcessArgs: () => Array<{ pid: number; args: string }>;
@@ -112,12 +117,16 @@ export class TunnelManager {
   private readonly urlPollMs: number;
   private readonly now: () => number;
   private tunnels: TunnelRecord[] = [];
+  private readonly providerAccounts = new Map<string, string>();
+  private readonly provisioning = new Set<string>();
+  private readonly providerCleanupTasks = new Map<string, Promise<void>>();
 
   constructor(options: TunnelManagerOptions = {}) {
     this.spawnFn = options.spawn;
     this.stopFn = options.stopSession;
     this.readFn = options.readSession;
     this.onExitFn = options.onExit;
+    this.hasObservedExitFn = options.hasObservedExit;
     this.cloudflare = options.cloudflare;
     this.binary = options.binary ?? 'cloudflared';
     this.listProcessArgs = options.listProcessArgs ?? defaultListProcessArgs;
@@ -147,7 +156,7 @@ export class TunnelManager {
     const existing = this.tunnels.find(
       (tunnel) =>
         tunnel.targetPort === targetPort &&
-        (tunnel.state === 'running' || tunnel.state === 'starting'),
+        this.processUnsettled(tunnel),
     );
     if (existing) {
       throw new Error(`Port ${targetPort} is already exposed by tunnel ${existing.id}.`);
@@ -177,30 +186,27 @@ export class TunnelManager {
       if (this.onExitFn) {
         this.onExitFn(session.sessionId, () => this.handleExit(record.id, session.sessionId));
       }
+      const deadline = this.now() + this.urlTimeoutMs;
+      while (this.now() < deadline) {
+        this.assertStarting(record);
+        const output = record.sessionId && this.readFn ? this.readFn(record.sessionId) : '';
+        const match = QUICK_TUNNEL_URL.exec(output);
+        if (match) {
+          // The log can contain readiness text from an already-exited
+          // supervisor, even if onExit subscribed too late.
+          this.assertStarting(record);
+          record.publicUrl = match[0];
+          record.state = 'running';
+          this.touch(record);
+          return { ...record };
+        }
+        await new Promise((resolve) => setTimeout(resolve, this.urlPollMs));
+      }
+      throw new Error(`Timed out after ${this.urlTimeoutMs}ms waiting for the public tunnel URL.`);
     } catch (error) {
-      record.state = 'failed';
-      record.lastError = error instanceof Error ? error.message : String(error);
+      this.failStartup(record, error instanceof Error ? error.message : String(error));
       throw error;
     }
-
-    const deadline = this.now() + this.urlTimeoutMs;
-    while (this.now() < deadline) {
-      if (record.state === 'failed') {
-        throw new Error(record.lastError ?? 'Tunnel process exited during startup.');
-      }
-      const output = record.sessionId && this.readFn ? this.readFn(record.sessionId) : '';
-      const match = QUICK_TUNNEL_URL.exec(output);
-      if (match) {
-        record.publicUrl = match[0];
-        record.state = 'running';
-        this.touch(record);
-        return { ...record };
-      }
-      await new Promise((resolve) => setTimeout(resolve, this.urlPollMs));
-    }
-    record.state = 'failed';
-    record.lastError = `Timed out after ${this.urlTimeoutMs}ms waiting for the public tunnel URL.`;
-    throw new Error(record.lastError);
   }
 
   /**
@@ -269,13 +275,14 @@ export class TunnelManager {
     if (!config) {
       throw new Error('cloudflare_not_configured: link a Cloudflare account first (Settings → Cloudflare).');
     }
+    const { accountId, zoneId, apiToken } = config;
     if (!hostname.endsWith(`.${config.domain}`) && hostname !== config.domain) {
       throw new Error(`Hostname must be under the linked domain ${config.domain}.`);
     }
     const dupe = this.tunnels.find(
       (tunnel) =>
         tunnel.hostname === hostname &&
-        (tunnel.state === 'running' || tunnel.state === 'starting'),
+        (this.processUnsettled(tunnel) || tunnel.cfTunnelId !== undefined || tunnel.dnsRecordId !== undefined),
     );
     if (dupe) {
       throw new Error(`Hostname ${hostname} is already exposed by tunnel ${dupe.id}.`);
@@ -292,7 +299,7 @@ export class TunnelManager {
       targetPort,
       targetUrl: `http://127.0.0.1:${targetPort}`,
       hostname,
-      zoneId: config.zoneId,
+      zoneId,
       state: 'starting',
       createdBy: input.actor?.trim() || 'unknown',
       createdAt: timestamp,
@@ -300,27 +307,20 @@ export class TunnelManager {
     };
     this.tunnels.push(record);
 
-    const client = this.cloudflare.makeClient(config.apiToken);
-    let createdTunnelId: string | undefined;
-    let createdDnsId: string | undefined;
-    const rollback = async (): Promise<void> => {
-      if (createdDnsId) {
-        try { await client.deleteDnsRecord(config.zoneId, createdDnsId); } catch { /* best-effort */ }
-      }
-      if (createdTunnelId) {
-        try { await client.deleteTunnel(config.accountId, createdTunnelId); } catch { /* best-effort */ }
-      }
-    };
-
+    this.providerAccounts.set(record.id, accountId);
+    this.provisioning.add(record.id);
+    let client: CloudflareClient | undefined;
     try {
+      client = this.cloudflare.makeClient(apiToken);
       const secret = randomBytes(32).toString('base64');
-      const tunnel = await client.createTunnel(config.accountId, `ff-${hostname}`, secret);
-      createdTunnelId = tunnel.id;
+      const tunnel = await client.createTunnel(accountId, `ff-${hostname}`, secret);
       record.cfTunnelId = tunnel.id;
-      await client.putTunnelIngress(config.accountId, tunnel.id, hostname, record.targetUrl);
-      const dns = await client.createDnsRecord(config.zoneId, hostname, tunnel.id);
-      createdDnsId = dns.id;
+      this.assertStarting(record);
+      await client.putTunnelIngress(accountId, tunnel.id, hostname, record.targetUrl);
+      this.assertStarting(record);
+      const dns = await client.createDnsRecord(zoneId, hostname, tunnel.id);
       record.dnsRecordId = dns.id;
+      this.assertStarting(record);
 
       const command = `${this.binary} tunnel --no-autoupdate run --token ${JSON.stringify(tunnel.token)}`;
       const session = this.spawnFn(command, process.cwd());
@@ -329,96 +329,155 @@ export class TunnelManager {
       if (this.onExitFn) {
         this.onExitFn(session.sessionId, () => this.handleExit(record.id, session.sessionId));
       }
-    } catch (error) {
-      await rollback();
-      record.state = 'failed';
-      record.lastError = error instanceof Error ? error.message : String(error);
-      throw error;
-    }
 
-    const NAMED_UP = /Registered tunnel connection|connection .* registered/i;
-    const deadline = this.now() + this.urlTimeoutMs;
-    while (this.now() < deadline) {
-      if (record.state === 'failed') {
-        await rollback();
-        throw new Error(record.lastError ?? 'Tunnel process exited during startup.');
+      const NAMED_UP = /Registered tunnel connection|connection .* registered/i;
+      const deadline = this.now() + this.urlTimeoutMs;
+      while (this.now() < deadline) {
+        this.assertStarting(record);
+        const output = record.sessionId && this.readFn ? this.readFn(record.sessionId) : '';
+        if (NAMED_UP.test(output)) {
+          this.assertStarting(record);
+          record.publicUrl = `https://${hostname}`;
+          record.state = 'running';
+          this.touch(record);
+          return { ...record };
+        }
+        await new Promise((resolve) => setTimeout(resolve, this.urlPollMs));
       }
-      const output = record.sessionId && this.readFn ? this.readFn(record.sessionId) : '';
-      if (NAMED_UP.test(output)) {
-        record.publicUrl = `https://${hostname}`;
-        record.state = 'running';
+      throw new Error(`Timed out after ${this.urlTimeoutMs}ms waiting for the named tunnel connection.`);
+    } catch (error) {
+      this.failStartup(record, error instanceof Error ? error.message : String(error));
+      if (client && (record.dnsRecordId || record.cfTunnelId)) {
+        await this.deleteKnownProviderResources(record, client, accountId);
+      }
+      throw error;
+    } finally {
+      this.provisioning.delete(record.id);
+      if (record.state === 'stopping' && record.sessionId === undefined) {
+        record.state = 'stopped';
         this.touch(record);
-        return { ...record };
       }
-      await new Promise((resolve) => setTimeout(resolve, this.urlPollMs));
     }
-    await rollback();
-    record.state = 'failed';
-    record.lastError = `Timed out after ${this.urlTimeoutMs}ms waiting for the named tunnel connection.`;
-    throw new Error(record.lastError);
   }
 
   /**
-   * Stop the process AND delete the Cloudflare-side resources (DNS record +
-   * tunnel) for named tunnels. For quick tunnels this is just `stop`.
+   * Request supervisor stop and independently delete known provider resources.
+   * Keep unresolved IDs for retry; API acknowledgment is not exposure proof.
    */
   async destroy(id: string): Promise<TunnelRecord> {
-    const snapshot = this.stop(id);
-    if (snapshot.kind === 'named' && snapshot.cfTunnelId && this.cloudflare) {
-      const config = this.cloudflare.loadConfig();
-      if (config) {
-        const client = this.cloudflare.makeClient(config.apiToken);
-        if (snapshot.dnsRecordId && snapshot.zoneId) {
-          try { await client.deleteDnsRecord(snapshot.zoneId, snapshot.dnsRecordId); } catch { /* best-effort */ }
+    const record = this.mutable(id);
+    this.stop(id);
+    if (record.kind !== 'named' || this.provisioning.has(id)) return { ...record };
+    const previous = this.providerCleanupTasks.get(id);
+    if (previous) {
+      await previous;
+      return { ...record };
+    }
+    if (record.dnsRecordId || record.cfTunnelId) {
+      record.providerCleanup = 'pending';
+      this.touch(record);
+      const cleanup = async (): Promise<void> => {
+        try {
+          const config = this.cloudflare?.loadConfig();
+          // A relinked account must not be allowed to retarget cleanup.
+          if (!config || config.accountId !== this.providerAccounts.get(id) || !this.cloudflare) return;
+          await this.deleteKnownProviderResources(record, this.cloudflare.makeClient(config.apiToken), config.accountId);
+        } catch {
+          // Leave providerCleanup pending for explicit retry.
         }
-        try { await client.deleteTunnel(config.accountId, snapshot.cfTunnelId); } catch { /* best-effort */ }
+      };
+      const task = cleanup();
+      this.providerCleanupTasks.set(id, task);
+      try {
+        await task;
+      } finally {
+        this.providerCleanupTasks.delete(id);
       }
     }
-    return { ...this.mutable(id) };
+    return { ...record };
   }
 
   stop(id: string): TunnelRecord {
     const record = this.mutable(id);
     if (record.state === 'stopped') return { ...record };
-    if (record.sessionId && this.stopFn) {
+    if (record.sessionId !== undefined) {
+      const sessionId = record.sessionId;
       record.state = 'stopping';
+      record.lastError = 'TUNNEL_SUPERVISOR_STOP_UNVERIFIED';
+      this.touch(record);
+      // Fence first; a synchronous observed-exit callback can settle this request.
+      try { this.stopFn?.(sessionId); } catch { /* retain uncertain identity */ }
       try {
-        this.stopFn(record.sessionId);
-      } catch {
-        // The session may already be gone; the record still converges to stopped.
-      }
+        if (this.hasObservedExitFn?.(sessionId) === true) this.handleExit(id, sessionId);
+      } catch { /* an unavailable observer is not exit evidence */ }
+      return { ...record };
     }
-    record.state = 'stopped';
-    delete record.sessionId;
-    delete record.pid;
+    if (this.provisioning.has(id)) {
+      record.state = 'stopping';
+    } else {
+      record.state = 'stopped';
+    }
     this.touch(record);
     return { ...record };
   }
 
-  /**
-   * Control-plane shutdown path: stop every non-stopped tunnel. Best-effort
-   * per record so one failing stop never blocks the rest.
-   */
+  /** Shutdown requests stop; it cannot attest descendant or external teardown. */
   stopAll(): void {
     for (const record of this.tunnels) {
-      try {
-        this.stop(record.id);
-      } catch {
-        // Converge: the remaining tunnels still get their stop.
-      }
+      try { this.stop(record.id); } catch { /* the remaining tunnels still get their stop */ }
     }
   }
 
-  /**
-   * Handle an unexpected tunnel process exit. Deliberate stops pass through
-   * `stopping`/`stopped` first, so an active state here means a crash.
-   */
+  private processUnsettled(record: TunnelRecord): boolean {
+    return this.provisioning.has(record.id) || record.sessionId !== undefined || record.state === 'starting' ||
+      record.state === 'running' || record.state === 'stopping';
+  }
+
+  private assertStarting(record: TunnelRecord): void {
+    if (record.sessionId !== undefined && this.hasObservedExitFn?.(record.sessionId) === true) {
+      this.handleExit(record.id, record.sessionId);
+    }
+    if (record.state === 'starting') return;
+    throw new Error(record.state === 'failed' ? record.lastError ?? 'Tunnel process exited during startup.' : 'Tunnel startup stopped.');
+  }
+
+  private failStartup(record: TunnelRecord, diagnostic: string): void {
+    if (record.sessionId !== undefined) this.stop(record.id);
+    if (record.state !== 'stopping') record.state = 'failed';
+    record.lastError = diagnostic;
+    this.touch(record);
+  }
+
+  private async deleteKnownProviderResources(record: TunnelRecord, client: CloudflareClient, accountId: string): Promise<void> {
+    record.providerCleanup = 'pending';
+    this.touch(record);
+    if (record.dnsRecordId && record.zoneId) {
+      try {
+        await client.deleteDnsRecord(record.zoneId, record.dnsRecordId);
+        delete record.dnsRecordId;
+      } catch { /* keep ID for retry */ }
+    }
+    if (record.cfTunnelId) {
+      try {
+        await client.deleteTunnel(accountId, record.cfTunnelId);
+        delete record.cfTunnelId;
+      } catch { /* keep ID for retry */ }
+    }
+    if (!record.dnsRecordId && !record.cfTunnelId) record.providerCleanup = 'acknowledged';
+    this.touch(record);
+  }
+
+  /** Record the observed supervisor exit; this is NOT descendant/port proof. */
   private handleExit(id: string, sessionId: string): void {
     const record = this.tunnels.find((tunnel) => tunnel.id === id);
     if (!record || record.sessionId !== sessionId) return; // stale session
-    if (record.state !== 'running' && record.state !== 'starting') return;
-    record.state = 'failed';
-    record.lastError = 'Tunnel process exited unexpectedly.';
+    if (record.state === 'stopping') {
+      record.state = 'stopped';
+      if (record.lastError === 'TUNNEL_SUPERVISOR_STOP_UNVERIFIED') delete record.lastError;
+    } else {
+      record.state = 'failed';
+      record.lastError = 'Tunnel process exited unexpectedly.';
+    }
     delete record.sessionId;
     delete record.pid;
     this.touch(record);

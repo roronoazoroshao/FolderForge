@@ -16,7 +16,7 @@ function scanResult(overrides: Partial<SpawnSyncReturns<string>> = {}): SpawnSyn
   return {
     pid: 123,
     output: [null, 'node\n', ''],
-    stdout: 'node\n',
+    stdout: process.platform === 'win32' ? '"node.exe","42","Console","1","1,234 K"\r\n' : 'node\n',
     stderr: '',
     status: 0,
     signal: null,
@@ -116,5 +116,56 @@ describe('host tunnel exposure scan uncertainty', () => {
     } finally {
       await close(server);
     }
+  });
+});
+
+// tasklist /fo csv /nh returns image names, not command-line arguments.
+function asWindows(): () => void {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...original, value: 'win32' });
+  return () => Object.defineProperty(process, 'platform', original);
+}
+
+describe('Windows image-name exposure detection', () => {
+  it('reports known executables as exposure with unknown published ports', () => {
+    const restore = asWindows();
+    try {
+      scan.mockReturnValue(scanResult({ stdout: [
+        '"CloudFlared.EXE","42","Console","1","1,234 K"',
+        '"ngrok.exe","43","Console","1","2,345 K"',
+        '"frpc.exe","44","Services","0","500 K"',
+        '"not-ngrok.exe","45","Console","1","100 K"',
+      ].join('\r\n') }));
+      expect(detectTunnelExposure()).toEqual({
+        exposed: true, clients: ['cloudflared', 'frpc', 'ngrok'], exposedPorts: [], unknownExposure: true,
+      });
+    } finally { restore(); }
+  });
+
+  it('does not certify a malformed tasklist response as clean', () => {
+    const restore = asWindows();
+    try {
+      scan.mockReturnValue(scanResult({ stdout: 'INFO: No tasks are running which match the specified criteria.' }));
+      expect(detectTunnelExposure().unknownExposure).toBe(true);
+    } finally { restore(); }
+  });
+
+  it('recognizes a valid unrelated executable without substring matching', () => {
+    const restore = asWindows();
+    try {
+      scan.mockReturnValue(scanResult({ stdout: '"not-cloudflared.exe","52","Console","1","100 K"\r\n' }));
+      expect(detectTunnelExposure()).toEqual({ exposed: false, clients: [], exposedPorts: [], unknownExposure: false });
+    } finally { restore(); }
+  });
+
+  it('refuses unauthenticated HTTP startup when Windows detects a tunnel executable', async () => {
+    const restore = asWindows();
+    let server: Server | undefined;
+    try {
+      scan.mockReturnValue(scanResult({ stdout: '"cloudflared.exe","42","Console","1","100 K"\r\n' }));
+      await expect(startHttpTransport((() => undefined) as never, {
+        host: '127.0.0.1', port: 0, authMode: 'none', allowUnauthenticatedTunnel: false,
+      }).then((bound) => { server = bound; })).rejects.toThrow(/ports they publish could not be verified/i);
+    } finally { restore(); await close(server); }
   });
 });

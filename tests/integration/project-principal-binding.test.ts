@@ -70,6 +70,63 @@ describe('authenticated project-bound agent dispatch', () => {
       .toMatchObject({ ok: true, data: { content: 'Project A' } });
   });
 
+  it('rejects an original queued OAuth credential expiring during real registry policy evaluation', async () => {
+    const { a, container, registry } = setup();
+    const principal = remote('oauth', a);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const expiry = Date.now() + 500;
+    const original = container.policy.evaluate.bind(container.policy);
+    const policy = vi.spyOn(container.policy, 'evaluate').mockImplementationOnce((...args) => {
+      const decision = original(...args);
+      vi.setSystemTime(expiry);
+      return decision;
+    });
+    try {
+      expect(await registry.callAgent('file_write', { path: 'blocked.txt', content: 'forbidden' }, {
+        principal, credentialExpiresAtMs: expiry,
+      })).toMatchObject({ ok: false, execution: 'not_started', error: expect.stringContaining('OAUTH_TASK_CREDENTIAL_EXPIRED') });
+      expect(existsSync(join(a, 'blocked.txt'))).toBe(false);
+      // A fresh call without the expired task's private deadline is unaffected.
+      expect(await registry.callAgent('file_read', { path: 'README.md' }, { principal })).toMatchObject({ ok: true });
+    } finally {
+      policy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('withholds a real registry handler result when its original OAuth credential expires during execution', async () => {
+    const { a, container, registry } = setup();
+    const principal = remote('oauth', a);
+    const handle = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const expiry = Date.now() + 500;
+    registry.register(defineTool({
+      name: 'test_oauth_queued_result', group: 'file', description: 'Credential lifetime test',
+      mutates: true, risk: 'MEDIUM', inputSchema: { type: 'object' },
+      handler: async () => {
+        entered.resolve();
+        await handle.promise;
+        return { ok: true, data: { secret: 'late payload' } };
+      },
+    }));
+    const call = registry.callAgent('test_oauth_queued_result', {}, { principal, credentialExpiresAtMs: expiry });
+    try {
+      await entered.promise;
+      vi.setSystemTime(expiry);
+      handle.resolve();
+      const result = await call;
+      expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain', error: expect.stringContaining('OAUTH_TASK_CREDENTIAL_EXPIRED') });
+      expect(JSON.stringify(result)).not.toContain('late payload');
+      expect(container.audit.recent(10)).toEqual(expect.arrayContaining([expect.objectContaining({
+        type: 'tool_error', summary: expect.stringContaining('OAUTH_TASK_CREDENTIAL_EXPIRED'),
+      })]));
+    } finally {
+      handle.resolve();
+      vi.useRealTimers();
+    }
+  });
+
   it('fails closed if active project changes between policy check and dispatch', async () => {
     const { a, b, container, registry } = setup();
     const principal = remote('token', a);

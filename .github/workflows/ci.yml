@@ -43,6 +43,38 @@ jobs:
       - name: Run strict pixel diff and 390px viewport assertions
         run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
 
+  # Real package-local browser/MCP SDK acceptance needs an otherwise idle
+  # sandbox-capable runner with sufficient genuine screenshot decode memory.
+  # The isolated macOS runner still failed the unmodified free-memory guard.
+  # Preserve the independent Ubuntu pinned pixel baseline and compatibility jobs.
+  native-golden:
+    name: Native Golden A browser repair and screenshot integrity
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      FF_NATIVE_BROWSER_GOLDEN: '1'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install exact lockfile dependencies
+        run: npm ci --ignore-scripts
+      - name: Build actual adapter and runtime
+        run: npm run build
+      - name: Install exact package-local Playwright MCP Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
+        run: node dist/main.js setup browser
+      - name: Inspect real available screenshot decode memory
+        run: |
+          node -e 'console.log(JSON.stringify({ availableBytes: process.availableMemory(), rssBytes: process.memoryUsage().rss }))'
+      - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
+        run: npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
+
   compatibility:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
@@ -138,7 +170,7 @@ jobs:
       - name: Windows danger-mode regression
         if: matrix.os == 'windows-latest'
         run: |
-          npx vitest run tests/unit/policy-pipeline.test.ts tests/unit/policy-as-code.test.ts tests/integration/policy-explain.test.ts tests/unit/provisioner.test.ts tests/integration/dashboard-fleet.test.ts
+          npx vitest run tests/unit/policy-pipeline.test.ts tests/unit/policy-as-code.test.ts tests/integration/policy-explain.test.ts tests/unit/provisioner.test.ts tests/integration/dashboard-fleet.test.ts tests/unit/tunnel-exposure-scan.test.ts
           npx vitest run tests/integration/git-ops.test.ts -t "danger mode skips"
           npx vitest run tests/unit/openai-tunnel.test.ts -t "without critical bypass|deprecated no-op"
 

@@ -59,7 +59,7 @@ export function makeCloudflareClient(
   ).replace(/\/+$/, '');
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  async function call(method: string, path: string, body?: unknown): Promise<any> {
+  async function call(method: string, path: string, body?: unknown, deletion?: { id: string; accountId?: string }): Promise<any> {
     const response = await fetchImpl(`${baseUrl}${path}`, {
       method,
       headers: {
@@ -75,6 +75,11 @@ export function makeCloudflareClient(
         (first && (first.message as string)) ||
         `Cloudflare API ${method} ${path} failed with HTTP ${response.status}.`;
       throw new CloudflareApiError(message, response.status, json?.errors);
+    }
+    if (deletion && (json?.success !== true || json?.result?.id !== deletion.id ||
+        (deletion.accountId !== undefined && json.result.account_tag !== undefined &&
+          json.result.account_tag !== deletion.accountId))) {
+      throw new CloudflareApiError('Cloudflare did not acknowledge deletion of the expected resource.', response.status, undefined);
     }
     return json?.result;
   }
@@ -136,9 +141,11 @@ export function makeCloudflareClient(
       return { id: result.id as string };
     },
 
-    deleteDnsRecord: (zoneId, recordId) =>
-      call('DELETE', `/zones/${zoneId}/dns_records/${recordId}`),
-    deleteTunnel: (accountId, tunnelId) =>
-      call('DELETE', `/accounts/${accountId}/cfd_tunnel/${tunnelId}`),
+    async deleteDnsRecord(zoneId, recordId) {
+      await call('DELETE', `/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`, undefined, { id: recordId });
+    },
+    async deleteTunnel(accountId, tunnelId) {
+      await call('DELETE', `/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(tunnelId)}`, undefined, { id: tunnelId, accountId });
+    },
   };
 }

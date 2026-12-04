@@ -458,6 +458,8 @@ export interface ToolCallControl {
   workflowAuthoritySha256?: () => Promise<string>;
   /** Current owner-bound attachment for descriptor-backed reads; private transport control only. */
   workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }>;
+  /** Private expiration of the OAuth credential that originally authorized queued work. */
+  credentialExpiresAtMs?: number;
   /** Stable identity for one mutating operation, used for audit and replay protection. */
   operationId?: string;
   /** Abort signal that fires when the client cancels this tool call. */

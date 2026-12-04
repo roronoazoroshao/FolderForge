@@ -178,6 +178,29 @@ export function detectTunnelExposureFrom(
   };
 }
 
+// tasklist CSV provides image names only. A recognized client may publish any
+// local port, so absence of command-line arguments cannot be treated as safe.
+function detectTasklistExposure(stdout: string): TunnelExposure {
+  const names: ReadonlyMap<string, string> = new Map([
+    ['cloudflared.exe', 'cloudflared'], ['ngrok.exe', 'ngrok'],
+    ['localtunnel.exe', 'localtunnel'], ['lt.exe', 'localtunnel'],
+    ['tailscale.exe', 'tailscale-funnel'], ['tailscaled.exe', 'tailscale-funnel'],
+    ['bore.exe', 'bore'], ['frpc.exe', 'frpc'],
+  ]);
+  const clients = new Set<string>();
+  let malformed = false;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    // /fo csv /nh: image name, PID, session name, session number, memory.
+    const row = /^"([^"]+)","(\d+)","[^"]*","[^"]*","[^"]*"$/.exec(line.trim());
+    if (!row?.[1]) { malformed = true; continue; }
+    const client = names.get(row[1].toLowerCase());
+    if (client) clients.add(client);
+  }
+  return { exposed: clients.size > 0, clients: [...clients].sort(), exposedPorts: [],
+    unknownExposure: malformed || clients.size > 0 };
+}
+
 function readConfigSafe(path: string): string | null {
   try {
     return readFileSync(path, 'utf8');
@@ -197,10 +220,9 @@ export function detectTunnelExposure(): TunnelExposure {
     if (res.error || res.status !== 0 || typeof res.stdout !== 'string' || !res.stdout.trim()) return unknown;
     // Windows tasklist yields image names without arguments, so published ports
     // cannot be determined there and any detected client stays conservative.
-    return detectTunnelExposureFrom(
-      res.stdout.split('\n'),
-      process.platform === 'win32' ? undefined : readConfigSafe,
-    );
+    return process.platform === 'win32'
+      ? detectTasklistExposure(res.stdout)
+      : detectTunnelExposureFrom(res.stdout.split('\n'), readConfigSafe);
   } catch {
     return unknown;
   }

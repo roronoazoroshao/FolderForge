@@ -30,6 +30,7 @@ import type {
 import { logger } from '../core/logger.js';
 import type { Container } from '../runtime/container.js';
 import { buildBearerChallenge } from './auth/oauth.js';
+import { oauthRequestExpiry } from './auth/request-lifetime.js';
 import { McpPromptCatalog } from './mcp-prompts.js';
 import { canReadMcpResource, McpResourceCatalog, McpResourceSubscriptions } from './mcp-resources.js';
 import { GATEWAY_CALL_TOOL } from '../tools/adaptive-surface.js';
@@ -427,6 +428,10 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
     }
 
     if (request.params.task && info.container) {
+      // The task inherits the original authenticated POST, not the legacy
+      // session initializer or a later renewed request. Only numeric expiry
+      // enters the task manager, never JWT material or HTTP request objects.
+      const credentialExpiresAtMs = principal.authMode === 'oauth' ? oauthRequestExpiry() : undefined;
       const task = await info.container.mcpTasks.createToolTask({
         registry,
         principal,
@@ -436,6 +441,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
           ? { ttl: request.params.task.ttl }
           : {}),
         notify: notifyTask,
+        ...(credentialExpiresAtMs !== undefined ? { credentialExpiresAtMs } : {}),
         ...(taskAuthority ? { authority: await taskAuthority() } : {}),
       });
       return { task };

@@ -69,6 +69,90 @@ afterEach(() => {
 });
 
 describe('McpTaskManager', () => {
+  it.each([undefined, Number.NaN, Number.POSITIVE_INFINITY, -1])('rejects missing or invalid original OAuth expiry (%s)', async credentialExpiresAtMs => {
+    const project = root();
+    const manager = new McpTaskManager(project, text => text, new AuditLog(project));
+    const tools = registry(async () => ({ ok: true }));
+    await expect(manager.createToolTask({
+      registry: tools, principal: { ...owner, authMode: 'oauth' }, tool: 'demo', args: {},
+      ...(credentialExpiresAtMs === undefined ? {} : { credentialExpiresAtMs }),
+    })).rejects.toThrow(/OAuth credential expired or unavailable/);
+    expect(tools.callAgent).not.toHaveBeenCalled();
+    expect(existsSync(join(project, '.folderforge', 'mcp-tasks'))).toBe(false);
+  });
+
+  it('fails expired OAuth work on its timer before polling and ignores late progress/result', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const project = root();
+    const manager = new McpTaskManager(project, text => text, new AuditLog(project));
+    const principal: ToolPrincipal = { ...owner, authMode: 'oauth' };
+    const gate = new Deferred();
+    const started = new Deferred();
+    const notices: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, signal, progress) => {
+        observedSignal = signal;
+        started.release();
+        await gate.promise;
+        await progress?.(1, 1, 'late sensitive progress');
+        return { ok: true, data: { payload: 'late sensitive result' } };
+      }),
+      principal, tool: 'demo', args: {}, credentialExpiresAtMs: Date.now() + 500,
+      notify: async task => { notices.push(task.statusMessage ?? ''); },
+    });
+    const persisted = join(project, '.folderforge', 'mcp-tasks', `${created.taskId}.json`);
+    try {
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(499);
+      expect(observedSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(observedSignal?.aborted).toBe(true);
+      expect(JSON.parse(readFileSync(persisted, 'utf8'))).toMatchObject({ task: { status: 'failed' }, result: { ok: false } });
+      gate.release();
+      await nextTurn();
+      expect(manager.result(created.taskId, principal).result).toMatchObject({
+        ok: false, error: expect.stringContaining('Do not replay automatically'),
+      });
+      expect(notices).toEqual(['Running demo']);
+      expect(readFileSync(persisted, 'utf8')).not.toMatch(/late sensitive|credentialExpiresAtMs/);
+    } finally {
+      gate.release();
+    }
+  });
+
+  it.each(['progress', 'completion'] as const)('fences OAuth task %s redaction crossing the deadline', async phase => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const project = root();
+    const expiry = Date.now() + 500;
+    const gate = new Deferred();
+    const manager = new McpTaskManager(project, text => {
+      if ((phase === 'completion' && text === 'Completed demo') ||
+          (phase === 'progress' && text.startsWith('demo: late progress'))) vi.setSystemTime(expiry);
+      return text;
+    }, new AuditLog(project));
+    const principal: ToolPrincipal = { ...owner, authMode: 'oauth' };
+    let interim: string | undefined;
+    const created = await manager.createToolTask({
+      registry: registry(async (_args, _signal, progress) => {
+        await gate.promise;
+        if (phase === 'progress') {
+          await progress?.(1, 1, 'late progress');
+          interim = readFileSync(join(project, '.folderforge', 'mcp-tasks', `${created.taskId}.json`), 'utf8');
+        }
+        return { ok: true, data: { payload: 'late result' } };
+      }),
+      principal, tool: 'demo', args: {}, credentialExpiresAtMs: expiry,
+    });
+    gate.release();
+    await nextTurn();
+    expect(manager.result(created.taskId, principal).result).toMatchObject({ ok: false });
+    if (phase === 'progress') {
+      expect(JSON.parse(interim!)).toMatchObject({ task: { status: 'failed' }, result: { ok: false } });
+      expect(interim).not.toContain('late progress');
+    }
+  });
+
   it('rejects a stale grant before creating any task record or dispatching', async () => {
     const project = root();
     const manager = new McpTaskManager(project, (text) => text, new AuditLog(project));

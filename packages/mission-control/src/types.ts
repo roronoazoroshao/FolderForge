@@ -47,6 +47,9 @@ export interface TunnelRecord {
   targetUrl: string;
   publicUrl?: string;
   hostname?: string;
+  cfTunnelId?: string;
+  dnsRecordId?: string;
+  providerCleanup?: 'pending' | 'acknowledged';
   state: string;
   lastError?: string;
 }

@@ -9,6 +9,7 @@ import { defaultConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
 import { startDashboard } from '../../src/dashboard/server.js';
 import { buildRegistry } from '../../src/tools/index.js';
+import { TunnelManager } from '../../src/tunnels/tunnel-manager.js';
 
 interface TunnelHarness {
   root: string;
@@ -70,6 +71,38 @@ describe('dashboard tunnel endpoints', () => {
       method: 'POST',
     });
     expect(stopUnknown.status).toBe(409);
+  });
+
+  it('returns and audits pending supervisor termination instead of claiming tunnel closure', async () => {
+    const harness = await startHarness();
+    harnesses.push(harness);
+    let onExit: (() => void) | undefined;
+    const manager = new TunnelManager({
+      spawn: () => ({ sessionId: 'fixture-session', pid: 123456 }),
+      readSession: () => 'https://disposable.trycloudflare.com',
+      stopSession: () => undefined,
+      onExit: (_id, listener) => { onExit = listener; return () => undefined; },
+    });
+    Object.assign(harness.container, { tunnels: manager });
+    const record = await manager.start({ targetPort: 7410 });
+    const endpoint = `${harness.baseUrl}/tunnels/${record.id}/stop`;
+    const request = () => fetch(endpoint, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cleanup: true }),
+    });
+    const pending = await request();
+    expect(pending.status).toBe(200);
+    expect(await pending.json()).toMatchObject({ ok: true, data: { state: 'stopping', pid: 123456, sessionId: 'fixture-session' } });
+    expect(harness.container.audit.recent(10)).toEqual(expect.arrayContaining([expect.objectContaining({
+      type: 'dashboard_action',
+      summary: expect.stringMatching(/stop requested, termination unverified.*not acknowledged.*exposure unverified/i),
+    })]));
+    onExit?.();
+    const stopped = await request();
+    expect(await stopped.json()).toMatchObject({ ok: true, data: { state: 'stopped' } });
+    expect(harness.container.audit.recent(10)).toEqual(expect.arrayContaining([expect.objectContaining({
+      type: 'dashboard_action',
+      summary: expect.stringMatching(/supervisor stopped.*exposure unverified/i),
+    })]));
   });
 
   it('refuses generic public tunnel exposure for a no-auth Fleet port', async () => {

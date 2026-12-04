@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { decodeJwt, exportJWK, generateKeyPair, SignJWT, type KeyLike } from 'jose';
+import { CompactSign, decodeJwt, exportJWK, generateKeyPair, SignJWT, type KeyLike } from 'jose';
 import type { ToolDefinition, ToolPrincipal, ToolResult } from '../../src/core/types.js';
 import type { ToolRegistry } from '../../src/tools/registry.js';
 import type { Container } from '../../src/runtime/container.js';
@@ -13,6 +13,8 @@ import { createModernMcpServer } from '../../src/server/protocol/modern-adapter.
 import { startHttpTransport, type HttpTransportOptions } from '../../src/server/transports/http.js';
 import { projectPrincipalId } from '../../src/core/principal.js';
 import { createOAuthRuntime } from '../../src/server/auth/oauth.js';
+import { McpTaskManager } from '../../src/server/mcp-task-manager.js';
+import { AuditLog } from '../../src/audit/audit-log.js';
 
 interface TestKey {
   kid: string;
@@ -229,7 +231,7 @@ function tool(name: string, mutates: boolean): ToolDefinition {
   };
 }
 
-function createRegistryFixture(): {
+function createRegistryFixture(onCall?: (name: string) => Promise<void>): {
   registry: ToolRegistry;
   calls: Array<{ name: string; principal?: ToolPrincipal }>;
 } {
@@ -268,6 +270,7 @@ function createRegistryFixture(): {
       control?: { principal?: ToolPrincipal }
     ): Promise<ToolResult> => {
       calls.push({ name, ...(control?.principal ? { principal: control.principal } : {}) });
+      await onCall?.(name);
       return { ok: true, data: { called: name } };
     },
   } as unknown as ToolRegistry;
@@ -280,6 +283,7 @@ async function startOAuthMcp(options?: {
   workspaceBinding?: HttpTransportOptions['workspaceBinding'];
   protocolMode?: HttpTransportOptions['protocolMode'];
   clockToleranceSeconds?: number;
+  onCall?: (name: string) => Promise<void>;
 }): Promise<{
   key: TestKey;
   auth: AuthorizationFixture;
@@ -294,7 +298,7 @@ async function startOAuthMcp(options?: {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const resource = `${base}/mcp`;
-  const { registry, calls } = createRegistryFixture();
+  const { registry, calls } = createRegistryFixture(options?.onCall);
   const mcpServers: ReturnType<typeof createMcpServer>[] = [];
   const server = await startHttpTransport(
     (principal) => {
@@ -540,6 +544,73 @@ describe('OAuth HTTP MCP protocol', () => {
       }
     }
   );
+
+  it.each(['queued', 'running'] as const)('fences a %s legacy MCP task at its original POST credential lifetime despite session renewal', async mode => {
+    const root = mkdtempSync(join(tmpdir(), 'ff-oauth-task-expiry-'));
+    roots.push(root);
+    const manager = new McpTaskManager(root, text => text, new AuditLog(root));
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const fixture = await startOAuthMcp({
+      container: { mcpTasks: manager } as Container,
+      clockToleranceSeconds: 5,
+      onCall: async name => {
+        if (mode === 'running' && name === 'write_test') {
+          entered.resolve();
+          await gate.promise;
+        }
+      },
+    });
+    const tokenOptions = {
+      key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource,
+      scopes: ['folderforge:read', 'folderforge:write'],
+    };
+    const longToken = await signToken({ ...tokenOptions, expiresInSeconds: 1200 });
+    const shortToken = await signToken({ ...tokenOptions, expiresInSeconds: 300 });
+    const headers = { 'mcp-session-id': await initializeOAuthSession(fixture.resource, longToken) };
+    const server = fixture.mcpServers[0]!;
+    const original = server.notification.bind(server);
+    let firstNotification = true;
+    const notification = vi.spyOn(server, 'notification').mockImplementation(async request => {
+      if (mode === 'queued' && firstNotification && request.method === 'notifications/tasks/status') {
+        firstNotification = false;
+        entered.resolve();
+        await gate.promise;
+      }
+      return original(request);
+    });
+    const schedule = async (token: string, name: string, id: number): Promise<string> => {
+      const response = await rpc(fixture.resource, token, 'tools/call', {
+        name, arguments: {}, task: { ttl: 600_000 },
+      }, id, headers);
+      expect(response.response.status).toBe(200);
+      return (response.message.result as { task: { taskId: string } }).task.taskId;
+    };
+    const status = async (taskId: string) => {
+      const response = await rpc(fixture.resource, longToken, 'tasks/get', { taskId }, 10, headers);
+      return (response.message.result as { status: string }).status;
+    };
+    try {
+      const originalTask = await schedule(shortToken, 'write_test', 2);
+      await entered.promise;
+      const renewedTask = await schedule(longToken, 'read_test', 3);
+      await vi.waitFor(async () => expect(await status(renewedTask)).toBe('completed'));
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime((decodeJwt(shortToken).exp! + 5) * 1000);
+      gate.resolve();
+      await vi.waitFor(async () => expect(await status(originalTask)).toBe('failed'));
+      const payload = await rpc(fixture.resource, longToken, 'tasks/result', { taskId: originalTask }, 11, headers);
+      expect(payload.message.result).toMatchObject({ isError: true });
+      expect(JSON.stringify(payload.message)).not.toContain('"called":"write_test"');
+      expect(fixture.calls.filter(call => call.name === 'write_test')).toHaveLength(mode === 'queued' ? 0 : 1);
+      const subsequentTask = await schedule(longToken, 'read_test', 12);
+      await vi.waitFor(async () => expect(await status(subsequentTask)).toBe('completed'));
+    } finally {
+      gate.resolve();
+      notification.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 
   it.each([
     { clockToleranceSeconds: 0, mode: 'legacy-unbound' },
@@ -1026,6 +1097,23 @@ describe('OAuth HTTP MCP protocol', () => {
       expect.stringContaining('scope="folderforge:read folderforge:write"'),
     ]);
     expect(fixture.calls.map((call) => call.name)).toEqual(['dispatch_test']);
+  });
+
+  it.each(['1e400', '1e308'])('rejects a signed JWT with unrepresentable expiry %s', async expiry => {
+    const fixture = await startOAuthMcp();
+    // JWT claim JSON can contain an exponent which decodes to Infinity or
+    // overflows when converted from seconds to milliseconds.
+    const claims = JSON.stringify({
+      iss: fixture.auth.issuer, aud: fixture.resource, sub: 'user-123',
+      scope: 'folderforge:read folderforge:write', exp: 'EXPIRY_PLACEHOLDER',
+    }).replace('"EXPIRY_PLACEHOLDER"', expiry);
+    const token = await new CompactSign(Buffer.from(claims)).setProtectedHeader({
+      alg: 'RS256', kid: fixture.key.kid, typ: 'at+jwt',
+    }).sign(fixture.key.privateKey);
+    const denied = await rpc(fixture.resource, token, 'tools/call', { name: 'read_test' }, 1);
+    expect(denied.response.status).toBe(401);
+    expect(denied.response.headers.get('www-authenticate')).toContain('error="invalid_token"');
+    expect(fixture.calls).toHaveLength(0);
   });
 
   it('fails closed for malformed, expired, not-yet-valid, issuer, audience, and signature failures', async () => {

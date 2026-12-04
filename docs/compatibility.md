@@ -24,12 +24,16 @@ and authenticated HTTP MCP smoke. Ubuntu/Node 22 additionally runs coverage,
 property/fuzz, real Docker isolation, the containerized child-MCP boundary,
 heartbeat stress, MCP Inspector, and the Ubuntu-only evidence gates named in
 the workflow. macOS/Node 22 also runs heartbeat stress. These checks remain
-required where the workflow enables them.
+required where the workflow enables them. A separate mandatory native Golden A
+job runs the exact package-local Chromium and authenticated SDK repair fixture
+on a fresh Windows Node 22 runner, independent from the Ubuntu strict pixel gate
+and all six compatibility jobs. This separate browser fixture does not establish
+full Windows, macOS or Linux native browser conformance beyond its exact assertions.
 
 Windows jobs install dependencies the same way and run typecheck, lint,
 architecture and documentation checks, routing-only sandbox selection tests,
-Fleet reconnect recovery, the focused Windows danger-mode regression, and the
-production build. Windows/Node 22 also runs the pinned third-party child-MCP
+Fleet reconnect recovery, the focused Windows danger-mode regression (including
+conservative tunnel exposure scanner tests), and the production build. Windows/Node 22 also runs the pinned third-party child-MCP
 probe and retains its artifact. Windows danger-mode regression is not the full unit and integration suite.
 The package, stdio, and authenticated HTTP smokes are not Windows evidence.
 In particular, heartbeat stress and MCP Inspector do not run on Windows.

@@ -131,6 +131,7 @@ export class Container {
       stopSession: (sessionId) => this.processes.stop(sessionId),
       readSession: (sessionId) => this.processes.read(sessionId).output,
       onExit: (sessionId, listener) => this.processes.onExit(sessionId, listener),
+      hasObservedExit: (sessionId) => this.processes.hasObservedExit(sessionId),
       cloudflare: {
         loadConfig: () => loadCloudflareConfig(config.workspace.defaultProject),
         makeClient: (apiToken) => makeCloudflareClient(apiToken),
