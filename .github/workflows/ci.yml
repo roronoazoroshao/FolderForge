@@ -52,7 +52,6 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     env:
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
       FF_NATIVE_BROWSER_GOLDEN: '1'
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -65,11 +64,15 @@ jobs:
       - name: Build actual adapter and runtime
         run: npm run build
       - name: Install exact package-local Playwright MCP Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
         run: node dist/main.js setup browser
       - name: Inspect real available screenshot decode memory
         run: |
           node -e 'console.log(JSON.stringify({ availableBytes: process.availableMemory(), rssBytes: process.memoryUsage().rss }))'
       - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
         run: npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
 
   compatibility:
