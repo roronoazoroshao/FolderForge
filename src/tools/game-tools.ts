@@ -61,6 +61,12 @@ async function runBinding(ctx: ToolContext): Promise<GodotRunBinding> {
     role: ctx.control?.principal?.role ?? 'local',
   };
 }
+function sameRunBinding(binding: GodotRunBinding, caller: GodotRunBinding): boolean {
+  return samePath(binding.canonicalRoot, caller.canonicalRoot) &&
+    binding.workspaceFingerprint === caller.workspaceFingerprint && binding.principalId === caller.principalId &&
+    binding.role === caller.role;
+}
+
 const managedRuns = new WeakMap<ProcessManager, ManagedGodotRun>();
 
 /** Build the runtime-bridge client (RUN channel) from the configured port. */
@@ -80,18 +86,24 @@ async function runtime(ctx: ToolContext): Promise<GodotRuntime> {
   }
   const binding = managed.binding;
   const caller = await runBinding(ctx);
-  if (!binding || !samePath(binding.canonicalRoot, caller.canonicalRoot) ||
-      binding.workspaceFingerprint !== caller.workspaceFingerprint || binding.principalId !== caller.principalId ||
-      binding.role !== caller.role || managedRuns.get(processes) !== managed) {
+  if (!binding || !sameRunBinding(binding, caller) || managedRuns.get(processes) !== managed) {
     return new GodotRuntime({ runtimePort: managed.port }, '127.0.0.1', null);
   }
   if (!processes.list().some(session => session.sessionId === managed.sessionId && session.status === 'running')) {
     managed.secret = null;
   }
   const key = managed.secret;
+  const revalidateAuthority = ctx.control?.assertAuthority || ctx.control?.workspaceAttachment
+    ? async () => {
+        await ctx.control?.assertAuthority?.();
+        if (!sameRunBinding(binding, await runBinding(ctx))) {
+          throw new Error('Godot managed workspace attachment changed.');
+        }
+      } : undefined;
   return new GodotRuntime({ runtimePort: managed.port }, '127.0.0.1', key, () =>
     !ctx.control?.signal?.aborted && managedRuns.get(processes) === managed && key !== null && managed.secret === key &&
-    processes.list().some(session => session.sessionId === managed.sessionId && session.status === 'running'));
+    processes.list().some(session => session.sessionId === managed.sessionId && session.status === 'running'),
+    revalidateAuthority);
 
 }
 

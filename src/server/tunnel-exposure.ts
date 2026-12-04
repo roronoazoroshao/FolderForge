@@ -25,7 +25,7 @@ export interface TunnelExposure {
   clients: string[];
   /** Ports positively identified as being published by a running tunnel client. */
   exposedPorts: number[];
-  /** True when a client is running but its published ports could not be determined. */
+  /** True when the host scan failed or a detected client's published ports could not be determined. */
   unknownExposure: boolean;
 }
 
@@ -186,15 +186,15 @@ function readConfigSafe(path: string): string | null {
   }
 }
 
-/** Best-effort host scan. Any failure is reported as "no tunnel detected". */
+/** A failed host scan cannot certify absence of exposure. */
 export function detectTunnelExposure(): TunnelExposure {
-  const empty: TunnelExposure = { exposed: false, clients: [], exposedPorts: [], unknownExposure: false };
+  const unknown: TunnelExposure = { exposed: false, clients: [], exposedPorts: [], unknownExposure: true };
   try {
     const res =
       process.platform === 'win32'
         ? spawnSync('tasklist', ['/fo', 'csv', '/nh'], { encoding: 'utf8', timeout: 3000 })
         : spawnSync('ps', ['-eo', 'args='], { encoding: 'utf8', timeout: 3000 });
-    if (res.status !== 0 || typeof res.stdout !== 'string') return empty;
+    if (res.error || res.status !== 0 || typeof res.stdout !== 'string' || !res.stdout.trim()) return unknown;
     // Windows tasklist yields image names without arguments, so published ports
     // cannot be determined there and any detected client stays conservative.
     return detectTunnelExposureFrom(
@@ -202,6 +202,6 @@ export function detectTunnelExposure(): TunnelExposure {
       process.platform === 'win32' ? undefined : readConfigSafe,
     );
   } catch {
-    return empty;
+    return unknown;
   }
 }

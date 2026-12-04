@@ -120,6 +120,8 @@ export interface WorkflowRun {
   definitionHash: string;
   projectRoot: string;
   owner: WorkflowOwnerBinding;
+  /** Private integrity-covered managed grant/launch binding, omitted from public views. */
+  authoritySha256?: string;
   task: WorkflowTaskMetadata;
   handoff?: WorkflowHandoff;
   proofPacks: WorkflowProofPackRef[];
@@ -177,8 +179,10 @@ function ownerBinding(principal: ToolPrincipal): WorkflowOwnerBinding {
   };
 }
 
-function ownerMatches(owner: WorkflowOwnerBinding, principal: ToolPrincipal): boolean {
-  if (principal.role === 'admin') return true;
+function ownerMatches(run: WorkflowRun, principal: ToolPrincipal, authoritySha256?: string): boolean {
+  if (principal.role === 'admin' && authoritySha256 === undefined) return true;
+  if (run.authoritySha256 !== authoritySha256) return false;
+  const owner = run.owner;
   if (owner.principalId !== principal.id) return false;
   if (owner.projectId && owner.projectId !== principal.projectId) return false;
   if (owner.clientId && owner.clientId !== principal.oauthClientId) return false;
@@ -457,7 +461,9 @@ export class WorkflowManager {
     definition: WorkflowDefinition,
     principal: ToolPrincipal = { id: 'agent:unknown', role: 'agent' },
     metadata: Partial<WorkflowTaskMetadata> = {},
+    authoritySha256?: string,
   ): WorkflowRun {
+    if (authoritySha256 !== undefined && !/^[a-f0-9]{64}$/.test(authoritySha256)) throw new Error('Invalid workflow authority binding.');
     this.ensureStore();
     const now = Date.now();
     const run: WorkflowRun = {
@@ -469,6 +475,7 @@ export class WorkflowManager {
       definitionHash: simpleHash(stable(definition)),
       projectRoot: this.projectRoot,
       owner: ownerBinding(principal),
+      ...(authoritySha256 === undefined ? {} : { authoritySha256 }),
       task: taskMetadata(definition, metadata),
       proofPacks: [],
       state: 'created',
@@ -486,13 +493,13 @@ export class WorkflowManager {
     return run;
   }
 
-  get(id: string, principal?: ToolPrincipal): WorkflowRun {
+  get(id: string, principal?: ToolPrincipal, authoritySha256?: string): WorkflowRun {
     if (!/^wf_[a-z0-9]+$/i.test(id)) throw new Error('Invalid workflow run id.');
     const path = join(this.runsDir, `${id}.json`);
     if (!existsSync(path)) throw new Error(`Workflow run not found: ${id}`);
     const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
     const run = this.normalizeRun(raw, id);
-    if (principal && !ownerMatches(run.owner, principal)) {
+    if (principal && !ownerMatches(run, principal, authoritySha256)) {
       throw new Error(`Workflow access denied for principal ${principal.id}.`);
     }
     return run;
@@ -502,20 +509,21 @@ export class WorkflowManager {
     principal?: ToolPrincipal,
     limit = 50,
     offset = 0,
+    authoritySha256?: string,
   ): WorkflowRunView[] {
     const start = Math.max(0, Math.trunc(offset));
-    return this.listAll(principal).slice(start, start + Math.min(200, Math.max(1, Math.trunc(limit))));
+    return this.listAll(principal, authoritySha256).slice(start, start + Math.min(200, Math.max(1, Math.trunc(limit))));
   }
 
   /** Complete authorized discovery; response consumers can page the summaries. */
-  listAll(principal?: ToolPrincipal): WorkflowRunView[] {
+  listAll(principal?: ToolPrincipal, authoritySha256?: string): WorkflowRunView[] {
     if (!existsSync(this.runsDir)) return [];
     return readdirSync(this.runsDir)
       .filter((name) => /^wf_[a-z0-9]+\.json$/i.test(name))
       .map((name) => {
         try {
           const run = this.get(name.slice(0, -5));
-          if (principal && !ownerMatches(run.owner, principal)) return null;
+          if (principal && !ownerMatches(run, principal, authoritySha256)) return null;
           return this.view(run);
         } catch {
           return null;
@@ -532,6 +540,7 @@ export class WorkflowManager {
     if (existsSync(path)) {
       const currentRaw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
       const current = this.normalizeRun(currentRaw, run.id);
+      if (current.authoritySha256 !== run.authoritySha256) throw new Error('Workflow authority binding changed.');
       if (current.revision !== run.revision) {
         throw new Error(
           `Workflow state changed concurrently: expected revision ${run.revision}, current ${current.revision}.`,
@@ -546,9 +555,9 @@ export class WorkflowManager {
     renameSync(temp, path);
   }
 
-  cancel(id: string, principal?: ToolPrincipal): WorkflowRun {
+  cancel(id: string, principal?: ToolPrincipal, authoritySha256?: string): WorkflowRun {
     return this.withRunLock(id, () => {
-      const run = this.get(id, principal);
+      const run = this.get(id, principal, authoritySha256);
       if (['completed', 'failed', 'cancelled'].includes(run.state)) return run;
       run.state = 'cancelled';
       run.completedAt = Date.now();
@@ -558,9 +567,9 @@ export class WorkflowManager {
     });
   }
 
-  pause(id: string, principal: ToolPrincipal, reason = 'Paused by operator.'): WorkflowRun {
+  pause(id: string, principal: ToolPrincipal, reason = 'Paused by operator.', authoritySha256?: string): WorkflowRun {
     return this.withRunLock(id, () => {
-      const run = this.get(id, principal);
+      const run = this.get(id, principal, authoritySha256);
       if (['completed', 'failed', 'cancelled'].includes(run.state)) {
         throw new Error(`Workflow ${id} is terminal (${run.state}).`);
       }
@@ -576,9 +585,13 @@ export class WorkflowManager {
     principal: ToolPrincipal,
     targetPrincipalId: string,
     ttlMs = DEFAULT_HANDOFF_TTL_MS,
+    authoritySha256?: string,
   ): { run: WorkflowRun; token: string } {
     return this.withRunLock(id, () => {
-      const run = this.get(id, principal);
+      const run = this.get(id, principal, authoritySha256);
+      if (run.authoritySha256 !== undefined || authoritySha256 !== undefined) {
+        throw new Error('Managed workflow handoff requires verified source and target grants.');
+      }
       if (!['created', 'paused'].includes(run.state)) {
         throw new Error('Workflow handoff requires created or paused state.');
       }
@@ -608,9 +621,12 @@ export class WorkflowManager {
     });
   }
 
-  claim(id: string, token: string, principal: ToolPrincipal): WorkflowRun {
+  claim(id: string, token: string, principal: ToolPrincipal, authoritySha256?: string): WorkflowRun {
     return this.withRunLock(id, () => {
       const run = this.get(id);
+      if (run.authoritySha256 !== undefined || authoritySha256 !== undefined) {
+        throw new Error('Managed workflow claim requires verified source and target grants.');
+      }
     const handoff = run.handoff;
     if (!handoff) throw new Error('Workflow has no pending handoff.');
     if (handoff.expiresAt <= Date.now()) {
@@ -627,27 +643,28 @@ export class WorkflowManager {
     });
   }
 
-  addProofPack(id: string, ref: WorkflowProofPackRef, principal?: ToolPrincipal): WorkflowRun {
+  addProofPack(id: string, ref: WorkflowProofPackRef, principal?: ToolPrincipal, authoritySha256?: string): WorkflowRun {
     return this.withRunLock(id, () => {
-      const run = this.get(id, principal);
+      const run = this.get(id, principal, authoritySha256);
       if (!run.proofPacks.some((item) => item.id === ref.id)) run.proofPacks.push({ ...ref });
       this.save(run);
       return run;
     });
   }
 
-  removeProofPack(id: string, proofPackId: string, principal?: ToolPrincipal): WorkflowRun {
+  removeProofPack(id: string, proofPackId: string, principal?: ToolPrincipal, authoritySha256?: string): WorkflowRun {
     return this.withRunLock(id, () => {
-      const run = this.get(id, principal);
+      const run = this.get(id, principal, authoritySha256);
       run.proofPacks = run.proofPacks.filter((item) => item.id !== proofPackId);
       this.save(run);
       return run;
     });
   }
 
-  checkpoint(candidate: WorkflowRun, principal: ToolPrincipal): WorkflowRun {
+  checkpoint(candidate: WorkflowRun, principal: ToolPrincipal, authoritySha256?: string): WorkflowRun {
     return this.withRunLock(candidate.id, () => {
-      const current = this.get(candidate.id, principal);
+      const current = this.get(candidate.id, principal, authoritySha256);
+      if (candidate.authoritySha256 !== current.authoritySha256) throw new Error('Workflow authority binding changed.');
       if (current.revision === candidate.revision) {
         this.save(candidate);
         return candidate;
@@ -736,6 +753,7 @@ export class WorkflowManager {
         !run.owner?.principalId ||
         !run.task?.objective ||
         !Array.isArray(run.proofPacks) ||
+        (run.authoritySha256 !== undefined && (typeof run.authoritySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(run.authoritySha256))) ||
         !Number.isSafeInteger(run.revision) ||
         run.revision < 1 ||
         !/^[a-f0-9]{64}$/.test(run.integritySha256)

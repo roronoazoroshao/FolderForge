@@ -79,6 +79,8 @@ export class GodotRuntime {
     /** undefined explicitly selects legacy mode; null denies retired managed calls. */
     private readonly authSecret?: string | null,
     private readonly runCurrent?: () => boolean,
+    /** Server-private broker revalidation for a managed authenticated exchange. */
+    private readonly revalidateAuthority?: () => Promise<void>,
   ) {
     this.host = host;
     this.port = config.runtimePort;
@@ -189,6 +191,8 @@ export class GodotRuntime {
       let frameBytes = 0;
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let settled = false;
+      let awaitingAuthority: 'dispatch' | 'response' | undefined;
+      const revalidate = secret === undefined ? undefined : this.revalidateAuthority;
 
       const finish = (res: GodotRuntimeResult<unknown>): void => {
         if (settled) return;
@@ -199,16 +203,55 @@ export class GodotRuntime {
       };
 
       const timer = setTimeout(
-        () => finish({ ok: false, error: `Godot runtime request timed out: ${op}` }),
+        () => finish({ ok: false, error: awaitingAuthority === 'response'
+          ? `Godot runtime authority check timed out after request dispatch: ${op}; operation outcome may be uncertain. Do not retry automatically.`
+          : `Godot runtime request timed out: ${op}` }),
         timeoutMs
       );
+
+      // A broker lookup can outlive the socket, deadline or run. Never send
+      // or release a result after one of those boundaries changes. The
+      // synchronous retirement check also covers changes during the await.
+      const continueWithAuthority = (afterDispatch: boolean, next: () => void): void => {
+        const stillCurrent = (): boolean => {
+          if (settled) return false;
+          if (this.runCurrent && !this.runCurrent()) {
+            finish({ ok: false, error: afterDispatch
+              ? 'Managed Godot run retired after request dispatch; operation outcome may be uncertain. Do not retry automatically.'
+              : 'Managed Godot run retired before request dispatch.' });
+            return false;
+          }
+          return true;
+        };
+        if (!stillCurrent()) return;
+        if (!revalidate) {
+          next();
+          return;
+        }
+        void (async () => {
+          try {
+            await revalidate();
+          } catch {
+            finish({ ok: false, error: afterDispatch
+              ? 'Managed Godot authority unavailable after request dispatch; operation outcome may be uncertain. Do not retry automatically.'
+              : 'Managed Godot authority unavailable before request dispatch.' });
+            return;
+          }
+          if (stillCurrent()) next();
+        })();
+      };
 
       socket.on('connect', () => {
         socket.write(secret === undefined ? `${request}\n` : `FFG1 HELLO ${clientNonce}\n`);
       });
 
       socket.on('data', (chunk: Buffer) => {
-        if (settled) return;
+        if (settled || awaitingAuthority === 'response') return;
+        // A valid response cannot arrive before the request is dispatched.
+        if (awaitingAuthority === 'dispatch') {
+          finish({ ok: false, error: AUTH_ERROR });
+          return;
+        }
         let offset = 0;
         while (offset < chunk.length) {
           const nl = chunk.indexOf(0x0a, offset);
@@ -247,13 +290,25 @@ export class GodotRuntime {
                 finish({ ok: false, error: AUTH_ERROR });
                 return;
               }
-              if (this.runCurrent && !this.runCurrent()) {
-                finish({ ok: false, error: 'Managed Godot run retired before request dispatch.' });
+              const dispatch = (): void => {
+                awaitingAuthority = undefined;
+                serverNonce = nonce;
+                phase = 'response-mac';
+                socket.write(`FFG1 REQUEST ${mac(secret, 'request', clientNonce, serverNonce, request)}\n${request}\n`);
+              };
+              if (revalidate) {
+                // Do not let extra pipelined data advance the parser while
+                // authority is in flight. Only the challenge is valid here.
+                if (offset < chunk.length) {
+                  finish({ ok: false, error: AUTH_ERROR });
+                  return;
+                }
+                awaitingAuthority = 'dispatch';
+                continueWithAuthority(false, dispatch);
                 return;
               }
-              serverNonce = nonce;
-              phase = 'response-mac';
-              socket.write(`FFG1 REQUEST ${mac(secret, 'request', clientNonce, serverNonce, request)}\n${request}\n`);
+              continueWithAuthority(false, dispatch);
+              if (settled) return;
               continue;
             }
             if (phase === 'response-mac') {
@@ -293,23 +348,23 @@ export class GodotRuntime {
             }
             continue;
           }
-          if (this.runCurrent && !this.runCurrent()) {
-            finish({ ok: false, error: 'Managed Godot run retired after request dispatch; operation outcome may be uncertain.' });
-            return;
+          const result = msg.ok === false
+            ? { ok: false, error: typeof msg.error === 'string' ? msg.error : `Godot runtime op failed: ${op}` }
+            : { ok: true, data: msg.data ?? null };
+          if (revalidate) {
+            // The exact response is authenticated and parsed. Closing the
+            // socket now prevents another frame from racing this result; the
+            // independent deadline remains active through the broker check.
+            awaitingAuthority = 'response';
+            socket.destroy();
           }
-          if (msg.ok === false) {
-            finish({
-              ok: false,
-              error: typeof msg.error === 'string' ? msg.error : `Godot runtime op failed: ${op}`,
-            });
-          } else {
-            finish({ ok: true, data: msg.data ?? null });
-          }
+          continueWithAuthority(true, () => finish(result));
           return;
         }
       });
 
       socket.on('error', () => {
+        if (awaitingAuthority === 'response') return;
         finish({
           ok: false,
           error:
@@ -319,6 +374,7 @@ export class GodotRuntime {
       });
 
       socket.on('close', () => {
+        if (awaitingAuthority === 'response') return;
         finish({
           ok: false,
           error:

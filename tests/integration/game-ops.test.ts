@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
+import { createHmac, randomBytes } from 'node:crypto';
 import { PNG } from 'pngjs';
 import { loadConfig } from '../../src/runtime/config.js';
 import { Container } from '../../src/runtime/container.js';
@@ -460,8 +461,8 @@ describe('game tools integration (Godot Step 3 - runtime read tier)', () => {
   }
 
   /** Build a registry whose Godot runtimePort points at the fake bridge. */
-  function runtimeSetup(runtimePort: number, mode: PolicyMode = 'dev') {
-    const config = loadConfig({ projectRoot: tmpdir() });
+  function runtimeSetup(runtimePort: number, mode: PolicyMode = 'dev', root = tmpdir()) {
+    const config = loadConfig({ projectRoot: root });
     config.policy.defaultMode = mode;
     config.adapters = {
       ...config.adapters,
@@ -562,6 +563,102 @@ describe('game tools integration (Godot Step 3 - runtime read tier)', () => {
     expect(await registry.call('game_runtime_status', {}, control)).toMatchObject({ ok: true, data: { running: false } });
     expect(requests).toHaveLength(1);
   });
+
+
+  it.each(['challenge', 'response', 'none'])(
+    'revalidates managed broker authority at authenticated bridge boundaries (%s)',
+    async revokeAt => {
+      const root = mkdtempSync(join(tmpdir(), 'ff-godot-authority-'));
+      const operations: string[] = [];
+      const wireLines: string[] = [];
+      const nonce = randomBytes(32).toString('hex');
+      const png = PNG.sync.write(new PNG({ width: 1, height: 1 }));
+      let secret = '';
+      let revoked = false;
+      server = createServer(socket => {
+        sockets.add(socket);
+        socket.setEncoding('utf8');
+        let pending = '';
+        let client = '';
+        let requestProof = '';
+        const mac = (label: string, bytes = '') =>
+          createHmac('sha256', secret).update(`FFG1 ${label} ${client} ${nonce}\n`).update(bytes).digest('hex');
+        socket.on('data', (chunk: string) => {
+          pending += chunk;
+          let nl: number;
+          while ((nl = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, nl);
+            pending = pending.slice(nl + 1);
+            wireLines.push(line);
+            if (line.startsWith('FFG1 HELLO ')) {
+              client = line.slice(11);
+              if (revokeAt === 'challenge') revoked = true;
+              socket.write(`FFG1 CHALLENGE ${nonce} ${mac('challenge')}\n`);
+            } else if (line.startsWith('FFG1 REQUEST ')) {
+              requestProof = line.slice(13);
+            } else {
+              if (requestProof !== mac('request', line)) {
+                socket.destroy();
+                return;
+              }
+              const req = JSON.parse(line);
+              operations.push(req.op);
+              if (revokeAt === 'response') revoked = true;
+              const response = JSON.stringify({ id: req.id, ok: true, data: { pngBase64: png.toString('base64') } });
+              socket.end(`FFG1 RESPONSE ${mac('response', response)}\n${response}\n`);
+            }
+          }
+        });
+        socket.on('close', () => sockets.delete(socket));
+        socket.on('error', () => socket.destroy());
+      });
+      try {
+        await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+        const { container, registry } = runtimeSetup(address.port, 'danger', root);
+        const session = { sessionId: 'proc_godot_authority', pid: 1, cwd: root, command: 'godot', status: 'running' as const,
+          exitCode: null, startedAt: Date.now() };
+        const start = vi.spyOn(container.processes, 'start').mockReturnValue(session);
+        vi.spyOn(container.processes, 'list').mockReturnValue([session]);
+        vi.spyOn(container.processes, 'onExit').mockReturnValue(() => {});
+        const assertAuthority = async () => {
+          if (revoked) throw new Error('Broker grant revoked');
+        };
+        const control = {
+          principal: { id: 'agent:godot-owner', role: 'agent' as const },
+          workspaceAttachment: async () => {
+            await assertAuthority();
+            return { canonicalRoot: realpathSync.native(root), workspaceFingerprint: 'fixture' };
+          },
+          assertAuthority,
+        };
+        expect(await registry.call('game_run_project', {}, control)).toMatchObject({ ok: true });
+        secret = start.mock.calls[0]![3]!.FOLDERFORGE_RUNTIME_AUTH_SECRET!;
+        const initialCount = container.artifacts.stats().count;
+        if (revokeAt === 'challenge') {
+          const result = await registry.call('game_set_property', { path: '/root/Main', property: 'visible', value: false }, control);
+          expect(result.ok).toBe(false);
+          expect(operations).toEqual([]);
+          expect(wireLines).toEqual([expect.stringMatching(/^FFG1 HELLO [0-9a-f]{64}$/)]);
+        } else {
+          const result = await registry.call('game_screenshot', {}, control);
+          expect(operations).toEqual(['capture_screenshot']);
+          if (revokeAt === 'response') {
+            expect(result.ok).toBe(false);
+            expect(result.content?.some(block => block.kind === 'image') ?? false).toBe(false);
+            expect(container.artifacts.stats().count).toBe(initialCount);
+          } else {
+            expect(result).toMatchObject({ ok: true, data: { artifact: { width: 1, height: 1 } },
+              content: [{ kind: 'image', mimeType: 'image/png', data: png.toString('base64') }] });
+            expect(container.artifacts.stats().count).toBe(initialCount + 1);
+          }
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('reports running:true and reads the live scene tree over the bridge', async () => {
     port = await startBridge({

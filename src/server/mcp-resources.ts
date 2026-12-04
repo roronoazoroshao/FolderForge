@@ -114,7 +114,12 @@ export class McpResourceCatalog {
       description: 'Recent governed workflow states and step evidence metadata.',
       mimeType: 'application/json',
       annotations: { audience: ['assistant'], priority: 0.9 },
-      read: () => this.container.workflows.list(this.principal, 50),
+      read: async () => {
+        const authority = await this.taskAuthority?.();
+        if (this.assertAuthority && !authority?.workflowAuthoritySha256) throw new Error('Managed workflow authority is unavailable.');
+        if (authority && await authority.revalidate() !== authority.key) throw new Error('Managed workflow authority is stale.');
+        return this.container.workflows.list(this.principal, 50, 0, authority?.workflowAuthoritySha256);
+      },
     });
 
     this.register({

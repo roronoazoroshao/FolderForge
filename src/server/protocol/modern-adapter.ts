@@ -4,7 +4,7 @@ import type { ToolRegistry } from '../../tools/registry.js';
 import type { Container } from '../../runtime/container.js';
 import { canReadMcpResource, McpResourceCatalog } from '../mcp-resources.js';
 import { McpPromptCatalog } from '../mcp-prompts.js';
-import { managedTaskAuthority, type ManagedAuthorityGuard } from '../managed-authority.js';
+import { managedTaskAuthority, managedWorkflowAuthoritySha256, type ManagedAuthorityGuard } from '../managed-authority.js';
 import { toCallToolResult } from '../mcp-server.js';
 
 /**
@@ -74,7 +74,7 @@ export function createModernMcpServer(
     const result: ToolResult = await registry.callAgent(name, args, {
       principal,
       signal: ctx.mcpReq.signal,
-      ...(assertAuthority && guard ? { assertAuthority, workspaceAttachment: guard } : {}),
+      ...(assertAuthority && guard ? { assertAuthority, workspaceAttachment: guard, workflowAuthoritySha256: async () => managedWorkflowAuthoritySha256(await guard()) } : {}),
     });
     if (assertAuthority) await assertAuthority();
     const legacy = toCallToolResult(result, Boolean(tool.outputSchema));

@@ -34,7 +34,7 @@ import { McpPromptCatalog } from './mcp-prompts.js';
 import { canReadMcpResource, McpResourceCatalog, McpResourceSubscriptions } from './mcp-resources.js';
 import { GATEWAY_CALL_TOOL } from '../tools/adaptive-surface.js';
 import { TASK_PRESETS } from '../tools/task-presets.js';
-import { managedTaskAuthority, type ManagedAuthorityGuard } from './managed-authority.js';
+import { managedTaskAuthority, managedWorkflowAuthoritySha256, type ManagedAuthorityGuard } from './managed-authority.js';
 
 const MAX_MUTATION_REPLAY_ENTRIES = 256;
 
@@ -383,7 +383,7 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
     // `undefined` explicitly, so we omit absent capabilities entirely.
     const control: ToolCallControl = {
       principal,
-      ...(assertAuthority && guard ? { assertAuthority, workspaceAttachment: guard } : {}),
+      ...(assertAuthority && guard ? { assertAuthority, workspaceAttachment: guard, workflowAuthoritySha256: async () => managedWorkflowAuthoritySha256(await guard()) } : {}),
       // P6 - cancellation: the SDK aborts `extra.signal` on a notifications/
       // cancelled for this request id. Handlers long-poll against it the same
       // way ProcessManager.readUntil waits on its own waiters.
