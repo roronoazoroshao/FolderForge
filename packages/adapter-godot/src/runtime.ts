@@ -46,10 +46,11 @@ function isMatchingResponse(value: unknown, id: number): value is BridgeResponse
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_TIMEOUT_MS = 10_000;
-// Bound one wire frame before UTF-8 decoding or JSON parsing. This permits the
-// bridge's existing 20 MiB PNG capture plus base64 and JSON overhead. It is a
-// per-message integrity/memory guard, not a count limit on runtime operations.
-const MAX_RESPONSE_FRAME_BYTES = 32 * 1024 * 1024;
+// Bound each wire frame (excluding the newline) on both request and response.
+// Incoming bytes are checked before decoding/parsing; outgoing JSON is checked
+// before connecting. This permits an existing 20 MiB PNG capture plus base64
+// and JSON overhead. It is a per-message integrity guard, not a usage quota.
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
 export class GodotRuntime {
   private readonly host: string;
@@ -138,13 +139,25 @@ export class GodotRuntime {
     params: Record<string, unknown>,
     timeoutMs: number = DEFAULT_TIMEOUT_MS
   ): Promise<GodotRuntimeResult<unknown>> {
+    const id = Math.floor(Math.random() * 1e9);
+    let request: string;
+    try {
+      request = JSON.stringify({ id, op, params });
+    } catch {
+      // Serialize before the connection callback so malformed params cannot
+      // throw asynchronously or leak their contents into a runtime error.
+      return Promise.resolve({ ok: false, error: 'Could not serialize Godot runtime request' });
+    }
+    if (Buffer.byteLength(request, 'utf8') > MAX_FRAME_BYTES) {
+      return Promise.resolve({ ok: false, error: `Godot runtime request frame exceeds ${MAX_FRAME_BYTES} bytes (${op})` });
+    }
+
     return new Promise((resolvePromise) => {
       const socket = new Socket();
       let frame = Buffer.alloc(0);
       let frameBytes = 0;
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let settled = false;
-      const id = Math.floor(Math.random() * 1e9);
 
       const finish = (res: GodotRuntimeResult<unknown>): void => {
         if (settled) return;
@@ -160,7 +173,7 @@ export class GodotRuntime {
       );
 
       socket.on('connect', () => {
-        socket.write(`${JSON.stringify({ id, op, params })}\n`);
+        socket.write(`${request}\n`);
       });
 
       socket.on('data', (chunk: Buffer) => {
@@ -170,14 +183,14 @@ export class GodotRuntime {
           const nl = chunk.indexOf(0x0a, offset);
           const end = nl === -1 ? chunk.length : nl;
           const needed = frameBytes + end - offset;
-          if (needed > MAX_RESPONSE_FRAME_BYTES) {
-            finish({ ok: false, error: `Godot runtime response frame exceeds ${MAX_RESPONSE_FRAME_BYTES} bytes (${op})` });
+          if (needed > MAX_FRAME_BYTES) {
+            finish({ ok: false, error: `Godot runtime response frame exceeds ${MAX_FRAME_BYTES} bytes (${op})` });
             return;
           }
           if (needed > frame.length) {
             // Geometric growth avoids repeatedly copying an entire partial
             // response on each TCP chunk; allocated capacity stays bounded.
-            const grown = Buffer.allocUnsafe(Math.min(MAX_RESPONSE_FRAME_BYTES, Math.max(4096, needed, frame.length * 2)));
+            const grown = Buffer.allocUnsafe(Math.min(MAX_FRAME_BYTES, Math.max(4096, needed, frame.length * 2)));
             frame.copy(grown, 0, 0, frameBytes);
             frame = grown;
           }

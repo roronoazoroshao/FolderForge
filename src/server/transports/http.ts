@@ -977,8 +977,12 @@ export async function startHttpTransport(
     }
   });
 
-  await new Promise<void>((resolveListen) => {
+  await new Promise<void>((resolveListen, rejectListen) => {
+    // A failed bind emits an asynchronous 'error'; route it through the
+    // startup promise so the caller can clean up runtime-owned resources.
+    http.once('error', rejectListen);
     http.listen(opts.port, opts.host, () => {
+      http.off('error', rejectListen);
       logger.info(
         {
           host: opts.host,
@@ -994,6 +998,9 @@ export async function startHttpTransport(
       );
       resolveListen();
     });
+  }).catch(error => {
+    clearInterval(sweeper);
+    throw error;
   });
 
   return http;

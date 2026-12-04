@@ -1,29 +1,34 @@
+import { execFile } from 'node:child_process';
 import { createServer, type Socket } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { promisify } from 'node:util';
+import { describe, expect, it, vi } from 'vitest';
 import { GodotRuntime } from '../../packages/adapter-godot/src/runtime.js';
 
 type ResponseLines = (id: number) => string[];
 
 /** Real ephemeral TCP bridge: send bytes correlated to the actual request ID. */
 async function withRawBridge<T>(
-  reply: (id: number, socket: Socket) => void,
-  call: (runtime: GodotRuntime) => Promise<T>
+  reply: (id: number, socket: Socket, request: { id: number; op: string; params: Record<string, unknown> }) => void,
+  call: (runtime: GodotRuntime, port: number) => Promise<T>,
+  onConnect?: () => void
 ): Promise<T> {
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
+    onConnect?.();
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
     // The adapter may close as soon as it receives its matching reply.
     socket.on('error', () => socket.destroy());
-    socket.setEncoding('utf8');
-    let buffer = '';
-    socket.on('data', (chunk: string) => {
-      buffer += chunk;
-      const nl = buffer.indexOf('\n');
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk: Buffer) => {
+      const nl = chunk.indexOf(0x0a);
+      chunks.push(nl === -1 ? chunk : chunk.subarray(0, nl));
       if (nl < 0) return;
       socket.removeAllListeners('data');
-      const request = JSON.parse(buffer.slice(0, nl)) as { id: number };
-      reply(request.id, socket);
+      const request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        id: number; op: string; params: Record<string, unknown>;
+      };
+      reply(request.id, socket, request);
     });
   });
 
@@ -34,7 +39,7 @@ async function withRawBridge<T>(
   try {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected TCP address');
-    return await call(new GodotRuntime({ runtimePort: address.port }));
+    return await call(new GodotRuntime({ runtimePort: address.port }), address.port);
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve, reject) => {
@@ -179,5 +184,72 @@ describe('GodotRuntime byte framing', () => {
     );
     expect(result.ok).toBe(true);
     expect(result.data).toBe(payload);
+  });
+});
+
+describe('GodotRuntime request byte framing', () => {
+  it('rejects oversized UTF-8 request frames locally before opening a connection', async () => {
+    let observed = false;
+    const result = await withRawBridge(
+      (id, socket) => {
+        observed = true;
+        socket.end(`${JSON.stringify({ id, ok: true, data: 'unexpected execution' })}\n`);
+      },
+      (runtime) => runtime.send('probe', { text: '€'.repeat(Math.floor(FRAME_BYTES / 3) + 1) }, 6_000),
+      () => { observed = true; }
+    );
+    expect(result).toEqual({ ok: false, error: expect.stringMatching(/request frame exceeds .*bytes/) });
+    expect(observed).toBe(false);
+  });
+
+  it('accepts exactly the byte boundary (excluding delimiter) and preserves escaped newlines and Unicode', async () => {
+    const fixedId = 123456789;
+    const random = vi.spyOn(Math, 'random').mockReturnValue(fixedId / 1e9);
+    const overhead = Buffer.byteLength(JSON.stringify({ id: fixedId, op: 'probe', params: { text: '\nmarker' } }));
+    const payloadBytes = FRAME_BYTES - overhead;
+    const text = '€'.repeat(Math.floor(payloadBytes / 3)) + 'a'.repeat(payloadBytes % 3) + '\nmarker';
+    try {
+      const result = await withRawBridge((id, socket, request) => {
+        const data = request.params.text === text ? 'matched' : request.op === 'next' ? 'next' : 'corrupted';
+        socket.end(`${JSON.stringify({ id, ok: true, data })}\n`);
+      }, async runtime => {
+        const exact = await runtime.send('probe', { text }, 6_000);
+        expect(await runtime.send('probe', { text: text + 'a' }, 6_000))
+          .toMatchObject({ ok: false, error: expect.stringMatching(/request frame exceeds .*bytes/) });
+        expect(await runtime.send('next', {})).toEqual({ ok: true, data: 'next' });
+        return exact;
+      });
+      expect(result).toEqual({ ok: true, data: 'matched' });
+    } finally {
+      random.mockRestore();
+    }
+  });
+});
+
+describe('GodotRuntime request serialization', () => {
+  it('returns a structured failure instead of an uncaught socket callback error for circular parameters', async () => {
+    let connected = false;
+    const result = await withRawBridge(
+      (id, socket) => socket.end(JSON.stringify({ id, ok: true }) + '\n'),
+      async (_runtime, port) => {
+        const source = new URL('../../packages/adapter-godot/src/runtime.ts', import.meta.url).href;
+        // The prior implementation throws from the asynchronous connect callback;
+        // isolate this regression so RED cannot crash the test worker itself.
+        const script = `
+          import { GodotRuntime } from ${JSON.stringify(source)};
+          const params = {};
+          params.cycle = params;
+          const runtime = new GodotRuntime({ runtimePort: ${port} });
+          console.log(JSON.stringify(await runtime.send('probe', params, 2_000)));
+        `;
+        const child = await promisify(execFile)(process.execPath, [
+          '--import', import.meta.resolve('tsx'), '--input-type=module', '--eval', script,
+        ], { timeout: 6_000 });
+        return JSON.parse(child.stdout);
+      },
+      () => { connected = true; }
+    );
+    expect(result).toEqual({ ok: false, error: expect.stringMatching(/could not serialize Godot runtime request/i) });
+    expect(connected).toBe(false);
   });
 });

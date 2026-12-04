@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statfsSync, statSync,
+  closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statfsSync, statSync, writeFileSync,
   type BigIntStats,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -13,7 +13,9 @@ export interface WorkspaceRootHandle {
   readDirectLeaf(name: string): Buffer;
   /** Read a lexical relative path through held directory identities. */
   readRelativeLeaf(path: string): Buffer;
-  /** Recheck the held root and last nested directory chain after an async broker check. */
+  /** Prepare one existing lexical regular leaf for an identity-bound text edit. */
+  prepareRelativeLeafEdit(path: string): { before: string; commit(after: string, markStarted: () => void): void };
+  /** Recheck the held root, last nested directory chain and any prepared edit leaf. */
   assertCurrent(): void;
   close(): void;
 }
@@ -73,7 +75,7 @@ function verifyAttachment(root: string, expected: string): void {
 }
 
 /**
- * Bounded Linux descriptor-backed read primitive for a server-private persisted grant.
+ * Linux descriptor-backed regular-leaf read/edit primitive for a server-private persisted grant.
  *
  * This is not an OS sandbox, mount/hardlink policy, or
  * authorization issuer. Callers must obtain the fingerprint from a persisted
@@ -98,6 +100,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
   // Keep the last successful nested chain attached to this handle until
   // caller revalidation after its async broker await, a new read, or close.
   const directories: { fd: number; name: string; stat: BigIntStats }[] = [];
+  let editLeaf: { fd: number; name: string; stat: BigIntStats } | undefined;
 
   function clearDirectories(): void {
     let firstError: unknown;
@@ -141,7 +144,19 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
       throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
     }
     const procPath = verifiedProcFd(activeFd, stat);
-    verifyDirectories(procPath);
+    const parent = verifyDirectories(procPath);
+    if (editLeaf) {
+      try {
+        const attached = lstatSync(`${parent}/${editLeaf.name}`, { bigint: true });
+        const held = fstatSync(editLeaf.fd, { bigint: true });
+        if (!attached.isFile() || !held.isFile() ||
+            fingerprint(attached) !== fingerprint(editLeaf.stat) || fingerprint(held) !== fingerprint(editLeaf.stat)) {
+          throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+        }
+      } catch {
+        throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+      }
+    }
     return { fd: activeFd, stat, procPath };
   }
 
@@ -149,7 +164,12 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     if (activeFd === undefined) return;
     const fd = activeFd;
     activeFd = undefined;
-    try { clearDirectories(); } finally { closeSync(fd); }
+    try {
+      if (editLeaf) closeSync(editLeaf.fd);
+    } finally {
+      editLeaf = undefined;
+      try { clearDirectories(); } finally { closeSync(fd); }
+    }
   }
 
   try {
@@ -203,6 +223,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
 
   function readDirectLeaf(name: string): Buffer {
     if (!safeSegment(name)) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+    if (editLeaf) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
     clearDirectories();
     const { stat: rootStat, procPath } = verifyCurrent();
     const bytes = readLeaf(procPath, rootStat, name);
@@ -211,39 +232,111 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     return bytes;
   }
 
+  function splitLeaf(path: string): { name: string; segments: string[] } {
+    if (typeof path !== 'string') throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+    const segments = path.split('/');
+    const name = segments.pop();
+    if (name === undefined || !safeSegment(name) || !segments.every(safeSegment)) {
+      throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+    }
+    return { name, segments };
+  }
+
+  function openNestedDirectories(segments: string[], rootStat: BigIntStats, rootProcPath: string): string {
+    let parent = rootProcPath;
+    for (const directoryName of segments) {
+      // Open each lexical component from its already-verified parent.
+      // O_PATH never performs data I/O; O_NOFOLLOW rejects symlink identity.
+      const fd = openSync(`${parent}/${directoryName}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+      let stat: BigIntStats;
+      try {
+        stat = fstatSync(fd, { bigint: true });
+        if (!stat.isDirectory() || stat.dev !== rootStat.dev) {
+          throw new Error('WORKSPACE_ROOT_UNSAFE_DIRECTORY');
+        }
+        parent = verifiedProcFd(fd, stat);
+      } catch (error) {
+        closeSync(fd);
+        throw error;
+      }
+      directories.push({ fd, name: directoryName, stat });
+    }
+    return verifyDirectories(rootProcPath);
+  }
+
+  function prepareRelativeLeafEdit(path: string) {
+    if (editLeaf) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
+    const { name, segments } = splitLeaf(path);
+    clearDirectories();
+    const { stat: rootStat, procPath: rootProcPath } = verifyCurrent();
+    const parent = openNestedDirectories(segments, rootStat, rootProcPath);
+    const fd = openSync(`${parent}/${name}`, LINUX_O_PATH | constants.O_NOFOLLOW);
+    let stat: BigIntStats;
+    try {
+      stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.dev !== rootStat.dev) throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+    } catch (error) {
+      closeSync(fd);
+      throw error;
+    }
+    editLeaf = { fd, name, stat };
+    verifyCurrent();
+    // As with the previous pathname edit, no new input-size cap is imposed.
+    // Use the verified regular inode, never a caller-controlled leaf path.
+    const checkVersion = (current: BigIntStats): void => {
+      if (!current.isFile() || fingerprint(current) !== fingerprint(stat)) {
+        throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+      }
+      if (current.size !== stat.size || current.mtimeNs !== stat.mtimeNs || current.ctimeNs !== stat.ctimeNs) {
+        throw new Error('WORKSPACE_ROOT_EDIT_CONTEXT_CHANGED');
+      }
+    };
+    const readFd = openSync(verifiedProcFd(fd, stat), constants.O_RDONLY | constants.O_NONBLOCK);
+    let before: string;
+    try {
+      checkVersion(fstatSync(readFd, { bigint: true }));
+      before = readFileSync(readFd, 'utf8');
+      checkVersion(fstatSync(readFd, { bigint: true }));
+    } finally {
+      closeSync(readFd);
+    }
+    verifyCurrent();
+    let committed = false;
+    return {
+      before,
+      commit(after: string, markStarted: () => void): void {
+        if (committed) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_COMMITTED');
+        verifyCurrent();
+        checkVersion(fstatSync(fd, { bigint: true }));
+        // Do not truncate at open; verify inode, version and attachment again
+        // before the first destructive operation on this exact descriptor.
+        const writeFd = openSync(verifiedProcFd(fd, stat), constants.O_WRONLY | constants.O_NONBLOCK);
+        try {
+          verifyCurrent();
+          checkVersion(fstatSync(writeFd, { bigint: true }));
+          committed = true;
+          markStarted();
+          ftruncateSync(writeFd, 0);
+          writeFileSync(writeFd, after, 'utf8');
+          verifyCurrent();
+        } finally {
+          closeSync(writeFd);
+        }
+      },
+    };
+  }
+
   return Object.freeze({
     readDirectLeaf,
     readRelativeLeaf(path: string): Buffer {
-      if (typeof path !== 'string') throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
-      const segments = path.split('/');
-      const name = segments.pop();
-      if (name === undefined || !safeSegment(name) || !segments.every(safeSegment)) {
-        throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
-      }
+      if (editLeaf) throw new Error('WORKSPACE_ROOT_EDIT_ALREADY_PREPARED');
+      const { name, segments } = splitLeaf(path);
       if (segments.length === 0) return readDirectLeaf(name);
       clearDirectories();
       const { stat: rootStat, procPath: rootProcPath } = verifyCurrent();
       try {
-        let parent = rootProcPath;
-        for (const directoryName of segments) {
-          // Open each lexical component from its already-verified parent.
-          // O_PATH never performs data I/O; O_NOFOLLOW rejects symlink identity.
-          const fd = openSync(`${parent}/${directoryName}`, LINUX_O_PATH | constants.O_NOFOLLOW);
-          let stat: BigIntStats;
-          try {
-            stat = fstatSync(fd, { bigint: true });
-            if (!stat.isDirectory() || stat.dev !== rootStat.dev) {
-              throw new Error('WORKSPACE_ROOT_UNSAFE_DIRECTORY');
-            }
-            parent = verifiedProcFd(fd, stat);
-          } catch (error) {
-            closeSync(fd);
-            throw error;
-          }
-          directories.push({ fd, name: directoryName, stat });
-        }
         // Refuse a detached/replaced intermediate before reading any leaf data.
-        const procPath = verifyDirectories(rootProcPath);
+        const procPath = openNestedDirectories(segments, rootStat, rootProcPath);
         const bytes = readLeaf(procPath, rootStat, name);
         verifyCurrent();
         return bytes;
@@ -252,6 +345,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
         throw error;
       }
     },
+    prepareRelativeLeafEdit,
     assertCurrent: () => { verifyCurrent(); },
     close,
   });

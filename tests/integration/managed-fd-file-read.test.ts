@@ -46,13 +46,201 @@ function fixture() {
   const readMany = (paths: string[], workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => grant,
     args: Record<string, unknown> = {}) =>
     registry.callAgent('file_read_many', { paths, ...args }, { principal, workspaceAttachment });
+  const edit = (path: string, oldText: string, newText: string,
+    workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => grant) =>
+    registry.callAgent('file_edit_block', { path, oldText, newText }, { principal, workspaceAttachment });
   const replace = () => {
     renameSync(root, join(parent, 'previous'));
     mkdirSync(root);
     writeFileSync(join(root, 'safe.txt'), 'replacement sentinel must never be delivered');
   };
-  return { parent, root, grant, registry, principal, read, readMany, replace };
+  return { parent, root, grant, registry, principal, read, readMany, edit, replace };
 }
+
+describe.skipIf(!supportsBackend)('managed file_edit_block via held root and leaf descriptors', () => {
+  it('edits an existing lexical nested regular file, revalidates before mutation and closes every FD', async () => {
+    const h = fixture();
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.edit('nested/deep/safe.txt', 'deep content', 'short', async () => {
+      if (++checks === 2) expect(fs.readFileSync(join(h.root, 'nested/deep/safe.txt'), 'utf8')).toBe('deep content');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: true, data: { replaced: 1 }, diff: expect.stringContaining('+ short') });
+    expect(fs.readFileSync(join(h.root, 'nested/deep/safe.txt'), 'utf8')).toBe('short');
+    expect(checks).toBe(3);
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+  });
+
+  it('refuses managed leaf and intermediate aliases but preserves local alias editing', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, 'safe.txt'), join(h.root, 'alias'));
+    symlinkSync(join(h.root, 'nested'), join(h.root, 'nested-alias'), 'dir');
+    expect(await h.edit('alias', 'authoritative sentinel', 'wrong')).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF') });
+    expect(await h.edit('nested-alias/safe.txt', 'nested content', 'wrong')).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_DIRECTORY') });
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(await h.registry.call('file_edit_block', { path: 'alias', oldText: 'authoritative sentinel', newText: 'local' })).toMatchObject({ ok: true });
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('local\nsecond line');
+  });
+
+  it('refuses a root swapped during initial authorization before changing either workspace', async () => {
+    const h = fixture();
+    const result = await h.edit('safe.txt', 'authoritative sentinel', 'wrong', async () => { h.replace(); return h.grant; });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+    expect(fs.readFileSync(join(h.parent, 'previous/safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('replacement sentinel must never be delivered');
+  });
+
+  it('does not mutate when authorization is revoked after reading but before commit', async () => {
+    const h = fixture();
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.edit('nested/safe.txt', 'nested content', 'wrong', async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+  });
+
+  it('does not mutate a detached directory or its replacement after the pre-commit broker await', async () => {
+    const h = fixture();
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.edit('nested/safe.txt', 'nested content', 'wrong', async () => {
+      if (++checks === 2) {
+        renameSync(join(h.root, 'nested'), join(h.parent, 'moved'));
+        mkdirSync(join(h.root, 'nested'));
+        writeFileSync(join(h.root, 'nested/safe.txt'), 'nested content');
+      }
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(fs.readFileSync(join(h.parent, 'moved/safe.txt'), 'utf8')).toBe('nested content');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+  });
+
+  it('does not mutate a replaced leaf even when replacement has identical edit context', async () => {
+    const h = fixture();
+    let checks = 0;
+    const result = await h.edit('nested/safe.txt', 'nested content', 'wrong', async () => {
+      if (++checks === 2) {
+        renameSync(join(h.root, 'nested/safe.txt'), join(h.parent, 'moved.txt'));
+        writeFileSync(join(h.root, 'nested/safe.txt'), 'nested content');
+      }
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(fs.readFileSync(join(h.parent, 'moved.txt'), 'utf8')).toBe('nested content');
+  });
+
+  it('refuses changed edit context in the same leaf during pre-commit authorization', async () => {
+    const h = fixture();
+    let checks = 0;
+    const result = await h.edit('nested/safe.txt', 'nested content', 'wrong', async () => {
+      if (++checks === 2) writeFileSync(join(h.root, 'nested/safe.txt'), 'concurrent content from another writer');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_EDIT_CONTEXT_CHANGED') });
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('concurrent content from another writer');
+  });
+
+  it('withholds the diff and reports uncertainty instead of replaying when revoked after mutation', async () => {
+    const h = fixture();
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await h.edit('nested/safe.txt', 'nested content', 'new', async () => {
+      if (++checks === 3) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Do not retry automatically'), execution: 'outcome_uncertain' });
+    expect(result.diff).toBeUndefined();
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('new');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+  });
+
+  it('reports uncertainty and withholds the planned diff after a partial descriptor write', async () => {
+    const h = fixture();
+    const before = fs.readdirSync('/proc/self/fd').length;
+    const originalWrite = fs.writeFileSync;
+    let injected = false;
+    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
+      if (!injected && typeof path === 'number') {
+        injected = true;
+        originalWrite(path, 'partial', 'utf8');
+        throw new Error('synthetic write failure after partial I/O');
+      }
+      return originalWrite(path, data, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await h.edit('safe.txt', 'authoritative sentinel', 'new');
+      expect(injected).toBe(true);
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Do not retry automatically'), execution: 'outcome_uncertain' });
+      expect(result.diff).toBeUndefined();
+      expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('partial');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('checks the attachment again after opening the writable inode, before truncating', async () => {
+    const h = fixture();
+    const originalOpen = fs.openSync;
+    const before = fs.readdirSync('/proc/self/fd').length;
+    let swapped = false;
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+      const fd = originalOpen(path, flags, mode);
+      if (!swapped && typeof path === 'string' && /^\/proc\/self\/fd\/\d+$/.test(path) &&
+          flags === (fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)) {
+        swapped = true;
+        renameSync(join(h.root, 'safe.txt'), join(h.parent, 'moved.txt'));
+        writeFileSync(join(h.root, 'safe.txt'), 'new inode sentinel');
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await h.edit('safe.txt', 'authoritative sentinel', 'wrong');
+      expect(swapped).toBe(true);
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+      expect(fs.readFileSync(join(h.parent, 'moved.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+      expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('new inode sentinel');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(before);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('preserves hard path denials and no-match edit diagnostics without mutating', async () => {
+    const h = fixture();
+    symlinkSync(join(h.root, '.env'), join(h.root, 'not-env'));
+    for (const path of ['.env', 'not-env']) {
+      const result = await h.edit(path, 'denied sentinel', 'wrong');
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('denied by policy') });
+      expect(result.diff).toBeUndefined();
+    }
+    expect(await h.edit(join(h.root, 'safe.txt'), 'missing text', 'wrong')).toMatchObject({ ok: false, data: { reason: 'context_not_found' } });
+    expect(fs.readFileSync(join(h.root, '.env'), 'utf8')).toBe('denied sentinel');
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+  });
+
+  it('edits an absolute regular path larger than the read payload bound without an artificial size limit', async () => {
+    const h = fixture();
+    const file = join(h.root, 'large.txt');
+    const payload = 'a'.repeat(2_000_001);
+    writeFileSync(file, `${payload}\nold`);
+    expect((await h.edit(file, 'old', 'new')).ok).toBe(true);
+    expect(fs.readFileSync(file, 'utf8')).toBe(`${payload}\nnew`);
+  });
+});
 
 describe.skipIf(!supportsBackend)('managed file_read_many via held workspace descriptors', () => {
   it('keeps per-file diagnostics, secret redaction, binary and payload semantics without following aliases', async () => {
