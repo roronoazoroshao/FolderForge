@@ -7,6 +7,7 @@ import {
 import { Container } from "./runtime/container.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { FleetIpcClient, FLEET_MANAGED_IPC_FLAG } from "./provisioner/fleet-ipc.js";
 import { canonicalExistingPath, samePath } from "./core/path-identity.js";
 import { workspaceFingerprint } from "./operator/trusted-host-scope.js";
@@ -864,6 +865,10 @@ async function main(): Promise<void> {
       port: config.server.dashboard.port,
       ...(token ? { token } : {}),
     });
+    // Keep the synchronous Dashboard factory's existing API; the CLI owns
+    // this listener and must observe bind success or rejection before startup
+    // can proceed to the MCP transport.
+    if (!dashboardServer.listening) await once(dashboardServer, "listening");
   }
 
   let shuttingDown = false;

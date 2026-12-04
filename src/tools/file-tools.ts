@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { defineTool } from './registry.js';
-import type { ToolContext, ToolDefinition } from '../core/types.js';
+import type { ToolContext, ToolDefinition, ToolResult } from '../core/types.js';
 import { simpleDiff } from './diff-util.js';
 import { openWorkspaceRootHandle, supportsWorkspaceRootHandlePlatform, type WorkspaceRootHandle } from '../workspace/workspace-root-handle.js';
 
@@ -171,6 +171,69 @@ function contextFailure(label: string, before: string, requested: string) {
     error: `${label} ${hints.length ? hints.join('; ') + '.' : ''}`.trim(),
     data: { reason: 'context_not_found', diagnostic },
   };
+}
+
+function planBlockEdit(before: string, args: Record<string, unknown>): { after?: string; result: ToolResult } {
+  const oldText = String(args.oldText);
+  const expected = args.expectedOccurrences !== undefined ? Number(args.expectedOccurrences) : 1;
+  const count = before.split(oldText).length - 1;
+  if (count === 0) return { result: contextFailure('oldText not found in file.', before, oldText) };
+  if (count !== expected) {
+    return { result: { ok: false, error: `Found ${count} occurrences, expected ${expected}. Refusing to edit.` } };
+  }
+  const after = before.split(oldText).join(String(args.newText));
+  return { after, result: { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { replaced: count } } };
+}
+
+/** Hold the edited inode and directory chain through live authority checks.
+ * This narrow existing-leaf operation is not an OS sandbox or an atomic CAS
+ * against an unrelated writer. Never fall back to a pathname write. */
+async function managedBlockEdit(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+  const attachment = ctx.control?.workspaceAttachment;
+  if (!attachment) throw new Error('WORKSPACE_BINDING_STALE');
+  const initial = await attachment();
+  const grant = { canonicalRoot: initial.canonicalRoot, workspaceFingerprint: initial.workspaceFingerprint };
+  if (grant.canonicalRoot !== ctx.projectRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+  const rawPath = String(args.path);
+  const leaf = relative(ctx.projectRoot, resolve(ctx.projectRoot, rawPath));
+  const handle = openWorkspaceRootHandle(grant, () => {
+    if (ctx.container.projectRoot() !== grant.canonicalRoot) throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    if (ctx.control?.signal?.aborted) throw new Error('Tool call cancelled before result delivery.');
+  });
+  const revalidate = async (): Promise<void> => {
+    const current = await attachment();
+    if (current.canonicalRoot !== grant.canonicalRoot || current.workspaceFingerprint !== grant.workspaceFingerprint) {
+      throw new Error('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+    }
+    handle.assertCurrent();
+    // The current hard path denials apply before reading, before writing and
+    // before delivering any context or diff, including after broker awaits.
+    ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
+  };
+  let mutationStarted = false;
+  try {
+    try {
+      ctx.container.policy.path.resolveSafe(rawPath, ctx.projectRoot);
+      if (!leaf || leaf === '..' || leaf.startsWith(`..${sep}`) || isAbsolute(leaf)) {
+        throw new Error('WORKSPACE_ROOT_UNSAFE_LEAF');
+      }
+      const edit = handle.prepareRelativeLeafEdit(leaf);
+      const plan = planBlockEdit(edit.before, args);
+      await revalidate();
+      if (plan.after !== undefined) {
+        edit.commit(plan.after, () => { mutationStarted = true; });
+        await revalidate();
+      }
+      return plan.result;
+    } finally { handle.close(); }
+  } catch (error) {
+    if (!mutationStarted) throw error;
+    return {
+      ok: false,
+      error: 'WORKSPACE_EDIT_OUTCOME_UNCERTAIN: edit may have completed; result withheld. Do not retry automatically.',
+      execution: 'outcome_uncertain',
+    };
+  }
 }
 
 /**
@@ -335,18 +398,14 @@ export function fileTools(): ToolDefinition[] {
         required: ['path', 'oldText', 'newText'],
       },
       handler: async (args, ctx) => {
+        if (ctx.control?.workspaceAttachment && supportsWorkspaceRootHandlePlatform()) {
+          return managedBlockEdit(args, ctx);
+        }
         const abs = ctx.container.policy.path.resolveSafe(String(args.path), ctx.projectRoot);
         const before = readFileSync(abs, 'utf8');
-        const oldText = String(args.oldText);
-        const expected = args.expectedOccurrences !== undefined ? Number(args.expectedOccurrences) : 1;
-        const count = before.split(oldText).length - 1;
-        if (count === 0) return contextFailure('oldText not found in file.', before, oldText);
-        if (count !== expected) {
-          return { ok: false, error: `Found ${count} occurrences, expected ${expected}. Refusing to edit.` };
-        }
-        const after = before.split(oldText).join(String(args.newText));
-        writeFileSync(abs, after, 'utf8');
-        return { ok: true, diff: simpleDiff(before, after, String(args.path)), data: { replaced: count } };
+        const plan = planBlockEdit(before, args);
+        if (plan.after !== undefined) writeFileSync(abs, plan.after, 'utf8');
+        return plan.result;
       },
     }),
 

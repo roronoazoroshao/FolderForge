@@ -6,24 +6,47 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 
-async function freePort(): Promise<number> {
+async function boundServer() {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
+  return server;
+}
+
+function serverPort(server: Awaited<ReturnType<typeof boundServer>>): number {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('No fixture port');
-  const port = address.port;
+  return address.port;
+}
+
+async function closeServer(server: Awaited<ReturnType<typeof boundServer>>): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     server.close(error => error ? reject(error) : resolve());
   });
+}
+
+async function freePort(): Promise<number> {
+  const server = await boundServer();
+  const port = serverPort(server);
+  await closeServer(server);
   return port;
 }
 
 describe.skipIf(process.platform === 'win32')('fatal startup cleanup', () => {
-  it.each([false, true])('waits for an initialized child MCP adapter to stop before fatal exit (dashboard=%s)', async dashboardEnabled => {
-    const dashboardPort = dashboardEnabled ? await freePort() : null;
+  it.each([
+    { dashboardEnabled: false, trigger: 'missing-token' },
+    { dashboardEnabled: true, trigger: 'missing-token' },
+    { dashboardEnabled: false, trigger: 'http-bind' },
+    { dashboardEnabled: true, trigger: 'http-bind' },
+    { dashboardEnabled: true, trigger: 'dashboard-bind' },
+  ])('waits for an initialized adapter to stop before $trigger fatal exit (dashboard=$dashboardEnabled)', async ({ dashboardEnabled, trigger }) => {
+    const occupied = trigger === 'missing-token' ? null : await boundServer();
+    const dashboardPort = dashboardEnabled
+      ? trigger === 'dashboard-bind' ? serverPort(occupied!) : await freePort()
+      : null;
+    const httpPort = trigger === 'http-bind' ? serverPort(occupied!) : await freePort();
     const root = mkdtempSync(join(tmpdir(), 'ff-fatal-startup-'));
     const project = join(root, 'project');
     const home = join(root, 'home');
@@ -99,16 +122,25 @@ lines.on('line', line => {
         fileURLToPath(new URL('../../src/main.ts', import.meta.url)),
         '--config', config, '--project', project,
         ...(dashboardPort === null ? ['--no-dashboard'] : ['--dashboard-port', String(dashboardPort)]),
-        '--http', '--auth', 'token',
+        '--http', '--host', '127.0.0.1', '--port', String(httpPort), '--auth', 'token',
+        ...(trigger === 'missing-token' ? [] : ['--token', 'fixture-token']),
       ], { env, encoding: 'utf8', timeout: 12_000 });
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain('HTTP token authentication requires a configured credential');
+      expect(result.stderr).toContain(trigger === 'missing-token'
+        ? 'HTTP token authentication requires a configured credential'
+        : 'EADDRINUSE');
       expect(existsSync(ready)).toBe(true);
       expect(existsSync(stopped)).toBe(true);
       expect(readFileSync(stopped, 'utf8')).toBe('stopped');
       expect(existsSync(exited)).toBe(true);
-      if (dashboardEnabled) expect(readFileSync(dashboardProbe, 'utf8')).toBe('ECONNREFUSED');
+      expect(result.stderr).toContain('Fatal startup error');
+      if (dashboardEnabled) {
+        // A failing Dashboard bind must never close the unrelated process's
+        // listener. A Dashboard successfully opened by this CLI must close.
+        expect(readFileSync(dashboardProbe, 'utf8')).toBe(trigger === 'dashboard-bind' ? 'reachable' : 'ECONNREFUSED');
+      }
+      if (occupied) expect(occupied.listening).toBe(true);
     } finally {
       try {
         if (existsSync(ready)) {
@@ -116,6 +148,7 @@ lines.on('line', line => {
         }
       } finally {
         rmSync(root, { recursive: true, force: true });
+        if (occupied) await closeServer(occupied);
       }
     }
   });
