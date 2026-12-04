@@ -1,6 +1,8 @@
 import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { DEFAULT_MAX_REQUEST_BODY_SIZE, requestBodyTooLargeMessage } from '@modelcontextprotocol/sdk/server/requestBody.js';
+import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
 import { Server as ModernSdkServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { classifyMcpEra, modernMetadata } from '../protocol/era-router.js';
 import { validateModernHttpEnvelope } from '../protocol/http-headers.js';
@@ -278,6 +280,79 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
 
+// Match the pinned SDK's Hono Node wrapper's rejected-body drain safeguards.
+// These bound only the discard of an already rejected HTTP exchange, not
+// normal request volume or tool usage. Give an uploading peer a chance to
+// finish without resetting its socket before it can observe the response.
+const REJECTED_BODY_DRAIN_TIMEOUT_MS = 500;
+const REJECTED_BODY_MAX_DRAIN_BYTES = 64 * 1024 * 1024;
+
+function drainRejectedLegacyBody(req: IncomingMessage): void {
+  if (req.readableEnded || req.destroyed) return;
+  let bytes = 0;
+  const cleanup = () => {
+    clearTimeout(timer);
+    req.off('data', onData);
+    req.off('end', cleanup);
+    req.off('error', cleanup);
+    req.off('close', cleanup);
+  };
+  const close = () => {
+    cleanup();
+    if (!req.socket.destroyed) req.socket.destroySoon();
+  };
+  const onData = (chunk: Buffer) => {
+    bytes += chunk.byteLength;
+    if (bytes > REJECTED_BODY_MAX_DRAIN_BYTES) close();
+  };
+  const timer = setTimeout(close, REJECTED_BODY_DRAIN_TIMEOUT_MS);
+  timer.unref();
+  req.on('data', onData);
+  req.on('end', cleanup);
+  req.on('error', cleanup);
+  req.on('close', cleanup);
+  req.resume();
+}
+
+/** An unbound legacy session historically let the SDK read its own POST.
+ * Preserve that SDK's media checks, wire bound and parse response when we
+ * must pre-read for OAuth expiry. Production bound/dual routes still use the
+ * existing FolderForge parser and its existing protocol bound. */
+async function readLegacyOAuthSessionBody(req: IncomingMessage, res: ServerResponse): Promise<{ body: unknown } | undefined> {
+  const reject = (status: number, code: number, message: string): undefined => {
+    drainRejectedLegacyBody(req);
+    writeJson(res, status, { jsonrpc: '2.0', id: null, error: { code, message } });
+    return undefined;
+  };
+  const accept = req.headers.accept;
+  if (!accept?.includes('application/json') || !accept.includes('text/event-stream')) {
+    return reject(406, -32000, 'Not Acceptable: Client must accept both application/json and text/event-stream');
+  }
+  if (!isJsonContentType(req.headersDistinct['content-type']?.join(', '))) {
+    return reject(415, -32000, 'Unsupported Media Type: Content-Type must be application/json');
+  }
+  const tooLarge = () => reject(413, -32000, requestBodyTooLargeMessage(DEFAULT_MAX_REQUEST_BODY_SIZE));
+  if (Number(req.headers['content-length']) > DEFAULT_MAX_REQUEST_BODY_SIZE) return tooLarge();
+  try {
+    // Preserve the SDK's streaming UTF-8 decoding and byte limit, but leave
+    // the Node stream intact when returning 413. A Web Stream adaptor can
+    // keep it paused after the reader stops on overflow, preventing a drain.
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text = '';
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buffer.byteLength;
+      if (bytes > DEFAULT_MAX_REQUEST_BODY_SIZE) break;
+      text += decoder.decode(buffer, { stream: true });
+    }
+    if (bytes > DEFAULT_MAX_REQUEST_BODY_SIZE) return tooLarge();
+    return { body: JSON.parse(text + decoder.decode()) as unknown };
+  } catch {
+    return reject(400, -32700, 'Parse error: Invalid JSON');
+  }
+}
+
 function isInitializeRequest(body: unknown): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   return (body as { method?: unknown }).method === 'initialize';
@@ -318,6 +393,25 @@ function oauthChallenge(
     ...(options.errorDescription ? { errorDescription: options.errorDescription } : {}),
   });
 }
+
+function writeInvalidOAuthToken(res: ServerResponse, runtime: OAuthRuntime): void {
+  writeJson(
+    res,
+    401,
+    { error: 'invalid_token', message: 'Access token is invalid or expired' },
+    {
+      'www-authenticate': oauthChallenge(runtime, {
+        scopes: [runtime.config.readScope],
+        error: 'invalid_token',
+        errorDescription: 'Access token is invalid or expired',
+      }),
+    }
+  );
+}
+
+// The check belongs to this HTTP exchange, never the long-lived legacy
+// session. A subsequent request may carry a renewed, equivalent JWT.
+type RequestCredentialCheck = () => boolean;
 
 /** Bind the MCP server to a hardened Streamable HTTP transport with durable sessions. */
 export async function startHttpTransport(
@@ -422,6 +516,8 @@ export async function startHttpTransport(
     });
     return false;
   };
+  const requireRequestAuthority = (res: ServerResponse, credentialCheck?: RequestCredentialCheck): boolean =>
+    requireBoundProject(res) && (!credentialCheck || credentialCheck());
 
   const denyManagedAuthority = (res: ServerResponse): void => writeJson(res, 403, {
     jsonrpc: '2.0', id: null,
@@ -503,6 +599,7 @@ export async function startHttpTransport(
     principal: ToolPrincipal,
     res: ServerResponse,
     credentialSha256?: string,
+    credentialCheck?: RequestCredentialCheck,
   ): Promise<HttpMcpSession | undefined> => {
     const id = randomUUID();
     const sessionPrincipal: ToolPrincipal = {
@@ -510,7 +607,7 @@ export async function startHttpTransport(
       sessionId: scopedSessionId(principal.id, id),
     };
     const managedScope = createManagedGuard(sessionPrincipal, credentialSha256);
-    if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) {
+    if (!await requireManagedAuthority(res, managedScope?.guard) || !requireRequestAuthority(res, credentialCheck)) {
       managedScope?.close();
       return undefined;
     }
@@ -554,6 +651,7 @@ export async function startHttpTransport(
     principal: ToolPrincipal,
     parsedBody?: unknown,
     credentialSha256?: string,
+    credentialCheck?: RequestCredentialCheck,
   ): Promise<void> => {
     // Legacy stateless and modern requests have no client-supplied session
     // authority. Mint a unique scoped session for this one HTTP exchange.
@@ -561,12 +659,12 @@ export async function startHttpTransport(
     const managedScope = createManagedGuard(requestPrincipal, credentialSha256);
     if (managedScope) res.once('close', managedScope.close);
     try {
-      if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) return;
+      if (!await requireManagedAuthority(res, managedScope?.guard) || !requireRequestAuthority(res, credentialCheck)) return;
       const server = makeMcpServer(requestPrincipal, managedScope?.guard);
       const transport = new StreamableHTTPServerTransport({});
       try {
         await server.connect(transport as Transport);
-        if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) return;
+        if (!await requireManagedAuthority(res, managedScope?.guard) || !requireRequestAuthority(res, credentialCheck)) return;
         await transport.handleRequest(req, res, parsedBody);
       } finally {
         managedScope?.close();
@@ -583,6 +681,7 @@ export async function startHttpTransport(
     principal: ToolPrincipal,
     body: unknown,
     credentialSha256?: string,
+    credentialCheck?: RequestCredentialCheck,
   ): Promise<void> => {
     if (!opts.modernServerFactory) {
       writeJson(res, 500, { error: 'Modern MCP adapter is not configured' });
@@ -605,7 +704,7 @@ export async function startHttpTransport(
       abort.abort();
     });
     try {
-      if (!await requireManagedAuthority(res, managedScope?.guard) || !requireBoundProject(res)) return;
+      if (!await requireManagedAuthority(res, managedScope?.guard) || !requireRequestAuthority(res, credentialCheck)) return;
       const modernHandler = createMcpHandler(
         () => opts.modernServerFactory!(requestPrincipal, managedScope?.guard), { legacy: 'reject' },
       );
@@ -619,7 +718,7 @@ export async function startHttpTransport(
         body: JSON.stringify(body),
         signal: abort.signal,
       });
-      if (!requireBoundProject(res)) return;
+      if (!requireRequestAuthority(res, credentialCheck)) return;
       const webRes = await modernHandler.fetch(webReq, { parsedBody: body });
       res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
       if (webRes.body) {
@@ -639,8 +738,9 @@ export async function startHttpTransport(
     res: ServerResponse,
     verifiedPrincipal: ToolPrincipal,
     credentialSha256?: string,
+    credentialCheck?: RequestCredentialCheck,
   ): Promise<void> => {
-    if (!requireBoundProject(res)) return;
+    if (!requireRequestAuthority(res, credentialCheck)) return;
     const principal = boundProjectId === undefined
       ? verifiedPrincipal
       : { ...verifiedPrincipal, projectId: boundProjectId };
@@ -683,7 +783,7 @@ export async function startHttpTransport(
 
       // The SDK would otherwise asynchronously consume a legacy POST body
       // after our authority check. Inspect it before the final request-bound
-      // root check, as the dual-era route already does.
+      // root/credential check, as the dual-era route already does.
       if (req.method === 'POST' && (opts.protocolMode === 'dual' || boundProjectId !== undefined)) {
         try {
           legacySessionBody = await readJsonBody(req);
@@ -709,8 +809,12 @@ export async function startHttpTransport(
             return;
           }
         }
+      } else if (req.method === 'POST' && credentialCheck) {
+        const parsed = await readLegacyOAuthSessionBody(req, res);
+        if (!parsed) return;
+        legacySessionBody = parsed.body;
       }
-      if (!await requireManagedAuthority(res, session.managedAuthority?.guard) || !requireBoundProject(res)) return;
+      if (!await requireManagedAuthority(res, session.managedAuthority?.guard) || !requireRequestAuthority(res, credentialCheck)) return;
       // A close or idle sweeper could remove the session during the broker
       // await. Never dispatch a removed session even if its grant is live.
       if (sessions.get(session.id) !== session) {
@@ -729,7 +833,7 @@ export async function startHttpTransport(
     }
 
     if (req.method !== 'POST') {
-      await handleStateless(req, res, principal, undefined, credentialSha256);
+      await handleStateless(req, res, principal, undefined, credentialSha256, credentialCheck);
       return;
     }
 
@@ -748,7 +852,7 @@ export async function startHttpTransport(
       return;
     }
 
-    if (!requireBoundProject(res)) return;
+    if (!requireRequestAuthority(res, credentialCheck)) return;
     if (opts.protocolMode === 'dual') {
       const rpc = parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
         ? parsedBody as Record<string, unknown> : {};
@@ -771,19 +875,19 @@ export async function startHttpTransport(
         return;
       }
       if (decision.era === 'modern') {
-        await handleModernMcp(req, res, principal, parsedBody, credentialSha256);
+        await handleModernMcp(req, res, principal, parsedBody, credentialSha256, credentialCheck);
         return;
       }
     }
 
     if (!isInitializeRequest(parsedBody)) {
-      await handleStateless(req, res, principal, parsedBody, credentialSha256);
+      await handleStateless(req, res, principal, parsedBody, credentialSha256, credentialCheck);
       return;
     }
 
-    const session = await createStatefulSession(principal, res, credentialSha256);
+    const session = await createStatefulSession(principal, res, credentialSha256, credentialCheck);
     if (!session) return;
-    if (!await requireManagedAuthority(res, session.managedAuthority?.guard) || !requireBoundProject(res)) {
+    if (!await requireManagedAuthority(res, session.managedAuthority?.guard) || !requireRequestAuthority(res, credentialCheck)) {
       await closeSession(session.id, 'project_scope_changed');
       return;
     }
@@ -900,18 +1004,7 @@ export async function startHttpTransport(
           try {
             verified = await runtime.verifyAccessToken(bearer);
           } catch {
-            writeJson(
-              res,
-              401,
-              { error: 'invalid_token', message: 'Access token is invalid or expired' },
-              {
-                'www-authenticate': oauthChallenge(runtime, {
-                  scopes: [runtime.config.readScope],
-                  error: 'invalid_token',
-                  errorDescription: 'Access token is invalid or expired',
-                }),
-              }
-            );
+            writeInvalidOAuthToken(res, runtime);
             return;
           }
 
@@ -931,7 +1024,17 @@ export async function startHttpTransport(
             return;
           }
 
-          await handleMcp(req, res, runtime.principalFor(verified));
+          // JWT verification precedes asynchronous body reads and SDK setup.
+          // Keep the verified expiration on this request and recheck at the
+          // transport boundary before dispatch, using jose's clock tolerance.
+          const expiry = verified.expiresAt;
+          const tolerance = runtime.config.clockToleranceSeconds ?? 5;
+          const requireFreshCredential = (): boolean => {
+            if (expiry > Math.floor(Date.now() / 1000) - tolerance) return true;
+            writeInvalidOAuthToken(res, runtime);
+            return false;
+          };
+          await handleMcp(req, res, runtime.principalFor(verified), undefined, requireFreshCredential);
           return;
         }
 

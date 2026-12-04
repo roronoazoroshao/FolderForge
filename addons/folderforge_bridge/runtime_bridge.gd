@@ -24,12 +24,15 @@ const BIND_HOST := "127.0.0.1"
 const MAX_LOG := 500
 const MAX_ERRORS := 500
 const RECV_CHUNK := 65536
+# Match the adapter's wire-frame byte bound (excluding the newline). Reject
+# oversized pending requests before decoding/parsing; this is not a usage quota.
+const MAX_FRAME_BYTES := 32 * 1024 * 1024
 # Match the parent ArtifactStore per-object byte bound. This is not a usage quota.
 const MAX_SCREENSHOT_PNG_BYTES := 20 * 1024 * 1024
 
 var _server := TCPServer.new()
 var _peers: Array[StreamPeerTCP] = []
-var _peer_buffers: Dictionary = {}            # peer -> String (pending bytes)
+var _peer_buffers: Dictionary = {}            # peer -> PackedByteArray (pending frame)
 var _logs: Array[String] = []
 var _errors: Array[String] = []
 var _port := DEFAULT_PORT
@@ -66,7 +69,7 @@ func _process(_delta: float) -> void:
 		var peer := _server.take_connection()
 		if peer != null:
 			_peers.append(peer)
-			_peer_buffers[peer] = ""
+			_peer_buffers[peer] = PackedByteArray()
 
 	# Service existing peers.
 	var still: Array[StreamPeerTCP] = []
@@ -75,7 +78,10 @@ func _process(_delta: float) -> void:
 		var st := peer.get_status()
 		if st == StreamPeerTCP.STATUS_CONNECTED:
 			_pump_peer(peer)
-			still.append(peer)
+			if peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+				still.append(peer)
+			else:
+				_peer_buffers.erase(peer)
 		elif st == StreamPeerTCP.STATUS_CONNECTING:
 			still.append(peer)
 		else:
@@ -85,20 +91,38 @@ func _process(_delta: float) -> void:
 
 func _pump_peer(peer: StreamPeerTCP) -> void:
 	var avail := peer.get_available_bytes()
-	if avail > 0:
-		var got := peer.get_partial_data(min(avail, RECV_CHUNK))
-		if got[0] == OK:
-			var bytes: PackedByteArray = got[1]
-			_peer_buffers[peer] += bytes.get_string_from_utf8()
-	var buf: String = _peer_buffers[peer]
-	while true:
-		var nl := buf.find("\n")
+	if avail <= 0:
+		return
+	var got := peer.get_partial_data(min(avail, RECV_CHUNK))
+	if got[0] != OK:
+		return
+	var bytes: PackedByteArray = got[1]
+	var buf: PackedByteArray = _peer_buffers[peer]
+	# Move pending bytes out of the dictionary while appending to avoid
+	# retaining an additional copy of each growing frame.
+	_peer_buffers.erase(peer)
+	var offset := 0
+	while offset < bytes.size():
+		# Search only the new chunk, never re-scan a large pending frame.
+		var nl := bytes.find(10, offset)
+		var end := bytes.size() if nl < 0 else nl
+		if buf.size() + end - offset > MAX_FRAME_BYTES:
+			peer.disconnect_from_host()
+			return
+		buf.append_array(bytes.slice(offset, end))
 		if nl < 0:
 			break
-		var line := buf.substr(0, nl).strip_edges()
-		buf = buf.substr(nl + 1)
-		if line != "":
-			_handle_line(peer, line)
+		offset = nl + 1
+		# Decode only complete frames. Godot replaces invalid UTF-8 during
+		# decoding, so require an exact roundtrip before any JSON dispatch.
+		var line := buf.get_string_from_utf8()
+		if line.to_utf8_buffer() != buf:
+			_send(peer, {"ok": false, "error": "Malformed UTF-8 request frame."})
+		else:
+			line = line.strip_edges()
+			if line != "":
+				_handle_line(peer, line)
+		buf = PackedByteArray()
 	_peer_buffers[peer] = buf
 
 

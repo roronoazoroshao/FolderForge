@@ -54,6 +54,23 @@ response: {"id": 1, "ok": true,  "data": { ... }}
 running?". The bridge wraps every op: a bad node path or failed call returns
 `{ok:false, error:...}` instead of crashing the game.
 
+Requests are accumulated as raw UTF-8 bytes until a newline. Each frame may
+contain at most 32 MiB of bytes, excluding the newline, matching the adapter's
+wire-frame guard. An oversized frame disconnects that peer before dispatch;
+malformed UTF-8 returns an error without dispatch. Subsequent valid frames are
+accepted on an unaffected connection. These are per-message protocol integrity
+guards, not limits on the number of connections or operations.
+
+To run the real engine framing regression suite on a disposable test project
+from the FolderForge repository root, provide an installed Godot 4.x executable:
+
+```bash
+FOLDERFORGE_TEST_GODOT=/absolute/path/to/godot npx vitest run tests/integration/godot-addon-framing.test.ts
+```
+
+Without `FOLDERFORGE_TEST_GODOT` this opt-in native suite is skipped; if
+provided, native startup or protocol failures fail the suite.
+
 ## Supported ops
 
 - **Liveness / read:** `ping`, `get_scene_tree`, `get_node_info`, `get_ui`,
@@ -78,7 +95,9 @@ running?". The bridge wraps every op: a bad node path or failed call returns
 ## Security
 
 - The server binds to **loopback only** (`127.0.0.1`). It is not reachable from
-  other machines.
+  other machines directly. The bridge does not authenticate local TCP peers;
+  other local processes that can connect can invoke its operations. Do not
+  expose or forward this port to an untrusted network or principal.
 - `eval` runs arbitrary GDScript expressions inside your game. FolderForge
   classifies the corresponding `game_eval` tool as **CRITICAL** and routes it
   through its approval queue. Only run the bridge in development.
