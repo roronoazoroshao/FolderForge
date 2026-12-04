@@ -431,6 +431,29 @@ other file operations, startup, subprocesses and other platforms still lack
 this descriptor proof. Same-UID adversaries remain outside OS confinement
 claims; owner-host qualification remains outstanding.
 
+**Managed regular-file copy candidate (UA-002; integration pending):** On
+supported Linux x64/arm64, the candidate restricts managed `file_copy` to
+regular single-link source leaves and regular single-link existing overwrite
+destinations under already-existing parent chains. Retain the hard path
+policy and live broker/grant authority; pin source/destination identities
+and hold the parent chains. New destination leaves require exclusive
+creation. Restrict ordinary destination permission bits before transferring
+source bytes (including partial failure); successful copy verifies final
+ordinary source mode bits without propagating special mode bits. ACL,
+owner/group and already-open descriptor isolation are not certified.
+Refuse unsupported directory/recursive copy and missing ancestor
+creation in this managed scope, rather than falling back to pathname copies.
+This is a deliberate managed-scope compatibility restriction; unmanaged and
+other-platform behavior is unchanged and not newly qualified. Move/delete
+still use legacy pathname semantics and are not covered by this candidate.
+A held descriptor does not provide atomic namespace CAS against unrelated
+writers; broader mount/hardlink, last-check, same-UID and OS containment
+claims are excluded. Preserve uncertain-outcome semantics if mutation may
+have started. Exact baseline clobber RED and permission regression RED are
+GREEN in the candidate; managed focused suite 68 PASS / 2 platform skips
+(70 total, exit 0, eight copy tests). Independent internal source reviews
+are not formal GitHub APPROVED. Full suite, CI and integration remain pending.
+
 **Directory-bound scope migration (UA-002):** New scoped grants bind the
 canonical path and directory filesystem fingerprint (device, inode, birth time).
 Recreating another directory at the old pathname cannot inherit a grant.

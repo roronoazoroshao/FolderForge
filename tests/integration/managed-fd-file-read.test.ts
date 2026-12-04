@@ -917,3 +917,259 @@ it.skipIf(supportsBackend)('preserves direct managed logical reads on platforms 
   const h = fixture();
   expect(await h.read('safe.txt')).toMatchObject({ ok: true, data: { content: 'authoritative sentinel\nsecond line' } });
 });
+
+describe.skipIf(!supportsBackend)('managed file_copy via held source and destination descriptors', () => {
+  function copy(h: ReturnType<typeof fixture>, from: string, to: string, overwrite = false,
+    workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => h.grant) {
+    return h.registry.callAgent('file_copy', { from, to, overwrite }, { principal: h.principal, workspaceAttachment });
+  }
+
+  it('restricts existing destination permissions before transferring private source bytes', async () => {
+    const h = fixture();
+    const source = join(h.root, 'private-source');
+    const target = join(h.root, 'regular-target');
+    writeFileSync(source, 'fixture payload', { mode: 0o600 });
+    writeFileSync(target, 'old fixture payload', { mode: 0o644 });
+    fs.chmodSync(source, 0o600);
+    fs.chmodSync(target, 0o644);
+    const inode = lstatSync(target, { bigint: true }).ino;
+    const observedModes: number[] = [];
+    const originalWrite = fs.writeSync;
+    const spy = vi.spyOn(fs, 'writeSync').mockImplementation((...args: Parameters<typeof fs.writeSync>) => {
+      const st = fs.fstatSync(args[0], { bigint: true });
+      if (st.ino === inode) observedModes.push(Number(st.mode & 0o777n));
+      return Reflect.apply(originalWrite, fs, args) as number;
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(await copy(h, 'private-source', 'regular-target', true)).toMatchObject({ ok: true });
+      expect(observedModes.length).toBeGreaterThan(0);
+      expect(observedModes.every(mode => (mode & 0o077) === 0)).toBe(true);
+      expect(fs.readFileSync(target, 'utf8')).toBe('fixture payload');
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('reports uncertainty and closes descriptors when a regular-file transfer fails after partial I/O', async () => {
+    const h = fixture();
+    const source = join(h.root, 'copy-source');
+    const target = join(h.root, 'copy-target');
+    writeFileSync(source, 'fixture payload', { mode: 0o600 });
+    writeFileSync(target, 'old fixture', { mode: 0o644 });
+    const inode = lstatSync(target, { bigint: true }).ino;
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    const originalWrite = fs.writeSync;
+    let calls = 0;
+    const spy = vi.spyOn(fs, 'writeSync').mockImplementation((...args: Parameters<typeof fs.writeSync>) => {
+      if (fs.fstatSync(args[0], { bigint: true }).ino === inode) {
+        if (++calls === 1) return originalWrite(args[0], Buffer.from('f'), 0, 1, null);
+        throw new Error('fixture I/O failure');
+      }
+      return Reflect.apply(originalWrite, fs, args) as number;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await copy(h, 'copy-source', 'copy-target', true);
+      expect(calls).toBe(2);
+      expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain', error: expect.stringContaining('Do not retry automatically') });
+      expect(result.data).toBeUndefined();
+      expect(fs.readFileSync(target, 'utf8')).toBe('f');
+      expect(fs.statSync(target).mode & 0o077).toBe(0);
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('copies binary data larger than the read bound into a nested destination and overwrites an existing regular inode', async () => {
+    const h = fixture();
+    const source = join(h.root, 'nested/payload.bin');
+    const target = join(h.root, 'nested/deep/copy.bin');
+    const payload = Buffer.alloc(2_100_003, 0x80);
+    payload[0] = 0;
+    payload[payload.length - 1] = 0xff;
+    writeFileSync(source, payload);
+    fs.chmodSync(source, 0o640);
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    expect(await copy(h, source, target, false, async () => {
+      if (++checks === 2) expect(fs.existsSync(target)).toBe(false);
+      if (checks === 3) expect(fs.readFileSync(target).equals(payload)).toBe(true);
+      return h.grant;
+    })).toMatchObject({ ok: true, data: { copied: true, directory: false, from: source, to: target } });
+    expect(checks).toBeGreaterThanOrEqual(3);
+    expect(fs.readFileSync(target).equals(payload)).toBe(true);
+    expect(fs.readFileSync(source).equals(payload)).toBe(true);
+    expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    const inode = lstatSync(target, { bigint: true }).ino;
+    writeFileSync(source, Buffer.from([0x10, 0x00, 0xff]));
+    fs.chmodSync(source, 0o600);
+    expect(await copy(h, source, target)).toMatchObject({ ok: false, error: expect.stringContaining('Destination exists') });
+    expect(fs.readFileSync(target).equals(payload)).toBe(true);
+    expect(await copy(h, source, target, true)).toMatchObject({ ok: true, data: { copied: true, directory: false } });
+    expect(lstatSync(target, { bigint: true }).ino).toBe(inode);
+    expect(fs.readFileSync(target).equals(fs.readFileSync(source))).toBe(true);
+    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('denies stale attachment before any mutation and withholds a result if authority is revoked after mutation', async () => {
+    const h = fixture();
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    expect(await copy(h, 'safe.txt', 'nested/deep/copy.txt', false, async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    })).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(fs.existsSync(join(h.root, 'nested/deep/copy.txt'))).toBe(false);
+    expect(await copy(h, 'safe.txt', 'nested/new/deep/copy.txt')).toMatchObject({ ok: false });
+    expect(fs.existsSync(join(h.root, 'nested/new'))).toBe(false);
+    checks = 0;
+    const result = await copy(h, 'safe.txt', 'nested/new.txt', false, async () => {
+      if (++checks === 3) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain', error: expect.stringContaining('Do not retry automatically') });
+    expect(result.data).toBeUndefined();
+    expect(fs.readFileSync(join(h.root, 'nested/new.txt'), 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('refuses a source or destination identity replaced during pre-mutation authorization', async () => {
+    for (const which of ['source', 'destination', 'source parent', 'destination parent']) {
+      const h = fixture();
+      const source = join(h.root, 'nested/deep/safe.txt');
+      const target = join(h.root, 'target');
+      mkdirSync(target);
+      const destination = join(target, 'copy.txt');
+      writeFileSync(destination, 'destination sentinel');
+      const original = which === 'source' ? source : which === 'destination' ? destination :
+        which === 'source parent' ? join(h.root, 'nested/deep') : target;
+      const detached = join(h.parent, 'detached');
+      const fdCount = fs.readdirSync('/proc/self/fd').length;
+      let checks = 0;
+      const result = await copy(h, source, destination, true, async () => {
+        if (++checks === 2) {
+          renameSync(original, detached);
+          if (which.endsWith('parent')) {
+            mkdirSync(original);
+            writeFileSync(join(original, which === 'source parent' ? 'safe.txt' : 'copy.txt'), 'replacement sentinel');
+          } else writeFileSync(original, 'replacement sentinel');
+        }
+        return h.grant;
+      });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_ATTACHMENT_CHANGED') });
+      const replaced = which.startsWith('source') ? source : destination;
+      expect(fs.readFileSync(replaced, 'utf8')).toBe('replacement sentinel');
+      const formerlyAttached = which.endsWith('parent') ? join(detached, which === 'source parent' ? 'safe.txt' : 'copy.txt') : detached;
+      expect(fs.readFileSync(formerlyAttached, 'utf8')).toBe(which.startsWith('source') ? 'deep content' : 'destination sentinel');
+      if (which.startsWith('source')) expect(fs.readFileSync(destination, 'utf8')).toBe('destination sentinel');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+    }
+  });
+
+  it('refuses a competing destination inserted at the actual create/copy call, never clobbering it', async () => {
+    const h = fixture();
+    const absolute = join(h.root, 'nested/collision.bin');
+    const originalOpen = fs.openSync;
+    const originalCopy = fs.copyFileSync;
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let collided = false;
+    function collide() {
+      if (!collided) {
+        collided = true;
+        writeFileSync(absolute, 'competitor sentinel');
+      }
+    }
+    // Reproduce the actual baseline copyFileSync race, but also inject at the
+    // exclusive create boundary of a descriptor implementation. A test that
+    // only spies on a new code path would not demonstrate the original bug.
+    const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+      if (typeof path === 'string' && path.endsWith('/collision.bin') &&
+          typeof flags === 'number' && (flags & fs.constants.O_CREAT) !== 0) {
+        collide();
+      }
+      return originalOpen(path, flags, mode);
+    });
+    const copySpy = vi.spyOn(fs, 'copyFileSync').mockImplementation((src, dest, mode) => {
+      if (typeof dest === 'string' && dest.endsWith('/collision.bin')) collide();
+      return originalCopy(src, dest, mode);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await copy(h, 'binary', 'nested/collision.bin');
+      expect(collided).toBe(true);
+      expect(fs.readFileSync(absolute, 'utf8')).toBe('competitor sentinel');
+      expect(result.ok).toBe(false);
+      expect(result.execution).not.toBe('outcome_uncertain');
+      expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+    } finally {
+      openSpy.mockRestore();
+      copySpy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('reports uncertainty when the destination is replaced after copying without touching its replacement', async () => {
+    const h = fixture();
+    const absolute = join(h.root, 'nested/copied.txt');
+    const detached = join(h.parent, 'copied.txt');
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await copy(h, 'safe.txt', absolute, false, async () => {
+      if (++checks === 3) {
+        renameSync(absolute, detached);
+        writeFileSync(absolute, 'replacement sentinel');
+      }
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+    expect(result.data).toBeUndefined();
+    expect(fs.readFileSync(absolute, 'utf8')).toBe('replacement sentinel');
+    expect(fs.readFileSync(detached, 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+
+  it('rejects aliases, special entries and same-inode overwrite; preserves hard denials and unmanaged directory copy', async () => {
+    const h = fixture();
+    const fdCount = fs.readdirSync('/proc/self/fd').length;
+    const safe = join(h.root, 'safe.txt');
+    expect(await copy(h, 'safe.txt', 'safe.txt', true)).toMatchObject({
+      ok: false, error: expect.stringContaining('WORKSPACE_ROOT_COPY_SAME_FILE'),
+    });
+    symlinkSync(safe, join(h.root, 'alias'));
+    symlinkSync(join(h.root, 'nested'), join(h.root, 'nested-alias'), 'dir');
+    fs.linkSync(safe, join(h.root, 'hardlink'));
+    expect(await copy(h, 'binary', 'hardlink', true)).toMatchObject({
+      ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF'),
+    });
+    execFileSync('mkfifo', [join(h.root, 'fifo')]);
+    for (const path of ['alias', 'fifo', 'nested']) {
+      expect(await copy(h, path, 'copy')).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_ROOT_UNSAFE_LEAF') });
+      expect(fs.existsSync(join(h.root, 'copy'))).toBe(false);
+    }
+    expect(await copy(h, 'nested-alias/safe.txt', 'copy')).toMatchObject({ ok: false });
+    expect(await copy(h, 'binary', 'alias', true)).toMatchObject({ ok: false });
+    expect(await copy(h, 'binary', 'nested-alias/safe.txt', true)).toMatchObject({ ok: false });
+    for (const target of ['safe.txt', 'hardlink']) {
+      expect(await copy(h, 'safe.txt', target, true)).toMatchObject({ ok: false });
+    }
+    for (const path of ['.env', 'nested/.env']) {
+      expect(await copy(h, path, 'copy')).toMatchObject({ ok: false, error: expect.stringContaining('denied by policy') });
+      expect(await copy(h, 'binary', path, true)).toMatchObject({ ok: false, error: expect.stringContaining('denied by policy') });
+    }
+    expect(fs.readFileSync(safe, 'utf8')).toBe('authoritative sentinel\nsecond line');
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+    expect(fs.readFileSync(join(h.root, '.env'), 'utf8')).toBe('denied sentinel');
+    expect(fs.readFileSync(join(h.root, 'nested/.env'), 'utf8')).toBe('nested denied sentinel');
+    // Keep unmanaged recursive copy of an ordinary directory compatible.
+    mkdirSync(join(h.root, 'ordinary'));
+    writeFileSync(join(h.root, 'ordinary/a'), Buffer.from([1, 0, 255]));
+    expect(await h.registry.call('file_copy', { from: 'ordinary', to: 'ordinary-copy' })).toMatchObject({ ok: true, data: { directory: true } });
+    expect(fs.readFileSync(join(h.root, 'ordinary-copy/a')).equals(Buffer.from([1, 0, 255]))).toBe(true);
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+});
