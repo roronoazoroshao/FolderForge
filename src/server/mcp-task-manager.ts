@@ -50,6 +50,8 @@ export interface TaskAuthority {
   readonly key: string;
   /** Re-resolve through the live authority broker and return the current canonical key. */
   revalidate(): string | Promise<string>;
+  /** Private workflow identity, bound to the same broker-authorized launch. */
+  readonly workflowAuthoritySha256?: string;
   /** Optional server-private, current workspace attachment for descriptor-backed operations. */
   workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }>;
 }
@@ -72,7 +74,8 @@ function pinAuthority(authority: TaskAuthority): TaskAuthority {
   const revalidate = authority.revalidate.bind(authority);
   if (typeof key !== 'string' || key.length === 0) throw new Error(AUTHORITY_UNAVAILABLE);
   const workspaceAttachment = authority.workspaceAttachment?.bind(authority);
-  return Object.freeze({ key, revalidate, ...(workspaceAttachment ? { workspaceAttachment } : {}) });
+  const workflowAuthoritySha256 = authority.workflowAuthoritySha256;
+  return Object.freeze({ key, revalidate, ...(workflowAuthoritySha256 ? { workflowAuthoritySha256 } : {}), ...(workspaceAttachment ? { workspaceAttachment } : {}) });
 }
 
 async function verifyAuthority(authority: TaskAuthority): Promise<string> {
@@ -320,6 +323,10 @@ export class McpTaskManager {
         principal: options.principal,
         signal: controller.signal,
         ...(assertAuthority ? { assertAuthority } : {}),
+        ...(assertAuthority && authority?.workflowAuthoritySha256 ? { workflowAuthoritySha256: async () => {
+          await assertAuthority();
+          return authority.workflowAuthoritySha256!;
+        } } : {}),
         ...(assertAuthority && resolveAttachment ? { workspaceAttachment: async () => {
           try {
             await assertAuthority();

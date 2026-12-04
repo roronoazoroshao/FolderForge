@@ -1,5 +1,6 @@
 import type { AuditEvent } from '../audit/event-types.js';
 import type { ToolDefinition, ToolPrincipal } from '../core/types.js';
+import { resolveWorkflowAuthority } from '../workflows/workflow-authority.js';
 import { defineTool } from './registry.js';
 
 function principal(ctx: Parameters<ToolDefinition['handler']>[1]): ToolPrincipal {
@@ -41,7 +42,8 @@ export function proofPackTools(): ToolDefinition[] {
       handler: async (args, ctx) => {
         try {
           const owner = principal(ctx);
-          const run = ctx.container.workflows.get(String(args.id ?? ''), owner);
+          const authoritySha256 = await resolveWorkflowAuthority(ctx.control);
+          const run = ctx.container.workflows.get(String(args.id ?? ''), owner, authoritySha256);
           const auditVerification = ctx.container.audit.verify();
           if (!auditVerification.ok) {
             return { ok: false, error: 'Audit chain integrity must pass before Proof Pack creation.' };
@@ -72,6 +74,7 @@ export function proofPackTools(): ToolDefinition[] {
                 createdAt: pack.createdAt,
               },
               owner,
+              authoritySha256,
             );
             attached = true;
             ctx.container.audit.record({
@@ -92,7 +95,7 @@ export function proofPackTools(): ToolDefinition[] {
             let cleanupError: unknown;
             try {
               if (attached) {
-                ctx.container.workflows.removeProofPack(run.id, pack.id, owner);
+                ctx.container.workflows.removeProofPack(run.id, pack.id, owner, authoritySha256);
               }
               ctx.container.proofPacks.remove(pack.id);
             } catch (cleanupFailure) {
@@ -125,7 +128,7 @@ export function proofPackTools(): ToolDefinition[] {
       outputSchema: { type: 'object', additionalProperties: true },
       handler: async (args, ctx) => {
         try {
-          const run = ctx.container.workflows.get(String(args.id ?? ''), principal(ctx));
+          const run = ctx.container.workflows.get(String(args.id ?? ''), principal(ctx), await resolveWorkflowAuthority(ctx.control));
           const proofPackId = String(args.proofPackId ?? '');
           if (!run.proofPacks.some((item: { id: string }) => item.id === proofPackId)) {
             return { ok: false, error: `Proof Pack is not attached to workflow ${run.id}.` };
@@ -154,7 +157,7 @@ export function proofPackTools(): ToolDefinition[] {
       outputSchema: { type: 'object', additionalProperties: true },
       handler: async (args, ctx) => {
         try {
-          const run = ctx.container.workflows.get(String(args.id ?? ''), principal(ctx));
+          const run = ctx.container.workflows.get(String(args.id ?? ''), principal(ctx), await resolveWorkflowAuthority(ctx.control));
           const packs = run.proofPacks.map((item: { id: string }) => ctx.container.proofPacks.verify(item.id));
           return { ok: true, data: { workflowId: run.id, proofPacks: packs } };
         } catch (error) {

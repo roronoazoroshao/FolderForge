@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -250,5 +250,117 @@ describe('distributed coordinator', () => {
     coordinator.revokeWorker(initial.worker.id, 'compromised');
     expect(() => coordinator.leaseJob(rotated.token)).toThrow(/revoked/);
     expect(coordinator.listWorkers()[0]).toMatchObject({ state: 'revoked', revokeReason: 'compromised' });
+  });
+
+  it('does not transfer an acknowledged no-replay lease to a rotated token', () => {
+    const keys = workerKeys();
+    const initial = coordinator.registerWorker({ name: 'worker', publicKeyPem: keys.publicKeyPem });
+    const submitted = coordinator.submitJob({ tool: 'git_push', args: {} }).job;
+    const { job } = coordinator.leaseJob(initial.token)!;
+    const lease = job.lease!;
+    coordinator.acknowledgeJob(initial.token, job.id, lease.id, lease.fencingToken);
+    const evidence: DistributedWorkerEvidence = {
+      schemaVersion: 1, jobId: job.id, leaseId: lease.id, fencingToken: lease.fencingToken,
+      workerId: initial.worker.id, tool: job.tool, argsDigest: job.argsDigest,
+      resultDigest: sha256('result'), resultOk: true, inputArtifacts: [], outputArtifacts: [],
+      sandboxEvidence: { mode: 'process', policyDigest: '3'.repeat(64) }, completedAt: now,
+    };
+    const workerSignature = signDistributedEvidence(evidence, keys.privateKeyPem);
+    const rotated = coordinator.rotateWorkerToken(initial.worker.id);
+    const reloaded = new DistributedCoordinator(root, { now: () => now });
+    expect(reloaded.getJob(submitted.id)).toMatchObject({ state: 'blocked', blockedReason: expect.stringContaining('rotated') });
+    expect(reloaded.getJob(job.id).lease).toBeUndefined();
+    expect(() => reloaded.authorizeLease(initial.token, job.id, lease.id, lease.fencingToken)).toThrow(/rotated|revoked/);
+    expect(() => reloaded.authorizeLease(rotated.token, job.id, lease.id, lease.fencingToken)).toThrow(/no active lease/);
+    expect(() => reloaded.heartbeat(rotated.token, job.id, lease.id, lease.fencingToken)).toThrow(/no active lease/);
+    expect(() => reloaded.recordOutputArtifact(rotated.token, job.id, lease.id, lease.fencingToken, `art_${'1'.repeat(64)}`)).toThrow(/no active lease/);
+    expect(() => reloaded.failJob(rotated.token, job.id, lease.id, lease.fencingToken, 'failure')).toThrow(/no active lease/);
+    expect(() => reloaded.completeJob({ token: rotated.token, evidence, workerSignature })).toThrow(/no active lease/);
+    expect(reloaded.leaseJob(rotated.token)).toBeNull();
+  });
+
+  it.each(['unacknowledged no-replay', 'acknowledged idempotent'] as const)(
+    'requeues %s work on rotation with fresh lease and fencing identity', (scenario) => {
+      const keys = workerKeys();
+      const worker = coordinator.registerWorker({ name: 'worker', publicKeyPem: keys.publicKeyPem });
+      const idempotent = scenario === 'acknowledged idempotent';
+      const submitted = coordinator.submitJob({ tool: 'run_test', args: {}, replayPolicy: idempotent ? 'idempotent' : 'no-replay' }).job;
+      const previous = coordinator.leaseJob(worker.token)!.job.lease!;
+      if (idempotent) coordinator.acknowledgeJob(worker.token, submitted.id, previous.id, previous.fencingToken);
+      const rotated = coordinator.rotateWorkerToken(worker.worker.id);
+      expect(coordinator.getJob(submitted.id)).toMatchObject({ state: 'queued' });
+      const next = coordinator.leaseJob(rotated.token)!;
+      expect(next.job.id).toBe(submitted.id);
+      expect(next.job.attempts).toBe(2);
+      expect(next.job.lease!.id).not.toBe(previous.id);
+      expect(next.job.lease!.fencingToken).toBeGreaterThan(previous.fencingToken);
+      expect(() => coordinator.acknowledgeJob(rotated.token, submitted.id, previous.id, previous.fencingToken)).toThrow(/mismatched|stale/i);
+      expect(coordinator.acknowledgeJob(rotated.token, submitted.id, next.job.lease!.id, next.job.lease!.fencingToken).state).toBe('running');
+    },
+  );
+
+  it('does not issue or renew a lease beyond the authorizing token expiration', () => {
+    const keys = workerKeys();
+    const worker = coordinator.registerWorker({ name: 'worker', publicKeyPem: keys.publicKeyPem, tokenTtlMs: 5_000 });
+    const submitted = coordinator.submitJob({ tool: 'git_push', args: {} }).job;
+    const expiresAt = worker.worker.tokenExpiresAt!;
+    const lease = coordinator.leaseJob(worker.token, 10_000)!.job.lease!;
+    expect(lease.expiresAt).toBe(expiresAt);
+    coordinator.acknowledgeJob(worker.token, submitted.id, lease.id, lease.fencingToken);
+    now += 4_000;
+    expect(coordinator.heartbeat(worker.token, submitted.id, lease.id, lease.fencingToken, 10_000).lease?.expiresAt).toBe(expiresAt);
+    now = expiresAt;
+    expect(() => coordinator.authorizeLease(worker.token, submitted.id, lease.id, lease.fencingToken)).toThrow(/expired/);
+    expect(coordinator.recoverExpiredLeases()).toEqual({ requeued: [], blocked: [submitted.id] });
+  });
+
+  it('denies and recovers a legacy active lease whose persisted token generation differs', () => {
+    const keys = workerKeys();
+    const worker = coordinator.registerWorker({ name: 'worker', publicKeyPem: keys.publicKeyPem });
+    const submitted = coordinator.submitJob({ tool: 'git_push', args: {} }).job;
+    const lease = coordinator.leaseJob(worker.token)!.job.lease!;
+    coordinator.acknowledgeJob(worker.token, submitted.id, lease.id, lease.fencingToken);
+    const path = join(coordinator.root, 'coordinator.json');
+    const stale = JSON.parse(readFileSync(path, 'utf8'));
+    const rotated = coordinator.rotateWorkerToken(worker.worker.id);
+    // Reproduce a record from the pre-fix coordinator: rotation persisted the next
+    // token generation without closing the previous generation's live lease.
+    const current = JSON.parse(readFileSync(path, 'utf8'));
+    current.jobs = stale.jobs;
+    writeFileSync(path, JSON.stringify(current));
+    const reloaded = new DistributedCoordinator(root, { now: () => now });
+    expect(() => reloaded.authorizeLease(rotated.token, submitted.id, lease.id, lease.fencingToken)).toThrow(/stale|mismatched/i);
+    expect(reloaded.recoverExpiredLeases()).toEqual({ requeued: [], blocked: [submitted.id] });
+    expect(reloaded.getJob(submitted.id)).toMatchObject({ state: 'blocked' });
+    expect(reloaded.leaseJob(rotated.token)).toBeNull();
+  });
+
+  it('cannot revive a lease crossing its expiration during heartbeat', () => {
+    const worker = coordinator.registerWorker({ name: 'worker', publicKeyPem: workerKeys().publicKeyPem });
+    const submitted = coordinator.submitJob({ tool: 'git_push', args: {} }).job;
+    const lease = coordinator.leaseJob(worker.token, 2_000)!.job.lease!;
+    coordinator.acknowledgeJob(worker.token, submitted.id, lease.id, lease.fencingToken);
+    let reads = 0;
+    const crossing = new DistributedCoordinator(root, {
+      // Lock, recovery, token authentication and lease lookup see live authority;
+      // the actual heartbeat decision reaches the expired deadline.
+      now: () => ++reads < 5 ? lease.expiresAt - 1 : lease.expiresAt,
+    });
+    expect(() => crossing.heartbeat(worker.token, submitted.id, lease.id, lease.fencingToken)).toThrow(/expired/);
+    expect(coordinator.getJob(submitted.id).lease?.expiresAt).toBe(lease.expiresAt);
+    now = lease.expiresAt;
+    expect(coordinator.recoverExpiredLeases()).toEqual({ requeued: [], blocked: [submitted.id] });
+  });
+
+  it('rejects an active persisted lease with a missing expiration even on the read-only path', () => {
+    const worker = coordinator.registerWorker({ name: 'worker', publicKeyPem: workerKeys().publicKeyPem });
+    const submitted = coordinator.submitJob({ tool: 'git_push', args: {} }).job;
+    const lease = coordinator.leaseJob(worker.token)!.job.lease!;
+    const path = join(coordinator.root, 'coordinator.json');
+    const invalid = JSON.parse(readFileSync(path, 'utf8'));
+    delete invalid.jobs[0].lease.expiresAt;
+    writeFileSync(path, JSON.stringify(invalid));
+    expect(() => coordinator.authorizeLease(worker.token, submitted.id, lease.id, lease.fencingToken)).toThrow(/invalid|expired/i);
+    expect(coordinator.recoverExpiredLeases()).toEqual({ requeued: [submitted.id], blocked: [] });
   });
 });

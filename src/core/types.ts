@@ -454,6 +454,8 @@ export interface ToolCallControl {
   principal?: ToolPrincipal;
   /** Server-private managed executor authority; never populated from tool arguments. */
   assertAuthority?: () => Promise<void>;
+  /** Server-private digest of the exact managed grant/launch/principal for persistent workflows. */
+  workflowAuthoritySha256?: () => Promise<string>;
   /** Current owner-bound attachment for descriptor-backed reads; private transport control only. */
   workspaceAttachment?: () => Promise<{ canonicalRoot: string; workspaceFingerprint: string }>;
   /** Stable identity for one mutating operation, used for audit and replay protection. */

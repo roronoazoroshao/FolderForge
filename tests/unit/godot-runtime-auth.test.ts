@@ -88,6 +88,85 @@ describe('GodotRuntime strict authenticated transport', () => {
     expect(lines).toHaveLength(1);
   });
 
+
+  it('never writes an operation if the authority lookup outlasts the transport deadline', async () => {
+    const lines: string[] = [];
+    const nonce = randomBytes(32).toString('hex');
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const result = await withListener((socket, line) => {
+      lines.push(line);
+      if (lines.length > 1) return;
+      const client = line.slice(11);
+      socket.write(`FFG1 CHALLENGE ${nonce} ${mac('challenge', client, nonce)}\n`);
+    }, async port => {
+      const result = await new GodotRuntime({ runtimePort: port }, '127.0.0.1', secret, () => true, () => pending)
+        .send('set_property', { value: 'private' }, 500);
+      release();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return result;
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/timed out/) });
+    expect(lines).toHaveLength(1);
+  });
+
+
+  it('withholds a verified response and reports uncertainty if its broker check times out', async () => {
+    const lines: string[] = [];
+    const nonce = randomBytes(32).toString('hex');
+    let client = '';
+    let validations = 0;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const result = await withListener((socket, line) => {
+      lines.push(line);
+      if (lines.length === 1) {
+        client = line.slice(11);
+        socket.write(`FFG1 CHALLENGE ${nonce} ${mac('challenge', client, nonce)}\n`);
+      } else if (lines.length === 3) {
+        const payload = JSON.stringify({ id: JSON.parse(line).id, ok: true, data: 'private' });
+        socket.end(`FFG1 RESPONSE ${mac('response', client, nonce, payload)}\n${payload}\n`);
+      }
+    }, async port => {
+      const result = await new GodotRuntime({ runtimePort: port }, '127.0.0.1', secret, () => true,
+        async () => { if (++validations === 2) await pending; })
+        .send('set_property', { value: 'private' }, 500);
+      release();
+      return result;
+    });
+    expect(lines).toHaveLength(3);
+    expect(result.ok).toBe(false);
+    expect(result.data).toBeUndefined();
+    expect(result.error).toMatch(/timed out.*outcome may be uncertain.*do not retry automatically/i);
+  });
+
+  it.each([1, 2])('rechecks run retirement after asynchronous authority validation %s', async retireAt => {
+    const lines: string[] = [];
+    const nonce = randomBytes(32).toString('hex');
+    let client = '';
+    let current = true;
+    let validations = 0;
+    const result = await withListener((socket, line) => {
+      lines.push(line);
+      if (lines.length === 1) {
+        client = line.slice(11);
+        socket.write(`FFG1 CHALLENGE ${nonce} ${mac('challenge', client, nonce)}\n`);
+      } else if (lines.length === 3) {
+        const payload = JSON.stringify({ id: JSON.parse(line).id, ok: true, data: 'private' });
+        socket.end(`FFG1 RESPONSE ${mac('response', client, nonce, payload)}\n${payload}\n`);
+      }
+    }, port => new GodotRuntime({ runtimePort: port }, '127.0.0.1', secret, () => current, async () => {
+      if (++validations === retireAt) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        current = false;
+      }
+    }).send('set_property', { value: 'private' }));
+    expect(result.ok).toBe(false);
+    expect(result.data).toBeUndefined();
+    expect(result.error).toMatch(retireAt === 1 ? /retired before request dispatch/ : /outcome may be uncertain/);
+    expect(lines).toHaveLength(retireAt === 1 ? 1 : 3);
+  });
+
   it.each([null, '', 'invalid'])('denies retired or invalid strict configuration %j without connecting', async key => {
     let connected = false;
     const result = await withListener((socket) => { connected = true; socket.destroy(); },

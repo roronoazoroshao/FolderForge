@@ -342,6 +342,12 @@ export class DistributedCoordinator {
       const worker = this.worker(store, workerId);
       if (worker.state !== 'active') throw new Error(`Worker is revoked: ${workerId}`);
       const token = this.issueTokenInStore(store, worker, ttl);
+      // Rotation revokes the previous credential generation, not merely its
+      // bearer string. Never transfer work it leased to the replacement token.
+      for (const job of store.jobs) {
+        if (job.lease?.workerId !== workerId || !['leased', 'running'].includes(job.state)) continue;
+        this.expireLease(job, worker.updatedAt, 'Worker token rotated while holding lease.');
+      }
       return { worker: cloneWorker(worker), token };
     });
   }
@@ -430,12 +436,16 @@ export class DistributedCoordinator {
     return this.mutate((store) => {
       const { worker, claims } = this.authenticate(store, token);
       const now = this.now();
+      if (claims.expiresAt <= now) throw new Error('Worker token has expired.');
       worker.lastSeenAt = now;
       worker.updatedAt = now;
       const existing = store.jobs.find(
         (job) => job.lease?.workerId === worker.id && ['leased', 'running'].includes(job.state),
       );
-      if (existing) return this.leaseView(existing);
+      if (existing) {
+        this.matchLease(store, claims, existing.id, existing.lease!.id, existing.lease!.fencingToken);
+        return this.leaseView(existing);
+      }
       const capabilities = new Set(worker.capabilities);
       const job = store.jobs
         .filter((candidate) => candidate.state === 'queued')
@@ -453,7 +463,7 @@ export class DistributedCoordinator {
         tokenId: claims.tokenId,
         fencingToken: store.nextFencingToken,
         issuedAt: now,
-        expiresAt: now + ttl,
+        expiresAt: Math.min(now + ttl, claims.expiresAt),
       };
       return this.leaseView(job);
     });
@@ -461,10 +471,11 @@ export class DistributedCoordinator {
 
   acknowledgeJob(token: string, jobId: string, leaseId: string, fencingToken: number): DistributedJobView {
     return this.mutate((store) => {
-      const { worker } = this.authenticate(store, token);
-      const job = this.matchLease(store, worker.id, jobId, leaseId, fencingToken);
+      const { worker, claims } = this.authenticate(store, token);
+      const job = this.matchLease(store, claims, jobId, leaseId, fencingToken);
       if (job.state !== 'leased') throw new Error(`Job cannot be acknowledged from state ${job.state}.`);
       const now = this.now();
+      this.requireLiveLeaseWindow(job.lease!, claims, now);
       job.state = 'running';
       job.updatedAt = now;
       job.lease!.acknowledgedAt = now;
@@ -478,12 +489,13 @@ export class DistributedCoordinator {
   heartbeat(token: string, jobId: string, leaseId: string, fencingToken: number, ttlMs = this.maxLeaseTtlMs): DistributedJobView {
     const ttl = this.boundTtl(ttlMs, this.maxLeaseTtlMs, 'leaseTtlMs');
     return this.mutate((store) => {
-      const { worker } = this.authenticate(store, token);
-      const job = this.matchLease(store, worker.id, jobId, leaseId, fencingToken);
+      const { worker, claims } = this.authenticate(store, token);
+      const job = this.matchLease(store, claims, jobId, leaseId, fencingToken);
       if (!['leased', 'running'].includes(job.state)) throw new Error(`Job is not heartbeat-eligible: ${job.state}.`);
       const now = this.now();
+      this.requireLiveLeaseWindow(job.lease!, claims, now);
       job.lease!.lastHeartbeatAt = now;
-      job.lease!.expiresAt = now + ttl;
+      job.lease!.expiresAt = Math.min(now + ttl, claims.expiresAt);
       job.updatedAt = now;
       worker.lastSeenAt = now;
       worker.updatedAt = now;
@@ -497,11 +509,11 @@ export class DistributedCoordinator {
     workerSignature: string;
   }): DistributedJobView {
     return this.mutate((store) => {
-      const { worker } = this.authenticate(store, input.token);
+      const { worker, claims } = this.authenticate(store, input.token);
       const evidence = this.validateEvidence(input.evidence);
       const job = this.matchLease(
         store,
-        worker.id,
+        claims,
         evidence.jobId,
         evidence.leaseId,
         evidence.fencingToken,
@@ -525,6 +537,7 @@ export class DistributedCoordinator {
         throw new Error('Worker evidence signature is invalid.');
       }
       const now = this.now();
+      this.requireLiveLeaseWindow(job.lease!, claims, now);
       if (Math.abs(now - evidence.completedAt) > 5 * 60_000) {
         throw new Error('Worker evidence completedAt exceeds the allowed clock-skew window.');
       }
@@ -539,6 +552,7 @@ export class DistributedCoordinator {
         Buffer.from(canonicalJson(acceptance)),
         createPrivateKey(readFileSync(this.tokenPrivatePath, 'utf8')),
       ).toString('base64url');
+      this.requireLiveLeaseWindow(job.lease!, claims, this.now());
       job.state = evidence.resultOk ? 'completed' : 'failed';
       job.updatedAt = now;
       job.completedAt = now;
@@ -557,8 +571,8 @@ export class DistributedCoordinator {
 
   authorizeLease(token: string, jobId: string, leaseId: string, fencingToken: number): DistributedJobView {
     return this.read((store) => {
-      const { worker } = this.authenticate(store, token);
-      const job = this.matchLease(store, worker.id, jobId, leaseId, fencingToken);
+      const { claims } = this.authenticate(store, token);
+      const job = this.matchLease(store, claims, jobId, leaseId, fencingToken);
       return cloneJob(job);
     });
   }
@@ -571,24 +585,28 @@ export class DistributedCoordinator {
     artifactId: string,
   ): DistributedJobView {
     return this.mutate((store) => {
-      const { worker } = this.authenticate(store, token);
-      const job = this.matchLease(store, worker.id, jobId, leaseId, fencingToken);
+      const { claims } = this.authenticate(store, token);
+      const job = this.matchLease(store, claims, jobId, leaseId, fencingToken);
       const [validated] = validateArtifactIds([artifactId], this.artifactExists, 'outputArtifacts');
       const outputArtifacts = new Set(job.leaseOutputArtifacts ?? []);
       outputArtifacts.add(validated!);
+      const now = this.now();
+      this.requireLiveLeaseWindow(job.lease!, claims, now);
       job.leaseOutputArtifacts = [...outputArtifacts].sort();
-      job.updatedAt = this.now();
+      job.updatedAt = now;
       return cloneJob(job);
     });
   }
 
   failJob(token: string, jobId: string, leaseId: string, fencingToken: number, reason: string): DistributedJobView {
     return this.mutate((store) => {
-      const { worker } = this.authenticate(store, token);
-      const job = this.matchLease(store, worker.id, jobId, leaseId, fencingToken);
+      const { claims } = this.authenticate(store, token);
+      const job = this.matchLease(store, claims, jobId, leaseId, fencingToken);
+      const failure = boundedString(reason, 'failure reason', 2_000);
       const now = this.now();
+      this.requireLiveLeaseWindow(job.lease!, claims, now);
       job.state = 'failed';
-      job.failure = boundedString(reason, 'failure reason', 2_000);
+      job.failure = failure;
       job.updatedAt = now;
       job.completedAt = now;
       this.clearLease(job);
@@ -764,13 +782,14 @@ export class DistributedCoordinator {
     const worker = this.worker(store, claims.workerId);
     if (worker.state !== 'active') throw new Error('Worker is revoked.');
     if (worker.activeTokenId !== claims.tokenId) throw new Error('Worker token has been rotated or revoked.');
+    if (worker.tokenExpiresAt !== claims.expiresAt) throw new Error('Worker token expiration does not match the active credential.');
     if (claims.expiresAt <= this.now()) throw new Error('Worker token has expired.');
     return { worker, claims };
   }
 
   private matchLease(
     store: CoordinatorStore,
-    workerId: string,
+    claims: TokenClaims,
     jobId: string,
     leaseId: string,
     fencingToken: number,
@@ -779,14 +798,19 @@ export class DistributedCoordinator {
     const job = this.job(store, jobId);
     const lease = job.lease;
     if (!lease) throw new Error('Job has no active lease.');
-    if (lease.workerId !== workerId || lease.id !== leaseId || lease.fencingToken !== fencingToken) {
+    if (!['leased', 'running'].includes(job.state) || lease.workerId !== claims.workerId ||
+        lease.tokenId !== claims.tokenId || lease.id !== leaseId || lease.fencingToken !== fencingToken) {
       throw new Error('Stale or mismatched lease/fencing token.');
     }
-    if (lease.expiresAt <= this.now()) {
-      this.expireLease(job, this.now(), 'Lease expired before worker operation.');
+    this.requireLiveLeaseWindow(lease, claims, this.now());
+    return job;
+  }
+
+  private requireLiveLeaseWindow(lease: NonNullable<JobRecord['lease']>, claims: TokenClaims, now: number): void {
+    if (!Number.isSafeInteger(lease.expiresAt)) throw new Error('Invalid lease expiration.');
+    if (Math.min(lease.expiresAt, claims.expiresAt) <= now) {
       throw new Error('Lease has expired.');
     }
-    return job;
   }
 
   private recoverInStore(store: CoordinatorStore): { requeued: string[]; blocked: string[] } {
@@ -794,8 +818,15 @@ export class DistributedCoordinator {
     const requeued: string[] = [];
     const blocked: string[] = [];
     for (const job of store.jobs) {
-      if (!job.lease || !['leased', 'running'].includes(job.state) || job.lease.expiresAt > now) continue;
-      const next = this.expireLease(job, now, 'Lease expired during coordinator recovery.');
+      if (!job.lease || !['leased', 'running'].includes(job.state)) continue;
+      const worker = store.workers.find(entry => entry.id === job.lease!.workerId);
+      const validGeneration = worker?.state === 'active' && !!worker.activeTokenId &&
+        job.lease.tokenId === worker.activeTokenId && typeof worker.tokenExpiresAt === 'number' &&
+        Number.isSafeInteger(worker.tokenExpiresAt) && worker.tokenExpiresAt > now;
+      if (validGeneration && Number.isSafeInteger(job.lease.expiresAt) && job.lease.expiresAt > now) continue;
+      const reason = validGeneration ? 'Lease expired during coordinator recovery.' :
+        'Worker credential expired, rotated, revoked or unavailable during coordinator recovery.';
+      const next = this.expireLease(job, now, reason);
       if (next === 'queued') requeued.push(job.id);
       if (next === 'blocked') blocked.push(job.id);
     }

@@ -506,7 +506,9 @@ export async function startHttpTransport(
       if (exposure.exposedPorts.includes(bindPort) || exposure.unknownExposure) {
         const detail = exposure.exposedPorts.includes(bindPort)
           ? `tunnel client(s) ${exposure.clients.join(', ')} are actively publishing port ${bindPort} on a public hostname`
-          : `tunnel client(s) ${exposure.clients.join(', ')} are running and the ports they publish could not be verified`;
+          : exposure.clients.length === 0
+            ? 'host tunnel exposure could not be verified (process scan unavailable)'
+            : `tunnel client(s) ${exposure.clients.join(', ')} are running and the ports they publish could not be verified`;
         throw new Error(
           `Refusing to start without authentication: ${detail}. Supply --api-key or --token, or pass --allow-unauthenticated-tunnel to accept the risk.`
         );
