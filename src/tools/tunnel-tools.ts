@@ -72,7 +72,7 @@ export function tunnelTools(): ToolDefinition[] {
 
     defineTool({
       name: 'tunnel_stop',
-      description: 'Stop a running quick tunnel (closes the public URL).',
+      description: 'Request tunnel supervisor stop; poll tunnel_status while stopping. An observed supervisor exit is not proof of external exposure absence.',
       group: 'tunnel',
       mutates: true,
       risk: 'MEDIUM',
@@ -85,7 +85,9 @@ export function tunnelTools(): ToolDefinition[] {
       handler: async (args, ctx) =>
         guard(() => {
           const record = ctx.container.tunnels.stop(String(args.id));
-          ctx.container.audit.record({ type: 'tunnel_event', summary: `stop ${record.id}` });
+          ctx.container.audit.record({ type: 'tunnel_event', summary: record.state === 'stopped'
+            ? `tunnel ${record.id} supervisor stopped (exposure unverified)`
+            : `tunnel ${record.id} stop requested (supervisor termination unverified)` });
           return { ok: true, data: publicTunnel(record) };
         }),
     }),

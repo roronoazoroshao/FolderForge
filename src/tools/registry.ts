@@ -562,10 +562,17 @@ export class ToolRegistry {
     const checkAuthority = async (): Promise<boolean> => {
       try { await control?.assertAuthority?.(); return true; } catch { return false; }
     };
-    const denyAuthority = (): ToolResult => {
-      const reason = executionStarted
-        ? "WORKSPACE_AUTHORITY_STALE: execution may have completed; result withheld. Do not retry automatically."
-        : "WORKSPACE_AUTHORITY_STALE: managed executor authorization is unavailable.";
+    const credentialExpiry = control?.credentialExpiresAtMs;
+    const credentialFresh = (): boolean => credentialExpiry === undefined ||
+      (Number.isFinite(credentialExpiry) && Date.now() < credentialExpiry);
+    const denyAuthority = (credentialExpired = false): ToolResult => {
+      const reason = credentialExpired
+        ? executionStarted
+          ? "OAUTH_TASK_CREDENTIAL_EXPIRED: execution may have completed; result withheld. Do not retry automatically."
+          : "OAUTH_TASK_CREDENTIAL_EXPIRED: original task credential is unavailable."
+        : executionStarted
+          ? "WORKSPACE_AUTHORITY_STALE: execution may have completed; result withheld. Do not retry automatically."
+          : "WORKSPACE_AUTHORITY_STALE: managed executor authorization is unavailable.";
       recordAudit({ type: executionStarted ? "tool_error" : "policy_deny", tool: name, risk,
         summary: reason, detail: identityDetail });
       return finish({ ok: false, error: reason }, executionStarted ? "outcome_uncertain" : "not_started");
@@ -582,6 +589,7 @@ export class ToolRegistry {
         detail: identityDetail,
       });
       if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
+      if (!credentialFresh()) return denyAuthority(true);
       const denyScopeMismatch = (): ToolResult => {
         recordAudit({
           type: "policy_deny",
@@ -649,6 +657,7 @@ export class ToolRegistry {
 
       try {
         if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
+        if (!credentialFresh()) return denyAuthority(true);
         if (control?.signal?.aborted) {
           return finish({ ok: false, error: "Tool call cancelled before execution." }, "not_started");
         }
@@ -670,6 +679,7 @@ export class ToolRegistry {
         if (capsuleDecision.capsule && this.container.capsules) {
           this.container.capsules.reserve(capsuleDecision.capsule.id, mutates);
         }
+        if (!credentialFresh()) return denyAuthority(true);
         executionStarted = true;
         const result = await descriptor.handler(handlerArgs, {
           config: this.container.config,
@@ -678,6 +688,7 @@ export class ToolRegistry {
           container: this.container,
         });
         if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
+        if (!credentialFresh()) return denyAuthority(true);
         recordAudit({
           type: result.ok ? "tool_result" : "tool_error",
           tool: name,
@@ -691,6 +702,7 @@ export class ToolRegistry {
       } catch (err) {
         if (err instanceof AuditUnavailableError) throw err;
         if (control?.assertAuthority && !await checkAuthority()) return denyAuthority();
+        if (!credentialFresh()) return denyAuthority(true);
         const message =
           err instanceof ApprovalRequiredError
             ? `Approval required: ${err.message} (id=${err.approvalId})`

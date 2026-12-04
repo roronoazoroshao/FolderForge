@@ -42,6 +42,14 @@ jobs:
         run: node node_modules/playwright-core/cli.js install --with-deps chromium
       - name: Run strict pixel diff and 390px viewport assertions
         run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
+      # The package-local MCP child may pin a different Playwright revision
+      # from the root visual SPA suite. Resolve and install that exact runtime.
+      - name: Install exact package-local Playwright MCP Chromium
+        run: node --import tsx src/main.ts setup browser --with-deps
+      - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
+        env:
+          FF_NATIVE_BROWSER_GOLDEN: '1'
+        run: npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
 
   compatibility:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
@@ -138,7 +146,7 @@ jobs:
       - name: Windows danger-mode regression
         if: matrix.os == 'windows-latest'
         run: |
-          npx vitest run tests/unit/policy-pipeline.test.ts tests/unit/policy-as-code.test.ts tests/integration/policy-explain.test.ts tests/unit/provisioner.test.ts tests/integration/dashboard-fleet.test.ts
+          npx vitest run tests/unit/policy-pipeline.test.ts tests/unit/policy-as-code.test.ts tests/integration/policy-explain.test.ts tests/unit/provisioner.test.ts tests/integration/dashboard-fleet.test.ts tests/unit/tunnel-exposure-scan.test.ts
           npx vitest run tests/integration/git-ops.test.ts -t "danger mode skips"
           npx vitest run tests/unit/openai-tunnel.test.ts -t "without critical bypass|deprecated no-op"
 

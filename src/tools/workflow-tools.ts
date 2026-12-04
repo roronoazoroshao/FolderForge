@@ -8,7 +8,7 @@ import {
   type WorkflowRun,
   type WorkflowStepDefinition,
 } from '../workflows/workflow-manager.js';
-import { resolveWorkflowAuthority } from '../workflows/workflow-authority.js';
+import { assertWorkflowCredentialFresh, resolveWorkflowAuthority } from '../workflows/workflow-authority.js';
 import { defineTool } from './registry.js';
 import { paginate, readPageParams } from './pagination.js';
 
@@ -57,6 +57,13 @@ async function executeWorkflow(
     if (await resolveWorkflowAuthority(control) !== authoritySha256) {
       throw new Error('Managed workflow authority changed. Do not replay the workflow automatically.');
     }
+    assertWorkflowCredentialFresh(control);
+  };
+  const checkpoint = (run: WorkflowRun) => {
+    // Evidence shaping and synchronous checks can consume time after the
+    // awaited child authorization. Fence the durable checkpoint itself.
+    assertWorkflowCredentialFresh(control);
+    return manager.checkpoint(run, principal, authoritySha256);
   };
   await assertCurrent();
   const taskControl: ToolCallControl = {
@@ -75,7 +82,7 @@ async function executeWorkflow(
     if (!state || state === 'pending') {
       run.state = 'paused';
       run.pauseReason = `Awaiting approval ${waiting.approvalId} for ${waiting.tool}.`;
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return { ok: true, data: manager.report(run) };
     }
     if (state === 'denied' || state === 'expired') {
@@ -85,7 +92,7 @@ async function executeWorkflow(
       run.state = 'failed';
       run.failure = waiting.note;
       run.completedAt = Date.now();
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return { ok: false, error: run.failure ?? 'Workflow failed.', data: manager.report(run) };
     }
     waiting.state = 'pending';
@@ -95,13 +102,13 @@ async function executeWorkflow(
 
   run.state = 'running';
   run.startedAt ??= Date.now();
-  run = manager.checkpoint(run, principal, authoritySha256);
+  run = checkpoint(run);
 
   while (true) {
     if (control?.signal?.aborted) {
       run.state = 'paused';
       run.pauseReason = 'Execution cancelled by client; resume will continue from the next unfinished step.';
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return { ok: true, data: manager.report(run) };
     }
     const persisted = manager.get(run.id, principal, authoritySha256);
@@ -134,7 +141,7 @@ async function executeWorkflow(
       else delete run.failure;
       run.completedAt = Date.now();
       delete run.currentStepId;
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return failed
         ? { ok: false, error: run.failure ?? 'Workflow failed.', data: manager.report(run) }
         : { ok: true, data: manager.report(run) };
@@ -149,7 +156,7 @@ async function executeWorkflow(
       run.state = 'failed';
       run.failure = 'Workflow cannot make progress; dependencies are unresolved.';
       run.completedAt = Date.now();
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return { ok: false, error: run.failure ?? 'Workflow failed.', data: manager.report(run) };
     }
 
@@ -168,7 +175,7 @@ async function executeWorkflow(
       run.state = 'failed';
       run.failure = step.note ?? `Step ${step.id} failed.`;
       run.completedAt = Date.now();
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return { ok: false, error: run.failure ?? 'Workflow failed.', data: manager.report(run) };
     }
 
@@ -177,7 +184,7 @@ async function executeWorkflow(
     step.startedAt = Date.now();
     step.resolvedArgs = redactedArgs(args, (text) => ctx.container.policy.secret.redact(text));
     run.currentStepId = step.id;
-    run = manager.checkpoint(run, principal, authoritySha256);
+    run = checkpoint(run);
     if (run.state === 'paused' || run.state === 'cancelled') {
       return {
         ok: run.state === 'paused',
@@ -197,7 +204,7 @@ async function executeWorkflow(
     await assertCurrent();
     const beforeDispatch = manager.get(run.id, principal, authoritySha256);
     if (beforeDispatch.state === 'paused' || beforeDispatch.state === 'cancelled') {
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return {
         ok: run.state === 'paused',
         ...(run.state === 'cancelled' ? { error: `Workflow ${run.id} was cancelled.` } : {}),
@@ -219,7 +226,7 @@ async function executeWorkflow(
       step.note = result.error ?? 'Approval required.';
       run.state = 'paused';
       run.pauseReason = `Awaiting approval ${result.approvalId} for ${step.tool}.`;
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       return { ok: true, data: manager.report(run) };
     }
 
@@ -227,18 +234,18 @@ async function executeWorkflow(
     if (result.ok && expectation.passed) {
       step.state = 'succeeded';
       delete step.note;
-      run = manager.checkpoint(run, principal, authoritySha256);
+      run = checkpoint(run);
       continue;
     }
 
     step.state = 'failed';
     step.note = expectation.reason ?? result.error ?? `${step.tool} failed.`;
-    run = manager.checkpoint(run, principal, authoritySha256);
+    run = checkpoint(run);
     if (def.continueOnError) continue;
     run.state = 'failed';
     run.failure = step.note ?? `${step.tool} failed.`;
     run.completedAt = Date.now();
-    run = manager.checkpoint(run, principal, authoritySha256);
+    run = checkpoint(run);
     return { ok: false, error: run.failure ?? 'Workflow failed.', data: manager.report(run) };
   }
 }
@@ -279,6 +286,7 @@ export function workflowTools(): ToolDefinition[] {
             return { ok: false, error: `Unknown isolation: ${isolationId}` };
           }
           const authoritySha256 = await resolveWorkflowAuthority(ctx.control);
+          assertWorkflowCredentialFresh(ctx.control);
           const run = ctx.container.workflows.create(
             definition,
             workflowPrincipal(ctx),
@@ -371,8 +379,11 @@ export function workflowTools(): ToolDefinition[] {
       inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
       outputSchema: runSchema,
       handler: async (args, ctx) => {
-        try { return { ok: true, data: ctx.container.workflows.report(ctx.container.workflows.cancel(String(args.id ?? ''), workflowPrincipal(ctx), await resolveWorkflowAuthority(ctx.control))) }; }
-        catch (error) { return fail(error); }
+        try {
+          const digest = await resolveWorkflowAuthority(ctx.control);
+          assertWorkflowCredentialFresh(ctx.control);
+          return { ok: true, data: ctx.container.workflows.report(ctx.container.workflows.cancel(String(args.id ?? ''), workflowPrincipal(ctx), digest)) };
+        } catch (error) { return fail(error); }
       },
     }),
     defineTool({
@@ -388,11 +399,13 @@ export function workflowTools(): ToolDefinition[] {
       outputSchema: runSchema,
       handler: async (args, ctx) => {
         try {
+          const digest = await resolveWorkflowAuthority(ctx.control);
+          assertWorkflowCredentialFresh(ctx.control);
           const run = ctx.container.workflows.pause(
             String(args.id ?? ''),
             workflowPrincipal(ctx),
             typeof args.reason === 'string' ? args.reason : undefined,
-            await resolveWorkflowAuthority(ctx.control),
+            digest,
           );
           return { ok: true, data: ctx.container.workflows.report(run) };
         } catch (error) { return fail(error); }
@@ -415,12 +428,14 @@ export function workflowTools(): ToolDefinition[] {
       outputSchema: { type: 'object', additionalProperties: true },
       handler: async (args, ctx) => {
         try {
+          const digest = await resolveWorkflowAuthority(ctx.control);
+          assertWorkflowCredentialFresh(ctx.control);
           const result = ctx.container.workflows.handoff(
             String(args.id ?? ''),
             workflowPrincipal(ctx),
             String(args.targetPrincipalId ?? ''),
             Number(args.ttlMs ?? 15 * 60 * 1000),
-            await resolveWorkflowAuthority(ctx.control),
+            digest,
           );
           return {
             ok: true,
@@ -445,11 +460,13 @@ export function workflowTools(): ToolDefinition[] {
       outputSchema: runSchema,
       handler: async (args, ctx) => {
         try {
+          const digest = await resolveWorkflowAuthority(ctx.control);
+          assertWorkflowCredentialFresh(ctx.control);
           const run = ctx.container.workflows.claim(
             String(args.id ?? ''),
             String(args.claimToken ?? ''),
             workflowPrincipal(ctx),
-            await resolveWorkflowAuthority(ctx.control),
+            digest,
           );
           return { ok: true, data: ctx.container.workflows.report(run) };
         } catch (error) { return fail(error); }

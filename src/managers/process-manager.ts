@@ -37,7 +37,9 @@ function wakeWaiters(session: InternalSession): void {
 }
 
 function hasExited(session: InternalSession): boolean {
-  return session.settled || session.child.exitCode !== null || session.child.signalCode !== null;
+  return session.settled ||
+    (session.child.exitCode !== null && session.child.exitCode !== undefined) ||
+    (session.child.signalCode !== null && session.child.signalCode !== undefined);
 }
 
 async function waitForExitObservations(sessions: InternalSession[], timeoutMs: number): Promise<void> {
@@ -240,7 +242,9 @@ export class ProcessManager {
 
   stop(sessionId: string): ProcessSession {
     const s = this.require(sessionId);
-    if (s.status === 'running' && !hasExited(s)) {
+    // A previous TERM request is not exit evidence; retry only while the
+    // exact owned supervisor is still unsettled.
+    if (!hasExited(s)) {
       s.status = 'killed';
       terminateChildProcessTree(s.child);
       wakeWaiters(s);
@@ -289,6 +293,12 @@ export class ProcessManager {
 
   list(): ProcessSession[] {
     return [...this.sessions.values()].map((s) => this.publicView(s));
+  }
+
+  /** True only for an observed terminal state of this exact owned supervisor. */
+  hasObservedExit(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    return session !== undefined && hasExited(session);
   }
 
   isManaged(sessionId: string): boolean {

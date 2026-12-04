@@ -171,6 +171,43 @@ describe('SDK managed persistent workflow authority', () => {
       expect(JSON.stringify(await call(other, 'workflow_list'))).not.toContain(id);
     }
   });
+  it('does not persist child workflow evidence when the original queued OAuth credential expires after child delivery', async () => {
+    const fixture = setup();
+    const principal = withExecutionContext({
+      id: 'oauth:workflow-fixture', authMode: 'oauth', role: 'agent',
+      readScope: 'read', writeScope: 'write', scopes: ['read', 'write'],
+    }, fixture.root, 'oauth-session');
+    const created = await fixture.registry.callAgent('workflow_create', { definition }, { principal });
+    expect(created.ok).toBe(true);
+    const id = (created.data as { id: string }).id;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const expiry = Date.now() + 500;
+    const original = fixture.registry.callAgent.bind(fixture.registry);
+    const wrapped = vi.spyOn(fixture.registry, 'callAgent').mockImplementation(async (name, args, control) => {
+      const result = await original(name, args, control);
+      if (name === 'file_read') {
+        expect(result.ok).toBe(true);
+        // Child authorization/result was valid. Expire before its parent
+        // continuation is permitted to persist durable workflow evidence.
+        vi.setSystemTime(expiry);
+      }
+      return result;
+    });
+    try {
+      const result = await fixture.registry.callAgent('workflow_run', { id }, {
+        principal, credentialExpiresAtMs: expiry,
+      });
+      expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+      const persisted = fixture.container.workflows.get(id);
+      expect(persisted).toMatchObject({ state: 'running', steps: [{ state: 'running', attempts: 1 }] });
+      expect(persisted.steps[0]?.evidence).toBeUndefined();
+      expect(JSON.stringify(persisted)).not.toContain('private workflow evidence');
+    } finally {
+      wrapped.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('exposes no stale result after a live workflow loses authority mid-step', async () => {
     const fixture = setup();
     let live = true;

@@ -2232,11 +2232,8 @@ async function handle(
         container.audit.record({
           type: "dashboard_action",
           summary:
-            "tunnel " +
-            id +
-            " stopped + cloudflare cleanup (principal " +
-            principal.id +
-            ")",
+            `tunnel ${id} supervisor ${record.state === "stopped" ? "stopped" : "stop requested, termination unverified"}; ` +
+            `provider deletion ${record.providerCleanup ?? "not acknowledged"} (exposure unverified; principal ${principal.id})`,
         });
         return sendJson(res, 200, { ok: true, data: record });
       } catch (error) {

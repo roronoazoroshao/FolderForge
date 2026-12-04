@@ -403,8 +403,8 @@ export async function createOAuthRuntime(
       ) {
         throw new Error(`unexpected JWT type: ${protectedHeader.typ}`);
       }
-      if (typeof payload.exp !== "number")
-        throw new Error("access token is missing exp");
+      if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp))
+        throw new Error("access token is missing finite exp");
       // A verified signature alone does not establish a usable principal:
       // synthetic fallback subjects would merge otherwise unrelated callers.
       if (typeof payload.sub !== "string" || !payload.sub.trim())

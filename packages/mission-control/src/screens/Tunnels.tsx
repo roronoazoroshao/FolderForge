@@ -402,40 +402,52 @@ export function TunnelsScreen() {
               ) : (
                 <span key="u" className="text-muted">—</span>
               ),
-              <StatePill key="s" value={t.state} />,
-              t.state === 'running' || t.state === 'starting' ? (
+              <div key="s" className="flex flex-col gap-1">
+                <StatePill value={t.state} />
+                {t.providerCleanup ? (
+                  <span className="text-xs text-muted">Provider deletion: {t.providerCleanup}</span>
+                ) : null}
+                {(t.state === 'stopping' || t.state === 'stopped' || t.providerCleanup ||
+                  (t.state === 'failed' && (t.publicUrl || t.cfTunnelId || t.dnsRecordId))) ? (
+                  <span className="text-xs text-muted">External exposure unverified</span>
+                ) : null}
+              </div>,
+              t.state === 'running' || t.state === 'starting' || t.state === 'stopping' ||
+                (t.kind === 'named' && (t.cfTunnelId || t.dnsRecordId)) ? (
                 <div key="a" className="flex flex-wrap gap-1.5">
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={action.busy}
-                    onClick={() =>
-                      void action.run('/tunnels/' + encodeURIComponent(t.id) + '/stop').then((ok) => {
-                        if (ok) {
-                          tunnels.reload();
-                          toast('success', t.id + ' stopped');
-                        }
-                      })
-                    }
-                  >
-                    Stop
-                  </Button>
-                  {t.kind === 'named' ? (
+                  {t.state !== 'stopped' ? (
                     <Button
                       size="sm"
-                      variant="ghost"
+                      variant="danger"
                       disabled={action.busy}
-                      title="Also deletes the DNS record and the Cloudflare tunnel"
                       onClick={() =>
-                        void action.run('/tunnels/' + encodeURIComponent(t.id) + '/stop', { cleanup: true }).then((ok) => {
+                        void action.run('/tunnels/' + encodeURIComponent(t.id) + '/stop').then((ok) => {
                           if (ok) {
                             tunnels.reload();
-                            toast('success', t.id + ' stopped + DNS/tunnel deleted');
+                            toast('success', t.id + ' stop requested — check state');
                           }
                         })
                       }
                     >
-                      Stop + delete DNS
+                      {t.state === 'stopping' ? 'Retry stop' : 'Stop'}
+                    </Button>
+                  ) : null}
+                  {t.kind === 'named' && (t.cfTunnelId || t.dnsRecordId) ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={action.busy}
+                      title="Request deletion of the known DNS and Cloudflare tunnel resources"
+                      onClick={() =>
+                        void action.run('/tunnels/' + encodeURIComponent(t.id) + '/stop', { cleanup: true }).then((ok) => {
+                          if (ok) {
+                            tunnels.reload();
+                            toast('success', t.id + ' stop and provider cleanup requested — check state');
+                          }
+                        })
+                      }
+                    >
+                      {t.providerCleanup === 'pending' ? 'Retry provider cleanup' : 'Stop + delete DNS'}
                     </Button>
                   ) : null}
                 </div>

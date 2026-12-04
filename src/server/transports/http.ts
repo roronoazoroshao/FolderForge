@@ -19,6 +19,7 @@ import {
   createOAuthRuntime,
   type OAuthRuntime,
 } from '../auth/oauth.js';
+import { withOAuthRequestExpiry } from '../auth/request-lifetime.js';
 
 export interface HttpGatewayGuard {
   /** Static header injected only by a trusted local gateway/tunnel process. */
@@ -1102,14 +1103,18 @@ export async function startHttpTransport(
           const expiry = verified.expiresAt;
           const tolerance = runtime.config.clockToleranceSeconds ?? 5;
           const expiresAtMs = Math.ceil(expiry + tolerance) * 1000;
+          if (!Number.isFinite(expiresAtMs)) {
+            writeInvalidOAuthToken(res, runtime);
+            return;
+          }
           const requireFreshCredential = (): boolean => {
             if (Date.now() < expiresAtMs) return true;
             writeInvalidOAuthToken(res, runtime);
             return false;
           };
-          await handleMcp(req, res, runtime.principalFor(verified), undefined, {
+          await withOAuthRequestExpiry(expiresAtMs, () => handleMcp(req, res, runtime.principalFor(verified), undefined, {
             requireFresh: requireFreshCredential, expiresAtMs,
-          });
+          }));
           return;
         }
 
