@@ -23,10 +23,12 @@ integration suite, production build, packed-tarball CLI smoke, stdio MCP smoke,
 and authenticated HTTP MCP smoke. Ubuntu/Node 22 additionally runs coverage,
 property/fuzz, real Docker isolation, the containerized child-MCP boundary,
 heartbeat stress, MCP Inspector, and the Ubuntu-only evidence gates named in
-the workflow. macOS/Node 22 also runs heartbeat stress and the mandatory native
-Golden A repair/retest fixture with exact package-local Chromium, not the root
-Ubuntu visual baseline. These checks remain required where the workflow enables
-them. Native macOS evidence does not establish native Windows or Linux conformance.
+the workflow. macOS/Node 22 also runs heartbeat stress. These checks remain
+required where the workflow enables them. A separate mandatory native Golden A
+job runs the exact package-local Chromium and authenticated SDK repair fixture
+on a fresh macOS Node 22 runner, independent from the Ubuntu strict pixel gate
+and all six compatibility jobs. Native macOS evidence does not establish native
+Windows or Linux conformance.
 
 Windows jobs install dependencies the same way and run typecheck, lint,
 architecture and documentation checks, routing-only sandbox selection tests,
@@ -64,7 +66,6 @@ that already runs on Windows stops running.
 | Property and fuzz checks | NOT_RUN | NOT_RUN |
 | Child MCP heartbeat stress | NOT_RUN | NOT_RUN |
 | Build | run | run |
-| Native Golden A wrapper repair and retest over authenticated MCP SDK | NOT_RUN | NOT_RUN |
 | Containerized child MCP boundary smoke | NOT_RUN | NOT_RUN |
 | Child MCP compatibility corpus | NOT_RUN | NOT_RUN |
 | Preserve child MCP compatibility evidence | NOT_RUN | NOT_RUN |

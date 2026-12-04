@@ -223,6 +223,12 @@ describe.skipIf(!REQUIRED)('Golden A native pinned child browser / authenticated
       const buttonBounds = clicked.match(/Button bounds: ([\d.,]+)/)?.[1];
       expect(buttonBounds).toBe([BUTTON_POSITION.left, BUTTON_POSITION.top, BUTTON.width, BUTTON.height].join(','));
       await capture('desktop-element', { element: 'Apply repair note', ref: snapshotRef(clicked, 'button', 'Apply repair note') }, BUTTON);
+      // Read actual Node/OS memory on the clean runner, never spoof its value.
+      // The ArtifactStore preflight deliberately rejects screenshots if its
+      // estimated decode headroom cannot fit; expose that capacity in logs.
+      console.log(JSON.stringify({ evidence: 'native-browser-memory-before-desktop',
+        availableBytes: process.availableMemory(), rssBytes: process.memoryUsage().rss,
+        estimatedMinimumPeakBytes: DESKTOP.width * DESKTOP.height * 64 + DESKTOP.height * 4 }));
       await capture('desktop', {}, DESKTOP);
       await call('browser_set_viewport', MOBILE);
       const mobile = await observe();

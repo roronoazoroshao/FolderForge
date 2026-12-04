@@ -43,6 +43,35 @@ jobs:
       - name: Run strict pixel diff and 390px viewport assertions
         run: npx vitest run tests/visual/spa-visual.test.ts --reporter=verbose
 
+  # Real package-local browser/MCP SDK acceptance needs an otherwise idle
+  # sandbox-capable runner: macOS's free-memory signal is used by the actual
+  # screenshot decoder safety gate, not a spoofed/mocked value. Preserve the
+  # independent Ubuntu pinned pixel baseline and all six compatibility jobs.
+  native-golden:
+    name: Native Golden A browser repair and screenshot integrity
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
+      FF_NATIVE_BROWSER_GOLDEN: '1'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install exact lockfile dependencies
+        run: npm ci --ignore-scripts
+      - name: Build actual adapter and runtime
+        run: npm run build
+      - name: Install exact package-local Playwright MCP Chromium
+        run: node dist/main.js setup browser
+      - name: Inspect real available screenshot decode memory
+        run: |
+          node -e 'console.log(JSON.stringify({ availableBytes: process.availableMemory(), rssBytes: process.memoryUsage().rss }))'
+      - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
+        run: npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
+
   compatibility:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
@@ -158,19 +187,6 @@ jobs:
 
       - name: Build
         run: npm run build
-
-      # Keep the Ubuntu visual pixel baseline unchanged. The native pinned
-      # MCP child requires a real Chromium sandbox; macOS needs no Linux
-      # userns or SUID-helper exception. Install exactly the child's runtime.
-      - name: Native Golden A wrapper repair and retest over authenticated MCP SDK
-        if: matrix.os == 'macos-latest' && matrix.node == 22
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/folderforge-ci-mcp-chromium
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '0'
-          FF_NATIVE_BROWSER_GOLDEN: '1'
-        run: |
-          node dist/main.js setup browser
-          npx vitest run tests/integration/native-browser-golden.test.ts --reporter=verbose
 
       - name: Containerized child MCP boundary smoke
         if: matrix.os == 'ubuntu-latest' && matrix.node == 22
