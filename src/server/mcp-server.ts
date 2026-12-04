@@ -140,6 +140,23 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
   const guard = info.managedAuthority;
   const assertAuthority = guard ? async () => { await guard(); } : undefined;
   const taskAuthority = guard ? () => managedTaskAuthority(guard) : undefined;
+  // An authorized request may have already changed state when its final
+  // delivery check fails. Return only a fixed uncertainty receipt, never
+  // original result data, operation identifiers, or the broker error.
+  const mutationDeliveryDenial = async (result: ToolResult): Promise<CallToolResult | undefined> => {
+    if (!assertAuthority) return undefined;
+    try {
+      await assertAuthority();
+      return undefined;
+    } catch (error) {
+      if (result.execution === 'not_started') throw error;
+      return toCallToolResult({
+        ok: false,
+        error: 'WORKSPACE_AUTHORITY_STALE: Execution may have occurred. Result withheld. Do not retry automatically.',
+        execution: 'outcome_uncertain',
+      });
+    }
+  };
   const mutationReplay = new Map<string, MutationReplayEntry>();
   const pruneMutationReplay = (): void => {
     while (mutationReplay.size > MAX_MUTATION_REPLAY_ENTRIES) {
@@ -471,7 +488,8 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
         );
       }
       const original = await existing.promise;
-      if (assertAuthority) await assertAuthority();
+      const denied = await mutationDeliveryDenial(original);
+      if (denied) return denied;
       const replayOperationId = original.operationId ?? existing.operationId;
       const replayed: ToolResult = {
         ...original,
@@ -524,7 +542,8 @@ export function createMcpServer(registry: ToolRegistry, info: McpServerInfo): Se
       .catch(() => undefined);
     pruneMutationReplay();
     const result = await promise;
-    if (assertAuthority) await assertAuthority();
+    const denied = await mutationDeliveryDenial(result);
+    if (denied) return denied;
     return toCallToolResult(result, Boolean(tool?.outputSchema));
   });
 

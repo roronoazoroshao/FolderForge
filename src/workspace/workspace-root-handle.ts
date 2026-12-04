@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statfsSync, statSync, writeFileSync, writeSync,
+  closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statfsSync, statSync, writeFileSync, writeSync, unlinkSync,
   type BigIntStats,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -39,6 +39,8 @@ export interface WorkspaceRootHandle {
   prepareRegularCopySource(path: string): WorkspaceRegularCopySource;
   /** Pin an existing destination or an absent leaf beneath existing held directories. */
   prepareRegularCopyDestination(path: string, overwrite: boolean): WorkspaceRegularCopyDestination;
+  /** Pin an ordinary single-link leaf; verify unlink outcome through its held identity. */
+  prepareRegularDelete(path: string): { commit(markStarted: () => void): void };
   /** Recheck the held root, last nested directory chain and any prepared leaf. */
   assertCurrent(): void;
   close(): void;
@@ -150,6 +152,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
   // version assertions. During a destination write there is no stable expected
   // version; the completed version is pinned again for final delivery checks.
   let copyPrepared = false;
+  let deleteCompleted = false;
   let copyLeafExpected: BigIntStats | undefined;
   // First missing lexical component beneath the still-held existing ancestors.
   // An entry appearing during the broker await must not become our edit target.
@@ -199,7 +202,13 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     const procPath = verifiedProcFd(activeFd, stat);
     const parent = verifyDirectories(procPath);
     if (pendingCreate) assertAbsent(parent, pendingCreate);
-    if (editLeaf) {
+    if (editLeaf && deleteCompleted) {
+      assertAbsent(parent, editLeaf.name);
+      const held = fstatSync(editLeaf.fd, { bigint: true });
+      if (!held.isFile() || fingerprint(held) !== fingerprint(editLeaf.stat) || held.nlink !== 0n) {
+        throw new Error('WORKSPACE_ROOT_DELETE_OUTCOME_CHANGED');
+      }
+    } else if (editLeaf) {
       let held: BigIntStats;
       try {
         const attached = lstatSync(`${parent}/${editLeaf.name}`, { bigint: true });
@@ -229,6 +238,7 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
       editLeaf = undefined;
       copyLeafExpected = undefined;
       copyPrepared = false;
+      deleteCompleted = false;
       pendingCreate = undefined;
       try { clearDirectories(); } finally { closeSync(fd); }
     }
@@ -627,6 +637,33 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
     });
   }
 
+  function prepareRegularDelete(path: string): { commit(markStarted: () => void): void } {
+    let name: string;
+    try {
+      ({ name } = pinCopyLeaf(path, false, true));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        verifyCurrent();
+        throw new Error('File does not exist.');
+      }
+      throw error;
+    }
+    return Object.freeze({
+      commit(markStarted: () => void): void {
+        const { parentProcPath } = verifyCurrent();
+        if (deleteCompleted) throw new Error('WORKSPACE_ROOT_DELETE_ALREADY_COMPLETED');
+        // Linux unlink operates on a directory entry, not an inode FD.
+        // Holding the parent avoids re-resolving ancestors, but the final
+        // lstat-to-unlink interval is NOT an atomic namespace CAS.
+        markStarted();
+        unlinkSync(`${parentProcPath}/${name}`);
+        deleteCompleted = true;
+        copyLeafExpected = undefined;
+        verifyCurrent();
+      },
+    });
+  }
+
   return Object.freeze({
     readDirectLeaf,
     readRelativeLeaf(path: string): Buffer {
@@ -654,6 +691,12 @@ export function openWorkspaceRootHandle(grant: WorkspaceRootGrant, assertCurrent
       const destination = withoutCopyFdPaths(() => prepareRegularCopyDestination(path, overwrite));
       return Object.freeze({ commit: (source: WorkspaceRegularCopySource, markStarted: () => void) => {
         withoutCopyFdPaths(() => destination.commit(source, markStarted));
+      } });
+    },
+    prepareRegularDelete(path: string) {
+      const deletion = withoutCopyFdPaths(() => prepareRegularDelete(path));
+      return Object.freeze({ commit: (markStarted: () => void) => {
+        withoutCopyFdPaths(() => deletion.commit(markStarted));
       } });
     },
     assertCurrent: () => { if (copyPrepared) withoutCopyFdPaths(verifyCurrent); else verifyCurrent(); },

@@ -17,7 +17,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(mode: 'dev' | 'danger' = 'dev') {
   const parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'ff-managed-fd-file-read-')));
   roots.push(parent);
   const root = join(parent, 'project');
@@ -37,7 +37,7 @@ function fixture() {
     workspaceFingerprint: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`,
   });
   const config = defaultConfig(root);
-  config.policy.defaultMode = 'dev';
+  config.policy.defaultMode = mode;
   const container = new Container(config);
   const registry = buildRegistry(container);
   const principal = withExecutionContext(agentPrincipalFromCredential('fixture'), root, 'managed-session');
@@ -1171,5 +1171,175 @@ describe.skipIf(!supportsBackend)('managed file_copy via held source and destina
     expect(await h.registry.call('file_copy', { from: 'ordinary', to: 'ordinary-copy' })).toMatchObject({ ok: true, data: { directory: true } });
     expect(fs.readFileSync(join(h.root, 'ordinary-copy/a')).equals(Buffer.from([1, 0, 255]))).toBe(true);
     expect(fs.readdirSync('/proc/self/fd').length).toBe(fdCount);
+  });
+});
+
+
+describe.skipIf(!supportsBackend)('managed file_delete authority', () => {
+  function remove(h: ReturnType<typeof fixture>, path: string,
+    workspaceAttachment: NonNullable<ToolCallControl['workspaceAttachment']> = async () => h.grant) {
+    return h.registry.callAgent('file_delete', { path }, { principal: h.principal, workspaceAttachment });
+  }
+
+  it('returns the missing-file contract for an absent leaf under an existing directory', async () => {
+    const h = fixture('danger');
+    const result = await remove(h, 'nested/missing.txt');
+    expect(result).toMatchObject({ ok: false, error: 'File does not exist.' });
+    expect(result.data).toBeUndefined();
+  });
+
+  it('requires a distinct admin and consumes approval once for a managed delete', async () => {
+    const h = fixture();
+    const path = 'nested/safe.txt';
+    const target = join(h.root, path);
+    const pending = await remove(h, path);
+    expect(pending).toMatchObject({ ok: false, approvalId: expect.any(String) });
+    expect(fs.readFileSync(target, 'utf8')).toBe('nested content');
+
+    const approval = { id: pending.approvalId, scope: 'once' };
+    expect(await h.registry.call('approval_approve', approval, {
+      principal: { id: h.principal.id, role: 'admin' },
+    })).toMatchObject({ ok: false, error: expect.stringMatching(/cannot approve its own request/i) });
+    expect(fs.readFileSync(target, 'utf8')).toBe('nested content');
+
+    const admin = { id: 'principal:delete-approver', role: 'admin' } as const;
+    expect(await h.registry.call('approval_approve', approval, { principal: admin }))
+      .toMatchObject({ ok: true, data: { state: 'approved', approverId: admin.id } });
+    expect(fs.readFileSync(target, 'utf8')).toBe('nested content');
+
+    expect(await remove(h, path)).toMatchObject({ ok: true, data: { deleted: path } });
+    expect(fs.existsSync(target)).toBe(false);
+
+    writeFileSync(target, 'recreated content');
+    const replay = await remove(h, path);
+    expect(replay).toMatchObject({ ok: false, approvalId: expect.any(String) });
+    expect(replay.approvalId).not.toBe(pending.approvalId);
+    expect(fs.readFileSync(target, 'utf8')).toBe('recreated content');
+  });
+
+  it.each([
+    { directory: 'root', phase: 'before', check: 2 },
+    { directory: 'parent', phase: 'before', check: 2 },
+    { directory: 'root', phase: 'after', check: 3 },
+    { directory: 'parent', phase: 'after', check: 3 },
+  ])('withholds success when the $directory drifts $phase unlink', async ({ directory, phase, check }) => {
+    const h = fixture('danger');
+    const path = 'nested/safe.txt';
+    const target = join(h.root, path);
+    const moved = join(h.parent, 'detached');
+    const swappedDir = directory === 'root' ? h.root : join(h.root, 'nested');
+    const movedTarget = join(moved, directory === 'root' ? path : 'safe.txt');
+    const count = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+
+    const result = await remove(h, path, async () => {
+      if (++checks === check) {
+        renameSync(swappedDir, moved);
+        mkdirSync(join(h.root, 'nested'), { recursive: true });
+        writeFileSync(target, 'replacement sentinel');
+      }
+      return h.grant;
+    });
+
+    expect(checks).toBe(check);
+    expect(result).toMatchObject({ ok: false });
+    expect(result.data).toBeUndefined();
+    expect(fs.readFileSync(target, 'utf8')).toBe('replacement sentinel');
+    if (phase === 'before') {
+      expect(result.error).toContain('WORKSPACE_ROOT_ATTACHMENT_CHANGED');
+      expect(result.execution).not.toBe('outcome_uncertain');
+      expect(fs.readFileSync(movedTarget, 'utf8')).toBe('nested content');
+    } else {
+      expect(result.execution).toBe('outcome_uncertain');
+      expect(fs.existsSync(movedTarget)).toBe(false);
+    }
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(count);
+  });
+
+  it('rejects an in-root alias without deleting its target', async () => {
+    const h = fixture('danger');
+    symlinkSync('safe.txt', join(h.root, 'alias'));
+    const result = await remove(h, 'alias');
+    expect(result).toMatchObject({ ok: false });
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toContain('authoritative sentinel');
+    expect(fs.lstatSync(join(h.root, 'alias')).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a replacement leaf during the pre-mutation authority check', async () => {
+    const h = fixture('danger');
+    const target = join(h.root, 'nested/safe.txt');
+    const detached = join(h.parent, 'detached');
+    let checks = 0;
+    const result = await remove(h, 'nested/safe.txt', async () => {
+      if (++checks === 2) {
+        renameSync(target, detached);
+        writeFileSync(target, 'replacement sentinel');
+      }
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false });
+    expect(fs.readFileSync(target, 'utf8')).toBe('replacement sentinel');
+    expect(fs.readFileSync(detached, 'utf8')).toBe('nested content');
+  });
+
+  it('deletes a regular nested leaf and closes held descriptors', async () => {
+    const h = fixture('danger');
+    const count = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    expect(await remove(h, 'nested/safe.txt', async () => { checks++; return h.grant; }))
+      .toMatchObject({ ok: true, data: { deleted: 'nested/safe.txt' } });
+    expect(checks).toBe(3);
+    expect(fs.existsSync(join(h.root, 'nested/safe.txt'))).toBe(false);
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(count);
+  });
+
+  it('rejects hard-denied paths, hardlinks and intermediate aliases', async () => {
+    const h = fixture('danger');
+    fs.linkSync(join(h.root, 'safe.txt'), join(h.root, 'hardlink'));
+    symlinkSync('nested', join(h.root, 'nested-alias'));
+    for (const path of ['.env', 'hardlink', 'nested-alias/safe.txt']) {
+      expect(await remove(h, path)).toMatchObject({ ok: false });
+    }
+    expect(fs.readFileSync(join(h.root, '.env'), 'utf8')).toBe('denied sentinel');
+    expect(fs.existsSync(join(h.root, 'hardlink'))).toBe(true);
+    expect(fs.existsSync(join(h.root, 'safe.txt'))).toBe(true);
+    expect(fs.readFileSync(join(h.root, 'nested/safe.txt'), 'utf8')).toBe('nested content');
+  });
+
+  it('does not unlink when authority is revoked before mutation', async () => {
+    const h = fixture('danger');
+    let checks = 0;
+    expect(await remove(h, 'safe.txt', async () => {
+      if (++checks === 2) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    })).toMatchObject({ ok: false, error: expect.stringContaining('WORKSPACE_BINDING_STALE') });
+    expect(fs.readFileSync(join(h.root, 'safe.txt'), 'utf8')).toContain('authoritative sentinel');
+  });
+
+  it('withholds success if a competing leaf appears after unlink', async () => {
+    const h = fixture('danger');
+    const target = join(h.root, 'nested/safe.txt');
+    const count = fs.readdirSync('/proc/self/fd').length;
+    let checks = 0;
+    const result = await remove(h, 'nested/safe.txt', async () => {
+      if (++checks === 3) writeFileSync(target, 'replacement sentinel');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+    expect(result.data).toBeUndefined();
+    expect(fs.readFileSync(target, 'utf8')).toBe('replacement sentinel');
+    expect(fs.readdirSync('/proc/self/fd').length).toBe(count);
+  });
+
+  it('reports uncertain outcome when authority is revoked after unlink', async () => {
+    const h = fixture('danger');
+    let checks = 0;
+    const result = await remove(h, 'nested/safe.txt', async () => {
+      if (++checks === 3) throw new Error('WORKSPACE_BINDING_STALE');
+      return h.grant;
+    });
+    expect(result).toMatchObject({ ok: false, execution: 'outcome_uncertain' });
+    expect(result.data).toBeUndefined();
+    expect(fs.existsSync(join(h.root, 'nested/safe.txt'))).toBe(false);
   });
 });
