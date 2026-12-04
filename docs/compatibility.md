@@ -23,13 +23,15 @@ integration suite, production build, packed-tarball CLI smoke, stdio MCP smoke,
 and authenticated HTTP MCP smoke. Ubuntu/Node 22 additionally runs coverage,
 property/fuzz, real Docker isolation, the containerized child-MCP boundary,
 heartbeat stress, MCP Inspector, and the Ubuntu-only evidence gates named in
-the workflow. macOS/Node 22 also runs heartbeat stress. These checks remain
-required where the workflow enables them.
+the workflow. macOS/Node 22 also runs heartbeat stress and the mandatory native
+Golden A repair/retest fixture with exact package-local Chromium, not the root
+Ubuntu visual baseline. These checks remain required where the workflow enables
+them. Native macOS evidence does not establish native Windows or Linux conformance.
 
 Windows jobs install dependencies the same way and run typecheck, lint,
 architecture and documentation checks, routing-only sandbox selection tests,
-Fleet reconnect recovery, the focused Windows danger-mode regression, and the
-production build. Windows/Node 22 also runs the pinned third-party child-MCP
+Fleet reconnect recovery, the focused Windows danger-mode regression (including
+conservative tunnel exposure scanner tests), and the production build. Windows/Node 22 also runs the pinned third-party child-MCP
 probe and retains its artifact. Windows danger-mode regression is not the full unit and integration suite.
 The package, stdio, and authenticated HTTP smokes are not Windows evidence.
 In particular, heartbeat stress and MCP Inspector do not run on Windows.
@@ -62,6 +64,7 @@ that already runs on Windows stops running.
 | Property and fuzz checks | NOT_RUN | NOT_RUN |
 | Child MCP heartbeat stress | NOT_RUN | NOT_RUN |
 | Build | run | run |
+| Native Golden A wrapper repair and retest over authenticated MCP SDK | NOT_RUN | NOT_RUN |
 | Containerized child MCP boundary smoke | NOT_RUN | NOT_RUN |
 | Child MCP compatibility corpus | NOT_RUN | NOT_RUN |
 | Preserve child MCP compatibility evidence | NOT_RUN | NOT_RUN |
