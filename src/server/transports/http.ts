@@ -1,8 +1,7 @@
 import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { Readable } from 'node:stream';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { DEFAULT_MAX_REQUEST_BODY_SIZE, readRequestBody, requestBodyTooLargeMessage } from '@modelcontextprotocol/sdk/server/requestBody.js';
+import { DEFAULT_MAX_REQUEST_BODY_SIZE, requestBodyTooLargeMessage } from '@modelcontextprotocol/sdk/server/requestBody.js';
 import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
 import { Server as ModernSdkServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { classifyMcpEra, modernMetadata } from '../protocol/era-router.js';
@@ -281,20 +280,47 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
 
+// Match the pinned SDK's Hono Node wrapper's rejected-body drain safeguards.
+// These bound only the discard of an already rejected HTTP exchange, not
+// normal request volume or tool usage. Give an uploading peer a chance to
+// finish without resetting its socket before it can observe the response.
+const REJECTED_BODY_DRAIN_TIMEOUT_MS = 500;
+const REJECTED_BODY_MAX_DRAIN_BYTES = 64 * 1024 * 1024;
+
+function drainRejectedLegacyBody(req: IncomingMessage): void {
+  if (req.readableEnded || req.destroyed) return;
+  let bytes = 0;
+  const cleanup = () => {
+    clearTimeout(timer);
+    req.off('data', onData);
+    req.off('end', cleanup);
+    req.off('error', cleanup);
+    req.off('close', cleanup);
+  };
+  const close = () => {
+    cleanup();
+    if (!req.socket.destroyed) req.socket.destroySoon();
+  };
+  const onData = (chunk: Buffer) => {
+    bytes += chunk.byteLength;
+    if (bytes > REJECTED_BODY_MAX_DRAIN_BYTES) close();
+  };
+  const timer = setTimeout(close, REJECTED_BODY_DRAIN_TIMEOUT_MS);
+  timer.unref();
+  req.on('data', onData);
+  req.on('end', cleanup);
+  req.on('error', cleanup);
+  req.on('close', cleanup);
+  req.resume();
+}
+
 /** An unbound legacy session historically let the SDK read its own POST.
  * Preserve that SDK's media checks, wire bound and parse response when we
  * must pre-read for OAuth expiry. Production bound/dual routes still use the
  * existing FolderForge parser and its existing protocol bound. */
 async function readLegacyOAuthSessionBody(req: IncomingMessage, res: ServerResponse): Promise<{ body: unknown } | undefined> {
   const reject = (status: number, code: number, message: string): undefined => {
-    // The SDK's normal Node wrapper drains or closes rejected request bodies.
-    // This pre-parser bypasses that wrapper on early errors; flush the error
-    // and close an incomplete exchange rather than retain a stalled sender.
-    if (!req.readableEnded) {
-      res.setHeader('connection', 'close');
-      res.shouldKeepAlive = false;
-      res.once('finish', () => req.socket.destroySoon());
-    }
+    drainRejectedLegacyBody(req);
     writeJson(res, status, { jsonrpc: '2.0', id: null, error: { code, message } });
     return undefined;
   };
@@ -308,19 +334,20 @@ async function readLegacyOAuthSessionBody(req: IncomingMessage, res: ServerRespo
   const tooLarge = () => reject(413, -32000, requestBodyTooLargeMessage(DEFAULT_MAX_REQUEST_BODY_SIZE));
   if (Number(req.headers['content-length']) > DEFAULT_MAX_REQUEST_BODY_SIZE) return tooLarge();
   try {
-    // Reuse the pinned SDK's bounded, streaming UTF-8 decoder. Unlike the
-    // direct parser's async iterator, it does not destroy the socket when
-    // returning 413 for a chunked request.
-    const stream = Readable.toWeb(req, {
-      strategy: { highWaterMark: req.readableHighWaterMark, size: (chunk: Buffer) => chunk.byteLength },
-    });
-    const init = {
-      method: 'POST', body: stream as unknown as ReadableStream<Uint8Array>,
-      duplex: 'half' as const,
-    };
-    const body = await readRequestBody(new Request('http://folderforge.invalid', init));
-    if (body.tooLarge) return tooLarge();
-    return { body: JSON.parse(body.text) as unknown };
+    // Preserve the SDK's streaming UTF-8 decoding and byte limit, but leave
+    // the Node stream intact when returning 413. A Web Stream adaptor can
+    // keep it paused after the reader stops on overflow, preventing a drain.
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text = '';
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buffer.byteLength;
+      if (bytes > DEFAULT_MAX_REQUEST_BODY_SIZE) break;
+      text += decoder.decode(buffer, { stream: true });
+    }
+    if (bytes > DEFAULT_MAX_REQUEST_BODY_SIZE) return tooLarge();
+    return { body: JSON.parse(text + decoder.decode()) as unknown };
   } catch {
     return reject(400, -32700, 'Parse error: Invalid JSON');
   }

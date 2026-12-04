@@ -1,5 +1,5 @@
 import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -568,6 +568,54 @@ describe('OAuth HTTP MCP protocol', () => {
     } finally { oversized.destroy(); }
     expect((await send('{')).status).toBe(400);
     expect(fixture.calls.map(call => call.name)).toEqual(['write_test']);
+  });
+
+  it('flushes the declared-overflow rejection while allowing an uploading legacy OAuth client to finish within the bounded drain', async () => {
+    const fixture = await startOAuthMcp();
+    const token = await signToken({
+      key: fixture.key, issuer: fixture.auth.issuer, audience: fixture.resource,
+    });
+    const sessionId = await initializeOAuthSession(fixture.resource, token);
+    const url = new URL(fixture.resource);
+    const max = 4 * 1024 * 1024;
+    const headers = (length: number) => [
+      'POST /mcp HTTP/1.1', `Host: ${url.host}`, `Authorization: Bearer ${token}`,
+      'Content-Type: application/json', 'Accept: application/json, text/event-stream',
+      `Mcp-Session-Id: ${sessionId}`, `Content-Length: ${length}`, 'Connection: keep-alive', '', '',
+    ].join('\r\n');
+    // Do not rely on an Undici upload/early-FIN scheduling race. A real raw
+    // TCP client receives the first 413 while its declared body is incomplete,
+    // then deterministically sends the rest and a second HTTP request.
+    const client = createConnection({ host: url.hostname, port: Number(url.port) });
+    const first = Promise.withResolvers<string>();
+    const second = Promise.withResolvers<string>();
+    const connected = Promise.withResolvers<void>();
+    let received = '';
+    client.once('connect', connected.resolve);
+    const fail = (error: Error) => { connected.reject(error); first.reject(error); second.reject(error); };
+    client.on('error', fail);
+    client.once('close', () => fail(new Error('OAuth test connection closed before both responses')));
+    client.on('data', chunk => {
+      received += chunk.toString('utf8');
+      if (received.includes('Payload Too Large')) first.resolve(received);
+      if (received.includes('HTTP/1.1 400') && received.includes('Parse error: Invalid JSON')) second.resolve(received);
+    });
+    // Avoid dangling rejections if connection or the first response fails.
+    void first.promise.catch(() => {});
+    void second.promise.catch(() => {});
+    try {
+      await connected.promise;
+      client.write(headers(max + 1) + ' ');
+      const early = await first.promise;
+      expect(early).toContain('HTTP/1.1 413');
+      expect(early.toLowerCase()).toContain('connection: keep-alive');
+      // Complete the rejected body, then a deliberately invalid tiny request
+      // on the same connection. Its response proves the drain consumed only
+      // the original body and did not close/reset a compliant uploading peer.
+      client.write(' '.repeat(max) + headers(1) + '{');
+      expect(await second.promise).toContain('HTTP/1.1 400');
+      expect(fixture.calls).toHaveLength(0);
+    } finally { client.destroy(); }
   });
 
   it('advertises per-tool OAuth scopes and enforces write scope before execution', async () => {
